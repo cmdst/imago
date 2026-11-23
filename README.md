@@ -99,7 +99,7 @@ python tools/migrate_v143.py --config data/config/imago_fusion_config.json --app
 - **同主机改路径放行**：`https://api.invalid/v1` → `https://api.invalid/v2` 属于同一 origin（同协议、同主机、同端口），照常可用；手动反代（含 `127.0.0.1:8317` 这类本地地址）也是新的 origin，第一次配置即登记。
 - **换域时怎么恢复**：在该节点上**填一个新主机真正要用的 Key**（或先勾选「清空 API Key」把旧凭据清掉），保存即可。填回旧主机的 Key 同样会被拒——服务端分不清「这 Key 是不是新主机发的」，按最保守处理。
 - **两个入口都拦**：插件管理台保存时整单 400（`cross_host_requires_keys`，提示里带恢复路径）；宿主设置页的通用编辑器没有跨字段联动、也不经过插件 Web API，所以宿主侧保存**不会**被插件拦下——但运行时在**真正发送前**还会再判一次，只停受影响节点（`credential_origin_changed`），并把原因写进任务告警，不打印任何 Key。
-- **判不出来就只停那个节点**：绑定状态文件读不出/写不进（权限、损坏）时，插件不会放行到新主机，而是按「无法判定」处理：拒绝该节点、给出稳定原因码、其他节点照常跑。手动代理、`astrbot_native`（地址与鉴权由 AstrBot Provider 决定）、没有 Key 或没有地址的节点都不受这条约束。
+- **判不出来就只停那个节点**：绑定状态文件损坏或读不出（权限、写坏）时，插件不会「当作第一次见」放行，而是按无法判定处理——所有**带 Key 的非原生节点**在这一轮被拦下，原因码 `credential_binding_unreadable`，告警里带恢复路径（**还原 `node_credentials.json` 的备份**，或确认配置无误后**删掉该文件**让插件重新登记），无 Key / `astrbot_native` 节点照常跑。手动代理、`astrbot_native`（地址与鉴权由 AstrBot Provider 决定）、没有 Key 或没有地址的节点都不受换域这条约束。
 
 **绑定状态文件**：`plugin_data/imago_fusion/node_credentials.json`（权限 0600，**只存 origin 与 Key 的截断哈希**，不含 Key 明文，也不含 base_url 之外的任何内容）。它属于插件数据，可随 `plugin_data/imago_fusion/` 一起备份；恢复时**连文件一起还原**即可继续沿用既有绑定。删掉它等于「所有节点都是第一次使用」：下一次加载会按当前配置重新登记——如果你正在怀疑配置被改过，**不要删**，先核对 `base_url` 与 Key 再决定。
 

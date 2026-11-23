@@ -35,6 +35,24 @@ from urllib.parse import urlsplit
 BINDING_FILE = "node_credentials.json"
 BINDING_VERSION = 2
 REASON_ORIGIN_CHANGED = "credential_origin_changed"
+REASON_UNREADABLE = "credential_binding_unreadable"
+
+
+RECOVERY_HINTS = {
+    REASON_ORIGIN_CHANGED: (
+        "地址变更后必须重新填写该主机的 API Key（或先清空再填）才会继续发送"
+    ),
+    REASON_UNREADABLE: (
+        "节点凭据的绑定状态文件读不出来，无法确认这把 Key 的归属；"
+        "请恢复 plugin_data/imago_fusion/node_credentials.json 的备份，"
+        "或在确认配置无误后删除该文件让插件重新登记"
+    ),
+}
+
+
+def recovery_hint(reason: str) -> str:
+    """给用户看的恢复路径（不含任何密钥信息）。"""
+    return RECOVERY_HINTS.get(str(reason or ""), "请检查该节点的地址与 API Key 后重试")
 
 
 def origin_of(base_url: str) -> str:
@@ -118,6 +136,10 @@ class CredentialBindings:
             self.entries[node_id] = normalized
 
     def _flush(self) -> None:
+        if self.load_error:
+            # 状态文件读不出来时**不覆盖**它：覆盖等于把"当前配置里的地址"当成
+            # 权威，正好放行"宿主改址 + 重载"这一条。留给人恢复或显式删除。
+            return
         payload = {
             "version": BINDING_VERSION,
             "nodes": {
@@ -153,6 +175,10 @@ class CredentialBindings:
     def _facts(provider) -> tuple[str, str, tuple[str, ...]]:
         node_id = str(getattr(provider, "id", "") or "")
         origin = origin_of(str(getattr(provider, "base_url", "") or ""))
+        if str(getattr(provider, "api_type", "") or "") == "astrbot_native":
+            # 原生节点的地址与凭据都由 AstrBot Provider 决定，插件无从判断"这把
+            # Key 属于哪个主机"，也不该拦它——原样交给宿主。
+            return node_id, "", ()
         return node_id, origin, key_digests(getattr(provider, "api_keys", ()))
 
     def bind_configured(self, providers) -> None:
@@ -161,6 +187,10 @@ class CredentialBindings:
         只补登记、绝不覆盖已有绑定：正因为不覆盖，"宿主把地址改走再重载"才会在
         ``check()`` 里被判成换域，而不是被这次初始化顺手登记成新主机。
         """
+        if self.load_error:
+            # 读不出既有绑定就无法"固定原址"，此时不登记、不落盘：这一轮所有
+            # 带 Key 的节点都会在 check() 里被判成不可判定（保守拒绝）。
+            return
         changed = False
         for provider in providers or ():
             node_id, origin, digests = self._facts(provider)
@@ -180,6 +210,10 @@ class CredentialBindings:
             # 原生节点（宿主托管凭据）、无 Key 节点、相对/非 http 地址：不属于本
             # 模块的管辖范围，交给既有校验。
             return True, ""
+        if self.load_error:
+            # 状态读不出来 ⇒ 无法证明"这把 Key 以前属于哪个主机"。保守拒绝：只停
+            # 这一个节点，原因码可归因，恢复路径写在 README（还原备份或删文件重登记）。
+            return False, REASON_UNREADABLE
         entry = self.entries.get(node_id)
         if entry is None:
             # 首次见到：按当前主机登记（老配置升级不会因此被拦）。
@@ -226,6 +260,9 @@ class CredentialBindings:
         if not node_id or not origin or not digests:
             return
         node_id = str(node_id)
+        if self.load_error:
+            # 读不出既有绑定时不登记：否则保存动作本身就成了"重新授权"。
+            return
         entry = self.entries.get(node_id)
         if entry is None:
             self.entries[node_id] = {"origin": origin, "keys": digests}

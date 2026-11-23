@@ -16,7 +16,7 @@ except ImportError:  # 允许在不含 AstrBot 运行依赖的源码环境运行
     class _AiohttpClientError(Exception):
         pass
 
-from ..core import diagnostics
+from ..core import credential_binding, diagnostics
 from ..core.config import available_providers, matches_template
 from ..core.errors import ConfigurationError, NoOutputError, ProviderError, ProviderTimeout
 from ..core.models import (
@@ -1343,6 +1343,17 @@ class TaskScheduler:
         )
         return _TextStageOutcome(error=last_error)
 
+    @staticmethod
+    def _credential_hint(reason: str) -> str:
+        """凭据闸门的恢复路径：只给操作步骤，不再复述任何密钥/地址。"""
+        hint = getattr(credential_binding, "recovery_hint", None)
+        if callable(hint):
+            try:
+                return str(hint(reason))
+            except Exception:  # pragma: no cover - 纯文案，绝不因它失败
+                pass
+        return "请检查该节点的地址与 API Key 后重试"
+
     def _credential_scoped(self, task: DrawTask, providers: list) -> list:
         """按"凭据与主机绑定"过滤节点（T8-F2）；缺失绑定对象时原样返回。"""
         bindings = self.bindings
@@ -1362,9 +1373,8 @@ class TaskScheduler:
             task.errors.append(f"credential:{provider.id}:{reason}")
             self.warn(
                 task,
-                "节点凭据与目标主机不符 node=%s reason=%s：地址变更后必须重新填写 "
-                "API Key（或改用新的凭据）才会继续发送；本轮跳过该节点。",
-                provider.id, reason,
+                "节点凭据未通过校验 node=%s reason=%s：%s；本轮跳过该节点。",
+                provider.id, reason, self._credential_hint(reason),
             )
         return allowed
 
@@ -1740,8 +1750,7 @@ class TaskScheduler:
             allowed, reason = self.bindings.check(provider)
             if not allowed:
                 raise ProviderError(
-                    f"节点凭据与目标主机不符（{reason}）：地址变更后必须重新填写 "
-                    f"API Key 才会继续发送",
+                    f"节点凭据未通过校验（{reason}）：{self._credential_hint(reason)}",
                     code=reason,
                 )
         adapter = ADAPTERS[provider.api_type](provider)

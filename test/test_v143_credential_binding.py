@@ -27,6 +27,7 @@ from imago_fusion.core.credential_binding import (
     BINDING_FILE,
     BINDING_VERSION,
     REASON_ORIGIN_CHANGED,
+    REASON_UNREADABLE,
     CredentialBindings,
     key_digests,
     origin_of,
@@ -62,6 +63,11 @@ def _provider(
         model="model-a",
         enabled=enabled,
     )
+
+
+def bindings_check(root: pathlib.Path) -> tuple[bool, str]:
+    """每次都用**新实例**检查，等价于"重新加载插件后再用一次凭据"。"""
+    return CredentialBindings(root).check(_provider())
 
 
 def _runtime(providers=(), **kwargs) -> RuntimeConfig:
@@ -250,6 +256,31 @@ class BindingTests(unittest.TestCase):
         self.assertFalse(bindings.origin_change_blocked("node_a", HOST_B, KEYS_NEW))
         self.assertFalse(bindings.origin_change_blocked("node_a", HOST_A, KEYS_OLD))
         self.assertEqual((self.root / BINDING_FILE).read_text(encoding="utf-8"), before)
+
+    def test_unreadable_state_blocks_only_the_managed_node(self):
+        """状态读不出来时不能"当作首次见"直接放行——那等于把旧 Key 送去新域。"""
+        path = self.root / BINDING_FILE
+        path.write_text("{not json", encoding="utf-8")
+        bindings = self.bindings()
+        self.assertEqual(bindings.check(_provider()), (False, REASON_UNREADABLE))
+        # 无 Key / 原生节点不归本模块管，照常放行（只停受影响的那一个）。
+        self.assertEqual(bindings.check(_provider(api_keys=())), (True, ""))
+        self.assertEqual(
+            bindings.check(_provider(api_type="astrbot_native")), (True, "")
+        )
+        # 读不出时不得落盘：否则初始化/保存动作本身就成了"重新授权"。
+        bindings.bind_configured([_provider(base_url=HOST_B)])
+        bindings.remember("node_a", HOST_B, KEYS_OLD)
+        self.assertEqual(path.read_text(encoding="utf-8"), "{not json")
+
+    def test_deleting_unreadable_state_re_registers_the_node(self):
+        """README 的恢复路径：删掉状态文件 ⇒ 按当前配置重新登记一次。"""
+        path = self.root / BINDING_FILE
+        path.write_text("{not json", encoding="utf-8")
+        self.assertEqual(bindings_check(path.parent), (False, REASON_UNREADABLE))
+        path.unlink()
+        self.assertEqual(bindings_check(path.parent), (True, ""))
+        self.assertEqual(self.state()["nodes"]["node_a"]["origin"], origin_of(HOST_A))
 
     def test_forget_drops_the_binding(self):
         bindings = self.bindings()
