@@ -1247,7 +1247,7 @@ class AttemptMetaTests(unittest.IsolatedAsyncioTestCase):
                 state["count"] += 1
                 if not request.references:
                     return [ImageResult(data=b"text-only")]
-                raise ProviderError("blocked", status=400, block_reason="SAFETY")
+                raise ProviderError("This model does not support image input", status=400)
 
         class _Captioner:
             async def __call__(self, task, config, prompt_text, images, *, timeout, max_chars):

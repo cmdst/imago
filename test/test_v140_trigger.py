@@ -1,9 +1,13 @@
 """v1.4.0 契约 §10.2：触发判据（T-R1..T-R6）与判定器冻结。
 
-关键点（§3）：只有 ``kind == "safety"`` **且** ``evidence`` 非空的拒绝才触发逐节点
-纯文字降级。``convertible`` 不再参与判定（v1.3.0 曾用它把 ``image_unsupported``
-也当可降级）；HTTP 状态码本身不是判据，只决定是否允许看错误文本；401/403/429/5xx、
-超时、传输错误、纯提示词拒绝、未知错误一律降级到 ``unknown`` → 零识图、零文字调用。
+关键点（v1.4.3 契约 §5.2，取代 v1.4.0 的 §10.2 口径）：只有**可归因到附件**的拒绝
+（``image_unsupported`` / ``image_invalid``，且 ``evidence`` 非空）才允许转成纯文字
+请求；``safety``（明确的内容政策拒绝）、``text_rejected``（提示词被拒）、``unknown``
+一律不转 —— 不拿"文字绕开"供应商策略。HTTP 状态码本身不是判据，只决定是否允许看
+错误文本；401/403/429/5xx、超时、传输错误、未知错误仍是 ``unknown`` → 零文字调用。
+
+判据实现：``TaskScheduler._conversion_verdict(verdict)``（``convertible`` 且
+``evidence`` 非空）。v1.4.0 的 ``_is_safety_rejection`` 已随口径退役。
 """
 
 from __future__ import annotations
@@ -96,48 +100,50 @@ def _function_hash(path: Path, name: str) -> str:
 
 
 class TriggerPredicateTests(unittest.TestCase):
-    """T-R1 / T-R4：只认 safety+evidence，``convertible`` 不参与。"""
+    """T-R1 / T-R4（v1.4.3）：只认**附件可归因**的 ``convertible`` + 证据。"""
 
-    def test_r1_structured_safety_triggers(self):
+    def test_r1_structured_safety_does_not_convert(self):
         verdict = classify_rejection(ProviderError("blocked", status=400, block_reason="SAFETY"))
         self.assertEqual(verdict.kind, "safety")
         self.assertTrue(verdict.evidence)
-        self.assertTrue(TaskScheduler._is_safety_rejection(verdict))
+        # 明确的内容政策拒绝不得用"纯文字"绕开。
+        self.assertFalse(TaskScheduler._conversion_verdict(verdict))
 
-    def test_r1_http200_structured_safety_triggers(self):
+    def test_r1_http200_structured_safety_does_not_convert(self):
         verdict = classify_rejection(ProviderError("blocked", status=200, code="content_policy"))
         self.assertEqual(verdict.kind, "safety")
-        self.assertTrue(TaskScheduler._is_safety_rejection(verdict))
+        self.assertFalse(TaskScheduler._conversion_verdict(verdict))
 
-    def test_r1_text_safety_with_rejectable_status_triggers(self):
+    def test_r1_text_safety_with_rejectable_status_does_not_convert(self):
         verdict = classify_rejection(ProviderError("safety violation", status=400))
         self.assertEqual(verdict.kind, "safety")
-        self.assertTrue(TaskScheduler._is_safety_rejection(verdict))
+        self.assertFalse(TaskScheduler._conversion_verdict(verdict))
 
-    def test_r4_image_unsupported_does_not_trigger_despite_convertible(self):
+    def test_r4_image_unsupported_converts(self):
         verdict = classify_rejection(ProviderError("This model does not support image input", status=400))
         self.assertEqual(verdict.kind, "image_unsupported")
         self.assertTrue(verdict.convertible)
-        # v1.3.0 的判据会是 convertible=True → 降级；v1.4.0 必须是 False。
-        self.assertFalse(TaskScheduler._is_safety_rejection(verdict))
+        # 附件本身不可用（不是内容被拒）⇒ 允许换纯文字请求。
+        self.assertTrue(TaskScheduler._conversion_verdict(verdict))
 
-    def test_r4_image_invalid_does_not_trigger(self):
+    def test_r4_image_invalid_converts(self):
         verdict = classify_rejection(ProviderError("Invalid image format", status=400))
         self.assertEqual(verdict.kind, "image_invalid")
-        self.assertFalse(TaskScheduler._is_safety_rejection(verdict))
+        self.assertTrue(TaskScheduler._conversion_verdict(verdict))
 
-    def test_r4_text_rejected_does_not_trigger(self):
+    def test_r4_text_rejected_does_not_convert(self):
         verdict = classify_rejection(
             ProviderError("only text prompt is supported", status=400),
         )
-        self.assertFalse(TaskScheduler._is_safety_rejection(verdict))
+        self.assertFalse(TaskScheduler._conversion_verdict(verdict))
 
-    def test_r5_safety_without_evidence_does_not_trigger(self):
+    def test_r5_convertible_without_evidence_does_not_convert(self):
         class _Verdict:
-            kind = "safety"
+            kind = "image_unsupported"
+            convertible = True
             evidence = ""
 
-        self.assertFalse(TaskScheduler._is_safety_rejection(_Verdict()))
+        self.assertFalse(TaskScheduler._conversion_verdict(_Verdict()))
 
 
 class StatusAndTransportTests(unittest.TestCase):
@@ -146,13 +152,13 @@ class StatusAndTransportTests(unittest.TestCase):
     def test_r2_generic_400_text_is_not_safety(self):
         verdict = classify_rejection(ProviderError("bad request", status=400))
         self.assertNotEqual(verdict.kind, "safety")
-        self.assertFalse(TaskScheduler._is_safety_rejection(verdict))
+        self.assertFalse(TaskScheduler._conversion_verdict(verdict))
 
     def test_r2_status_alone_never_triggers(self):
         for status in (400, 413, 415, 422):
             verdict = classify_rejection(ProviderError("error", status=status))
             self.assertEqual(verdict.kind, "unknown", status)
-            self.assertFalse(TaskScheduler._is_safety_rejection(verdict))
+            self.assertFalse(TaskScheduler._conversion_verdict(verdict))
 
     def test_r3_excluded_statuses_are_unknown(self):
         for status in sorted(EXCLUDED_STATUSES) + [500, 502, 503, 504]:
@@ -173,19 +179,19 @@ class StatusAndTransportTests(unittest.TestCase):
 
 
 class NoOutputRoutingTests(unittest.TestCase):
-    """T-R1 补充：HTTP 200 结构化拒绝（原生适配器的 NoOutputError）能触发。"""
+    """T-R1 补充：HTTP 200 结构化拒绝（原生适配器的 NoOutputError）同样按新口径判定。"""
 
-    def test_structured_no_output_safety_triggers(self):
+    def test_structured_no_output_safety_does_not_convert(self):
         exc = NoOutputError("原生 Provider 未返回图片数据", status=200, block_reason="SAFETY")
         verdict = classify_rejection(exc, api_type="astrbot_native")
         self.assertEqual(verdict.kind, "safety")
-        self.assertTrue(TaskScheduler._is_safety_rejection(verdict))
+        self.assertFalse(TaskScheduler._conversion_verdict(verdict))
 
-    def test_plain_no_output_without_evidence_does_not_trigger(self):
+    def test_plain_no_output_without_evidence_does_not_convert(self):
         exc = NoOutputError("原生 Provider 未返回图片数据")
         verdict = classify_rejection(exc, api_type="astrbot_native")
         self.assertNotEqual(verdict.kind, "safety")
-        self.assertFalse(TaskScheduler._is_safety_rejection(verdict))
+        self.assertFalse(TaskScheduler._conversion_verdict(verdict))
 
 
 class JudgeFreezeTests(unittest.TestCase):

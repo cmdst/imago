@@ -19,23 +19,25 @@ class ReferenceFallbackDefaultsTests(unittest.TestCase):
         cfg = load_config({"providers": [_node()]})
         fb = cfg.reference_fallback
         self.assertFalse(fb.enable)
+        # v1.4.3：没有独立「识图超时」；降级阶段超时默认 0 = 继承节点超时。
         self.assertEqual(
-            (fb.max_retries_per_node, fb.caption_max_chars, fb.vision_timeout_seconds,
+            (fb.max_retries_per_node, fb.caption_max_chars, fb.timeout_seconds,
              fb.notify_user),
-            (1, 200, 20, True),
+            (1, 200, 0, True),
         )
+        self.assertFalse(hasattr(fb, "vision_timeout_seconds"))
 
     def test_group_is_clamped(self):
         cfg = load_config({
             "providers": [_node()],
             "reference_fallback_config": {
                 "enable": True, "max_retries_per_node": 9, "caption_max_chars": 10,
-                "vision_timeout_seconds": 999, "notify_user": False,
+                "timeout_seconds": 99999, "notify_user": False,
             },
         })
         self.assertEqual(cfg.reference_fallback.max_retries_per_node, 3)
         self.assertEqual(cfg.reference_fallback.caption_max_chars, 80)
-        self.assertEqual(cfg.reference_fallback.vision_timeout_seconds, 60)
+        self.assertEqual(cfg.reference_fallback.timeout_seconds, 3600)
         self.assertFalse(cfg.reference_fallback.notify_user)
 
     def test_retries_clamp_bounds_and_strings(self):
@@ -48,7 +50,9 @@ class ReferenceFallbackDefaultsTests(unittest.TestCase):
 
 
 class ProviderNewKeyTests(unittest.TestCase):
-    def test_enabled_thinking_and_custom_params_are_loaded(self):
+    def test_enabled_and_thinking_are_loaded_but_node_params_are_retired(self):
+        # v1.4.3：enabled/thinking 照读；节点级 custom_params 退役 —— 存量文本不再
+        # 进入运行时（ProviderConfig 恒为空串），只能由迁移/人工删除。
         cfg = load_config({
             "providers": [_node(
                 thinking="medium", custom_params="quality=low\nsize=3:4", enabled=False,
@@ -57,7 +61,7 @@ class ProviderNewKeyTests(unittest.TestCase):
         provider = cfg.providers[0]
         self.assertFalse(provider.enabled)
         self.assertEqual(provider.thinking, "medium")
-        self.assertEqual(provider.custom_params, "quality=low\nsize=3:4")
+        self.assertEqual(provider.custom_params, "")
 
     def test_invalid_thinking_falls_back_to_empty(self):
         cfg = load_config({"providers": [_node(thinking="turbo")]})
@@ -87,15 +91,20 @@ class ProviderNewKeyTests(unittest.TestCase):
         ]})
         self.assertEqual(cfg.providers, ())
 
-    def test_old_ten_group_config_loads_without_new_groups(self):
+    def test_old_group_config_loads_with_retired_groups_ignored(self):
+        # 老配置缺 v1.4.3 的新组也能加载；旧 enhance_config 不再点亮任何端点。
         cfg = load_config({
             "providers": [_node()],
             "enhance_config": {"enable": True},
             "task_config": {"inject_reference_note": False},
         })
-        self.assertTrue(cfg.enhance.enabled)
+        self.assertFalse(cfg.enhance.enabled)
+        self.assertFalse(cfg.upscale.enabled)
         self.assertFalse(cfg.inject_reference_note)
         self.assertFalse(cfg.reference_fallback.enable)
+        # 新组缺席时按默认（双关、Key 空、共享容量 10）。
+        self.assertFalse(cfg.baidu.enable_enhance)
+        self.assertEqual(cfg.baidu.max_image_mb, 10)
 
 
 class TemplateMatchTests(unittest.TestCase):

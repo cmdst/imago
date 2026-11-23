@@ -46,8 +46,19 @@ class FakeImage:
         self.url = url
 
 
+_SAVED_ASTRBOT: dict = {}
+
+
 def _install_fake_astrbot_modules() -> None:
-    """Register the minimal AstrBot module tree the adapter imports lazily."""
+    """Register the minimal AstrBot module tree the adapter imports lazily.
+
+    装之前把真正在用的 ``astrbot*`` 记下来，``tearDownModule`` 里原样放回：
+    别的测试文件要的是宿主真模块，桩只属于本文件（v1.4.3 之前这里泄漏过一个
+    ``astrbot.core.db.po`` 半棵树，重导入时会让 SQLAlchemy 判"表重复定义"）。
+    """
+    if not _SAVED_ASTRBOT:
+        for name in [key for key in sys.modules if key == "astrbot" or key.startswith("astrbot.")]:
+            _SAVED_ASTRBOT[name] = sys.modules[name]
     api = types.ModuleType("astrbot.api")
     components = types.ModuleType("astrbot.api.message_components")
     components.Image = FakeImage
@@ -55,6 +66,18 @@ def _install_fake_astrbot_modules() -> None:
     sys.modules.setdefault("astrbot", types.ModuleType("astrbot"))
     sys.modules["astrbot.api"] = api
     sys.modules["astrbot.api.message_components"] = components
+
+
+def _restore_astrbot_modules() -> None:
+    """撤掉本文件装的桩，把进入本文件前的模块对象放回原位。"""
+    for name in [key for key in sys.modules if key == "astrbot" or key.startswith("astrbot.")]:
+        del sys.modules[name]
+    sys.modules.update(_SAVED_ASTRBOT)
+    for name, module in _SAVED_ASTRBOT.items():
+        parent, _, child = name.rpartition(".")
+        holder = sys.modules.get(parent) if parent else None
+        if holder is not None:
+            setattr(holder, child, module)
 
 
 class FakeChain:
@@ -143,6 +166,7 @@ def setUpModule() -> None:
 
 def tearDownModule() -> None:
     socket.getaddrinfo = _REAL_GETADDRINFO
+    _restore_astrbot_modules()
 
 
 class FakeContext:

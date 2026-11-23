@@ -122,60 +122,82 @@ function field(key, label, control, type, extra) {
   return Object.assign({ key, label, control, type, default: '', options: [], placeholder: '', help: '说明', max_length: null }, extra || {});
 }
 const CATALOG = {
-  version: 1,
+  version: 2,
   api_types: [
-    { value: 'openai_image', label: 'OpenAI 图像接口', param_mode: 'typed',
-      fields: [field('size', '尺寸 / 比例', 'text', 'str', { placeholder: '1024x1024' }),
-               field('quality', '生成质量', 'select', 'str', { options: ['', 'auto', 'low', 'medium', 'high', 'xhigh', 'max'] })],
-      capabilities: { quality: 'native', thinking: 'complexity', references: 'edits' } },
-    { value: 'openai_chat', label: 'OpenAI Chat 接口', param_mode: 'typed', fields: [], capabilities: { quality: 'none', thinking: 'reasoning_effort', references: 'inline' } },
-    { value: 'gemini_official', label: 'Gemini 官方接口', param_mode: 'typed',
-      fields: [field('size', '尺寸 / 比例', 'text', 'str'), field('image_size', '输出分辨率', 'select', 'str', { options: ['', '512', '1K', '2K', '4K'] })],
-      capabilities: { quality: 'undocumented', thinking: 'thinking_level', references: 'inline' } },
-    { value: 'dashscope_multimodal', label: '百炼多模态', param_mode: 'typed',
-      fields: [field('size', '尺寸', 'text', 'str'), field('prompt_extend', '提示词扩写', 'bool3', 'bool'),
-               field('watermark', '水印', 'bool3', 'bool'), field('seed', '随机种子', 'int', 'int'),
-               field('negative_prompt', '反向提示词', 'text', 'str')],
-      capabilities: { quality: 'none', thinking: 'none', references: 'array' } },
-    { value: 'custom_endpoint', label: '自定义 JSON 接口', param_mode: 'free', fields: [], capabilities: { quality: 'none', thinking: 'none', references: 'array' } },
-    { value: 'astrbot_native', label: 'AstrBot 原生 Provider', param_mode: 'ignored', fields: [], capabilities: { quality: 'none', thinking: 'none', references: 'inline' } },
-    { value: 'xai_image', label: 'xAI 图像接口', param_mode: 'typed',
-      fields: [field('size', '尺寸', 'text', 'str'), field('resolution', '分辨率档', 'select', 'str', { options: ['', '1k', '1.5k', '2k'] }),
-               field('edit_mode', '编辑模式', 'text', 'str')],
-      capabilities: { quality: 'undocumented', thinking: 'none', references: 'edits' } }
+    { value: 'openai_image', label: 'OpenAI 图像接口', default_base_url: 'https://api.openai.com/v1',
+      requires_base_url: true, requires_api_keys: true, requires_provider_id: false, thinking: 'complexity' },
+    { value: 'openai_chat', label: 'OpenAI 对话接口', default_base_url: 'https://api.openai.com/v1',
+      requires_base_url: true, requires_api_keys: true, requires_provider_id: false, thinking: 'reasoning_effort' },
+    { value: 'gemini_official', label: 'Gemini 官方接口', default_base_url: 'https://generativelanguage.googleapis.com/v1beta',
+      requires_base_url: true, requires_api_keys: true, requires_provider_id: false, thinking: 'thinking_level' },
+    { value: 'dashscope_multimodal', label: '百炼多模态接口', default_base_url: 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation',
+      requires_base_url: true, requires_api_keys: true, requires_provider_id: false, thinking: 'none' },
+    { value: 'custom_endpoint', label: '自定义 JSON 接口', default_base_url: '',
+      requires_base_url: true, requires_api_keys: true, requires_provider_id: false, thinking: 'none' },
+    { value: 'astrbot_native', label: 'AstrBot 原生服务', default_base_url: '',
+      requires_base_url: false, requires_api_keys: false, requires_provider_id: true, thinking: 'none' },
+    { value: 'xai_image', label: 'xAI 图像接口', default_base_url: 'https://api.x.ai/v1',
+      requires_base_url: true, requires_api_keys: true, requires_provider_id: false, thinking: 'none' }
   ],
   thinking_values: ['', 'off', 'low', 'medium', 'high', 'max'],
   thinking_labels: { '': '跟随默认（不发送）', off: '关闭', low: '低', medium: '中', high: '高', max: '最高（协议支持时映射到 xhigh）' },
   groups: [
     { key: 'reference_fallback_config', payload: 'reference_fallback', label: '参考图文字降级',
-      description: '仅在节点明确以安全/内容合规原因拒绝参考图时，才在该节点内改用文字说明重试。',
+      description: '节点以「不支持/无效图片输入」拒绝时才在该节点内改用纯文字重试；安全拒绝不降级。',
       fields: [
         { key: 'enable', label: '启用文字降级', control: 'switch', type: 'bool', default: false, help: '默认关闭' },
-        { key: 'max_retries_per_node', label: '每节点文字生成次数', control: 'number', type: 'int', default: 1, min: 0, max: 3, help: '0..3，0 关闭' },
+        { key: 'max_retries_per_node', label: '每节点文字生成次数', control: 'number', type: 'int', default: 1, min: 0, max: 3, help: '0..3，总数不是额外次数' },
         { key: 'caption_max_chars', label: '描述长度上限', control: 'number', type: 'int', default: 200, min: 80, max: 400, help: '80..400' },
-        { key: 'vision_timeout_seconds', label: '识图超时（秒）', control: 'number', type: 'int', default: 20, min: 5, max: 60, help: '5..60' },
+        { key: 'caption_prompt', label: '识图提示词', control: 'textarea', type: 'str', default: '', placeholder: '', help: '留空 = 使用插件内置默认', default_prompt: 'DEFAULT' },
+        { key: 'timeout_seconds', label: '整段降级共享时长（秒）', control: 'number', type: 'int', default: 0, min: 0, max: 3600, help: '0 = 继承节点超时' },
         { key: 'notify_user', label: '向用户说明', control: 'switch', type: 'bool', default: true, help: '告知已改用文字说明重绘' }
+      ] },
+    { key: 'reference_compress_config', payload: 'reference_compress', label: '参考图压缩',
+      description: '只压出站发送副本一次；关闭时零解码。',
+      fields: [
+        { key: 'enable', label: '启用参考图压缩', control: 'switch', type: 'bool', default: true, help: '关闭时按原字节发送' },
+        { key: 'max_edge', label: '最长边上限', control: 'number', type: 'int', default: 1536, min: 0, max: 4096, help: '0 = 不缩放' },
+        { key: 'jpeg_quality', label: 'JPEG 起始质量', control: 'number', type: 'int', default: 85, min: 40, max: 95, help: '40..95' },
+        { key: 'target_mb', label: '目标体积（MB）', control: 'number', type: 'float', default: 0.125, min: 0.03125, max: 2, step: 0.03125, help: '范围 0.03125-2（1 MB = 1,048,576 B）' },
+        { key: 'min_mb', label: '压缩起点（MB）', control: 'number', type: 'float', default: 0.03125, min: 0, max: 1, step: 0.03125, help: '小于该体积原样发送' },
+        { key: 'keep_alpha', label: '保留下透明', control: 'switch', type: 'bool', default: false, help: '默认转白底 JPEG' }
+      ] },
+    { key: 'baidu_config', payload: 'baidu', label: '百度图像增强与无损放大',
+      description: '一对凭据、两个开关；增强尺寸不变，无损放大长宽各 2 倍。',
+      fields: [
+        { key: 'api_key', label: 'API Key', control: 'secret', type: 'str', default: '', secret: true, help: '留空 = 保留已保存的值' },
+        { key: 'secret_key', label: 'Secret Key', control: 'secret', type: 'str', default: '', secret: true, help: '留空 = 保留已保存的值' },
+        { key: 'enable_enhance', label: '启用图像清晰度增强', control: 'switch', type: 'bool', default: false, help: '尺寸不变' },
+        { key: 'enable_upscale', label: '启用图像无损放大', control: 'switch', type: 'bool', default: false, help: '长宽各 2×' },
+        { key: 'timeout_seconds', label: '单张超时（秒）', control: 'number', type: 'int', default: 20, min: 5, max: 60, help: '5..60，两级共享' },
+        { key: 'enable_proxy', label: '走插件出站代理', control: 'switch', type: 'bool', default: false, help: '两级共享' },
+        { key: 'max_image_mb', label: '共享容量上限（MB）', control: 'number', type: 'int', default: 10, min: 1, max: 10, help: '放大实际最多 4 MB' }
       ] }
   ]
 };
 const SNAPSHOT = {
   success: true, ok: true,
   providers: [
-    { id: 'main', api_type: 'openai_image', enabled: true, thinking: 'high',
-      custom_params: 'size=1536x1024\nfoo=bar', params: { size: '1536x1024', foo: 'bar' },
-      param_errors: [{ line: 2, key: 'foo', reason: 'unknown_for_type', message: '未知键透传' }],
-      param_mode: 'typed', capabilities: { quality: 'native', thinking: 'complexity', references: 'edits' },
+    { id: 'main', api_type: 'openai_image', enabled: true, thinking: 'high', thinking_carrier: 'complexity',
+      label: 'OpenAI 图像接口', default_base_url: 'https://api.openai.com/v1',
+      requires_base_url: true, requires_api_keys: true, requires_provider_id: false,
       model: 'gpt-image', reference_image_limit: 0, available_models: [], base_url: 'https://a.invalid',
       api_keys_configured: true, default_size: '1024x1024', timeout: 180, astrbot_provider_id: '',
       stream: false, enable_proxy: false, fallback_order: 0, complete: true, primary: true, primary_disabled: false },
-    { id: 'old<主>', api_type: 'astrbot_native', enabled: false, thinking: '', custom_params: '',
-      params: {}, param_errors: [], param_mode: 'ignored', capabilities: { quality: 'none', thinking: 'none', references: true },
+    { id: 'old<主>', api_type: 'astrbot_native', enabled: false, thinking: '', thinking_carrier: 'none',
+      label: 'AstrBot 原生服务', default_base_url: '',
+      requires_base_url: false, requires_api_keys: false, requires_provider_id: true,
       model: '', reference_image_limit: 0, available_models: [], base_url: '', api_keys_configured: false,
       default_size: '1024x1024', timeout: 180, astrbot_provider_id: 'cpa/x', stream: true,
       enable_proxy: false, fallback_order: 1, complete: true, primary: false, primary_disabled: true }
   ],
   catalog: CATALOG,
-  reference_fallback: { enable: false, max_retries_per_node: 1, caption_max_chars: 200, vision_timeout_seconds: 20, notify_user: true, vision_provider_id: '', vision_provider_ready: false },
+  reference_fallback: { enable: false, max_retries_per_node: 1, caption_max_chars: 200, caption_prompt: '',
+    timeout_seconds: 0, notify_user: true, vision_provider_id: '', vision_provider_ready: false },
+  reference_compress: { enable: true, max_edge: 1536, jpeg_quality: 85, target_mb: 0.125, min_mb: 0.03125, keep_alpha: false },
+  baidu: { api_key: '', api_key_configured: false, secret_key: '', secret_key_configured: false,
+    enable_enhance: false, enable_upscale: false, timeout_seconds: 20, enable_proxy: false,
+    max_image_mb: 10, configured: false, shared_image_mb: 10, enhance_image_mb: 10, upscale_image_mb: 4 },
   primary_provider_id: 'main',
   stored_primary_provider_id: 'old<主>',
   chat_providers: [], optimizer_provider_id: '', vision_provider_id: ''
@@ -245,33 +267,36 @@ async function waitReady() {
     assert.ok(html.includes('badge-off'));
   });
 
-  check('七型能力逐值映射与契约一致（quality/thinking/references）', () => {
+  check('七协议只翻译标签：稳定英文 ID、中文显示名、默认地址与必填项', () => {
     const expected = {
-      openai_image: ['原生支持（quality 参数）', '映射为 complexity', 'images/edits 或 JSON 图像字段'],
-      openai_chat: ['不适用', '映射为 reasoning_effort', '内联图像（inlineData/contents）'],
-      gemini_official: ['未文档化（写了会透传）', '映射为 thinkingLevel（仅能力声明模型）', '内联图像（inlineData/contents）'],
-      dashscope_multimodal: ['不适用', '不发送思考字段', 'references[]'],
-      custom_endpoint: ['不适用', '不发送思考字段', 'references[]'],
-      astrbot_native: ['不适用', '不发送思考字段', '内联图像（inlineData/contents）'],
-      xai_image: ['未文档化（写了会透传）', '不发送思考字段', 'images/edits 或 JSON 图像字段']
+      openai_image: ['OpenAI 图像接口', 'https://api.openai.com/v1', false],
+      openai_chat: ['OpenAI 对话接口', 'https://api.openai.com/v1', false],
+      gemini_official: ['Gemini 官方接口', 'https://generativelanguage.googleapis.com/v1beta', false],
+      dashscope_multimodal: ['百炼多模态接口', 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation', false],
+      custom_endpoint: ['自定义 JSON 接口', '', false],
+      astrbot_native: ['AstrBot 原生服务', '', true],
+      xai_image: ['xAI 图像接口', 'https://api.x.ai/v1', false]
     };
     for (const entry of CATALOG.api_types) {
       const want = expected[entry.value];
       assert.ok(want, `夹具缺少 ${entry.value}`);
-      const caps = ui.capabilitiesOf(entry.value);
-      assert.strictEqual(ui.qualityText(caps.quality), want[0], `${entry.value} quality`);
-      assert.strictEqual(ui.thinkingCapText(caps.thinking), want[1], `${entry.value} thinking`);
-      assert.strictEqual(ui.referencesText(caps.references), want[2], `${entry.value} references`);
+      assert.strictEqual(ui.protocolOf(entry.value).label, want[0], entry.value);
+      assert.strictEqual(ui.defaultBaseUrl(entry.value), want[1], entry.value);
+      assert.strictEqual(ui.requiresProviderId(entry.value), want[2], entry.value);
     }
-    // 旧形状（bool）只做单例兼容，不再是主路径
-    assert.strictEqual(ui.referencesText(true), '支持（旧形状）');
-    assert.strictEqual(ui.referencesText(false), '不发送');
+    // 只有两种协议不问密钥/地址：native 走宿主 Provider，其余都要地址+密钥。
+    assert.strictEqual(ui.requiresApiKeys('astrbot_native'), false);
+    assert.strictEqual(ui.requiresApiKeys('custom_endpoint'), true);
   });
 
-  check('节点能力行渲染真实 catalog 文案（quality/references）', () => {
-    assert.ok(html.includes('原生支持（quality 参数）'));
-    assert.ok(html.includes('images/edits 或 JSON 图像字段'));
-    assert.ok(html.includes('内联图像（inlineData/contents）'));
+  check('节点卡片显示中文协议名与默认地址提示', () => {
+    assert.ok(html.includes('OpenAI 图像接口'));
+    assert.ok(html.includes('https://api.openai.com/v1'));
+    assert.ok(html.includes('只翻译显示名'));
+    // native 节点没有地址输入，只有宿主 Provider 绑定。
+    const nativeBlock = elements['provider-list'].innerHTML.split('data-index="1"')[1] || '';
+    assert.ok(!nativeBlock.includes('data-field="base_url"'));
+    assert.ok(nativeBlock.includes('data-field="astrbot_provider_id"'));
   });
 
   check('接口类型下拉来自 catalog（7 项，含 xai_image，不硬编码）', () => {
@@ -282,25 +307,28 @@ async function waitReady() {
     assert.ok(html.includes('xAI 图像接口'));
   });
 
-  check('质量与分辨率控件由字段表生成', () => {
-    assert.ok(html.includes('data-param="quality"'));
-    assert.ok(html.includes('data-control="select"'));
-    assert.ok(html.includes('option value="xhigh"'));
-    assert.ok(html.includes('data-param="size"'));
+  check('节点卡片没有任何节点级参数控件', () => {
+    assert.ok(!html.includes('data-param="'));
+    assert.ok(!html.includes('data-field="custom_params"'));
+    assert.ok(!html.includes('高级参数原文'));
+    // 退役说明必须在卡片里可见，避免旧用户以为功能丢了。
+    assert.ok(html.includes('已在 v1.4.3 退役'));
   });
 
-  check('thinking 下拉来自 vocab（6 值）且带协议承载说明', () => {
+  check('thinking 下拉来自 vocab（6 值）且按协议说明承载', () => {
     const select = html.match(/<select data-field="thinking">([\s\S]*?)<\/select>/)[1];
     assert.strictEqual((select.match(/<option/g) || []).length, 6);
+    // openai_image 承载 complexity；native 没有承载 → 只保存不发送。
     assert.ok(html.includes('complexity'));
-    assert.ok(html.includes('留空 = 不发送'));
+    assert.ok(html.includes('只保存、不发送'));
   });
 
-  check('高级参数原文与参数错误可见（未知行保留）', () => {
-    assert.ok(html.includes('data-field="custom_params"'));
-    assert.ok(html.includes('size=1536x1024'));
-    assert.ok(html.includes('foo'));
-    assert.ok(html.includes('当前接口不支持'));
+  check('旧节点参数绝不回显到页面', () => {
+    const markup = elements['provider-list'].innerHTML;
+    assert.ok(!markup.includes('size=1536x1024'));
+    assert.ok(!markup.includes('data-field="custom_params"'));
+    assert.ok(!markup.includes('data-param='));
+    assert.ok(!markup.includes('param_mode'));
   });
 
   check('原生节点独有字段按条件渲染', () => {
@@ -316,10 +344,15 @@ async function waitReady() {
     assert.ok(!html.includes('old<主>'));
   });
 
-  check('降级组按 catalog 渲染出 5 个控件（T-U1）', () => {
+  check('三组按 catalog 渲染出各自的控件（T-U1）', () => {
     assert.ok(groupsHtml.includes('参考图文字降级'));
-    ['enable', 'max_retries_per_node', 'caption_max_chars', 'vision_timeout_seconds', 'notify_user']
+    ['enable', 'max_retries_per_node', 'caption_max_chars', 'caption_prompt', 'timeout_seconds', 'notify_user']
       .forEach(key => assert.ok(groupsHtml.includes('data-group-field="' + key + '"'), key));
+    assert.ok(groupsHtml.includes('参考图压缩'));
+    ['max_edge', 'jpeg_quality', 'target_mb', 'min_mb', 'keep_alpha']
+      .forEach(key => assert.ok(groupsHtml.includes('data-group-field="' + key + '"'), key));
+    assert.ok(groupsHtml.includes('百度图像增强与无损放大'));
+    assert.ok(groupsHtml.includes('data-group-clear="api_key"'));
     assert.ok(groupsHtml.includes('默认关闭'));
     // 实验面彻底消失：没有遮挡节点下拉、没有遮挡文案。
     assert.ok(!groupsHtml.includes('occluder_provider_id'));
@@ -346,35 +379,82 @@ async function waitReady() {
     ui.applySnapshot(SNAPSHOT);
   });
 
-  check('typed 参数写入保留未知行与其他已知行', () => {
+  check('切换协议只回填空地址或未手改的旧默认，手填地址保留', () => {
     const node = ui.state.providers[0];
-    node.custom_params = 'size=1536x1024\nfoo=bar';
-    ui.setParamValue(node, 'quality', 'high', 'select');
-    assert.strictEqual(node.custom_params, 'quality=high\nsize=1536x1024\nfoo=bar');
-    ui.setParamValue(node, 'quality', '', 'select');
-    assert.strictEqual(node.custom_params, 'size=1536x1024\nfoo=bar');
-    assert.ok(!node.custom_params.includes('quality'));
+    const swatch = makeElement('article');
+    swatch.dataset.index = '0';
+    const select = makeElement('select');
+    select.dataset.field = 'api_type';
+    select.closest = () => swatch;
+
+    // ① 手填/代理地址：切换不得改写。
+    node.base_url = 'http://127.0.0.1:8317/v1';
+    select.value = 'gemini_official';
+    ui.syncProviderField(select);
+    assert.strictEqual(node.base_url, 'http://127.0.0.1:8317/v1');
+
+    // ② 未手改的旧默认：跟随新协议默认（重新载入快照，协议回到 openai_image）。
+    ui.applySnapshot(SNAPSHOT);
+    const current = ui.state.providers[0];
+    current.base_url = 'https://api.openai.com/v1';
+    const swatch2 = makeElement('article');
+    swatch2.dataset.index = '0';
+    const select2 = makeElement('select');
+    select2.dataset.field = 'api_type';
+    select2.closest = () => swatch2;
+    select2.value = 'xai_image';
+    ui.syncProviderField(select2);
+    assert.strictEqual(ui.state.providers[0].base_url, 'https://api.x.ai/v1');
+
+    // ③ 空地址：回填新协议默认。
+    ui.state.providers[0].base_url = '';
+    const select3 = makeElement('select');
+    select3.dataset.field = 'api_type';
+    select3.closest = () => swatch2;
+    select3.value = 'gemini_official';
+    ui.syncProviderField(select3);
+    assert.strictEqual(ui.state.providers[0].base_url, 'https://generativelanguage.googleapis.com/v1beta');
+    ui.applySnapshot(SNAPSHOT);
   });
 
-  check('保存载荷含 v1.3.0 节点新键且不含只读字段', () => {
+  check('保存载荷 15 键且完全没有节点参数通道', () => {
     const payload = ui.buildProviderPayload();
     const entry = payload.providers[0];
-    ['enabled', 'thinking', 'custom_params', 'api_keys', 'fallback_order', 'timeout', 'default_size'].forEach(key => {
+    ['enabled', 'thinking', 'api_keys', 'fallback_order', 'timeout', 'default_size', 'base_url'].forEach(key => {
       assert.ok(Object.prototype.hasOwnProperty.call(entry, key), '缺少键 ' + key);
     });
-    assert.ok(!Object.prototype.hasOwnProperty.call(entry, 'params'));
-    assert.ok(!Object.prototype.hasOwnProperty.call(entry, 'capabilities'));
+    ['custom_params', 'params', 'param_errors', 'param_mode', 'capabilities'].forEach(key => {
+      assert.ok(!Object.prototype.hasOwnProperty.call(entry, key), '不应提交 ' + key);
+    });
+    // 15 键精确相等：多一个旧键都会让旧客户端「偷偷写回」。
+    assert.deepStrictEqual(Object.keys(entry).sort(), [
+      'api_keys', 'api_type', 'astrbot_provider_id', 'available_models', 'base_url',
+      'default_size', 'enable_proxy', 'enabled', 'fallback_order', 'id', 'model',
+      'reference_image_limit', 'stream', 'thinking', 'timeout'].sort());
     assert.strictEqual(JSON.stringify(entry.api_keys), '[]');
     assert.strictEqual(entry.astrbot_provider_id, '');
     assert.strictEqual(entry.stream, false);
   });
 
-  check('保存载荷只有降级组 5 键且不含只读字段（T-U2）', () => {
+  check('保存载荷只发三组声明字段且不含只读/派生值（T-U2）', () => {
     const payload = ui.buildProviderPayload();
-    assert.strictEqual(JSON.stringify(Object.keys(payload.reference_fallback).sort()),
-      JSON.stringify(['caption_max_chars', 'enable', 'max_retries_per_node', 'notify_user', 'vision_timeout_seconds']));
-    assert.ok(!('vision_provider_id' in payload.reference_fallback));
-    assert.ok(!('vision_provider_ready' in payload.reference_fallback));
+    assert.deepStrictEqual(Object.keys(payload.reference_fallback).sort(),
+      ['caption_max_chars', 'caption_prompt', 'enable', 'max_retries_per_node', 'notify_user', 'timeout_seconds'].sort());
+    assert.deepStrictEqual(Object.keys(payload.reference_compress).sort(),
+      ['enable', 'jpeg_quality', 'keep_alpha', 'max_edge', 'min_mb', 'target_mb'].sort());
+    // 百度组额外带两个显式 clear 标记（三态：留空=保留，非空=替换，勾选=清空）。
+    assert.deepStrictEqual(Object.keys(payload.baidu).sort(),
+      ['api_key', 'clear_api_key', 'clear_secret_key', 'enable_enhance', 'enable_proxy',
+       'enable_upscale', 'max_image_mb', 'secret_key', 'timeout_seconds'].sort());
+    assert.strictEqual(payload.baidu.clear_api_key, false);
+    assert.strictEqual(payload.baidu.clear_secret_key, false);
+    // 只读/派生值绝不回传。
+    ['vision_provider_id', 'vision_provider_ready', 'configured', 'shared_image_mb',
+     'enhance_image_mb', 'upscale_image_mb'].forEach(key => {
+      for (const group of ['reference_fallback', 'reference_compress', 'baidu']) {
+        assert.ok(!(key in payload[group]), group + ' 不应提交 ' + key);
+      }
+    });
     assert.ok(!('experimental_reference' in payload));
   });
 
@@ -527,13 +607,21 @@ async function waitReady() {
       assert.strictEqual(CATALOG.version, live.version);
       const liveByValue = {};
       for (const entry of live.api_types) liveByValue[entry.value] = entry;
-      assert.strictEqual(CATALOG.api_types.length, live.api_types.length);
+      assert.deepStrictEqual(CATALOG.api_types.map(item => item.value), live.api_types.map(item => item.value));
+      assert.deepStrictEqual(live.groups.map(group => group.key), CATALOG.groups.map(group => group.key));
       for (const entry of CATALOG.api_types) {
         const real = liveByValue[entry.value];
         assert.ok(real, '真实 catalog 缺少 ' + entry.value);
-        assert.deepStrictEqual(entry.capabilities, real.capabilities, entry.value + ' capabilities');
-        assert.strictEqual(entry.param_mode, real.param_mode, entry.value + ' param_mode');
-        assert.deepStrictEqual(entry.fields.map(f => f.key), real.fields.map(f => f.key), entry.value + ' fields');
+        assert.strictEqual(entry.label, real.label, entry.value + ' label');
+        assert.strictEqual(entry.default_base_url, real.default_base_url, entry.value + ' default_base_url');
+        assert.strictEqual(entry.requires_base_url, real.requires_base_url, entry.value + ' requires_base_url');
+        assert.strictEqual(entry.requires_api_keys, real.requires_api_keys, entry.value + ' requires_api_keys');
+        assert.strictEqual(entry.requires_provider_id, real.requires_provider_id, entry.value + ' requires_provider_id');
+        assert.strictEqual(entry.thinking, real.thinking, entry.value + ' thinking');
+      }
+      for (const group of CATALOG.groups) {
+        const real = live.groups.find(item => item.key === group.key);
+        assert.deepStrictEqual(group.fields.map(f => f.key), real.fields.map(f => f.key), group.key + ' fields');
       }
     });
   }

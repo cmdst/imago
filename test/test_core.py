@@ -171,54 +171,65 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(enhance.enable_proxy)
         self.assertFalse(enhance.configured)
 
-    def test_enhance_config_strips_keys_and_requires_both(self):
-        # C-2：key 去空白；两把 key 齐全且开关打开才算「已配置」。
-        cfg = load_config({"enhance_config": {
-            "enable": True, "api_key": " K ", "secret_key": "S",
-        }}).enhance
+    def test_baidu_config_strips_keys_and_requires_the_pair(self):
+        # v1.4.3：增强与放大共用**一整对**凭据；去空白，任一为空即未配置（零请求）。
+        cfg = load_config({"baidu_config": {
+            "api_key": " K ", "secret_key": " S ",
+        }}).baidu
         self.assertEqual(cfg.api_key, "K")
         self.assertEqual(cfg.secret_key, "S")
         self.assertTrue(cfg.configured)
-        # 任一为空 ⇒ 未配置（插件视为没填，零请求）
-        self.assertFalse(load_config({"enhance_config": {
-            "enable": True, "api_key": "K", "secret_key": "",
-        }}).enhance.configured)
-        # 开关关闭时即使填了 key 也不算已配置
-        self.assertFalse(load_config({"enhance_config": {
-            "enable": False, "api_key": "K", "secret_key": "S",
-        }}).enhance.configured)
+        self.assertFalse(load_config({"baidu_config": {"api_key": "K"}}).baidu.configured)
+        # 旧组（enhance_config / upscale_config）退役后**不是**运行时后门：填了也不读。
+        legacy = load_config({"enhance_config": {
+            "enable": True, "api_key": "K", "secret_key": "S",
+        }}).baidu
+        self.assertFalse(legacy.configured)
+        self.assertFalse(legacy.enable_enhance)
+        self.assertFalse(legacy.enable_upscale)
 
-    def test_enhance_config_clamps_to_the_official_limits(self):
-        # C-3：数值按官方硬限 clamp（10M / 5000px / 4:1 / 5-60 s），错值不许崩也不许越界。
-        cfg = load_config({"enhance_config": {
-            "max_image_mb": 99, "max_edge": 10**6, "max_aspect": 99, "timeout_seconds": 999,
-        }}).enhance
-        self.assertEqual(
-            (cfg.max_image_mb, cfg.max_edge, cfg.max_aspect, cfg.timeout_seconds),
-            (10, 5000, 4.0, 60),
-        )
-        low = load_config({"enhance_config": {
-            "max_image_mb": 0, "max_edge": 1, "max_aspect": 0.1, "timeout_seconds": 1,
-        }}).enhance
-        self.assertEqual(
-            (low.max_image_mb, low.max_edge, low.max_aspect, low.timeout_seconds),
-            (1, 16, 1.0, 5),
-        )
-        bad = load_config({"enhance_config": {
-            "max_image_mb": "abc", "max_edge": None, "max_aspect": "", "timeout_seconds": "",
-        }}).enhance
-        self.assertEqual(
-            (bad.max_image_mb, bad.max_edge, bad.max_aspect, bad.timeout_seconds),
-            (10, 5000, 4.0, 20),
-        )
+    def test_baidu_config_clamps_shared_limits_once_for_both_endpoints(self):
+        # v1.4.3：共享容量 1-10 MB、共享超时 5-60 s，错值不许崩也不许越界；
+        # 端点有效值另按各自官方硬限夹断（增强 ≤10、放大 ≤4）。
+        cfg = load_config({"baidu_config": {
+            "max_image_mb": 99, "timeout_seconds": 999,
+        }}).baidu
+        self.assertEqual((cfg.max_image_mb, cfg.timeout_seconds), (10, 60))
+        self.assertEqual((cfg.enhance_image_mb, cfg.upscale_image_mb), (10, 4))
+        low = load_config({"baidu_config": {
+            "max_image_mb": 0, "timeout_seconds": 1,
+        }}).baidu
+        self.assertEqual((low.max_image_mb, low.timeout_seconds), (1, 5))
+        self.assertEqual((low.enhance_image_mb, low.upscale_image_mb), (1, 1))
+        bad = load_config({"baidu_config": {
+            "max_image_mb": "abc", "timeout_seconds": None,
+        }}).baidu
+        self.assertEqual((bad.max_image_mb, bad.timeout_seconds), (10, 20))
+        shared = load_config({"baidu_config": {"max_image_mb": 7}}).baidu
+        self.assertEqual((shared.enhance_image_mb, shared.upscale_image_mb), (7, 4))
 
-    def test_enhance_aspect_is_a_float_not_truncated_to_int(self):
-        # C-3b：max_aspect 是 float（4.0）；用 int() 兜底会截成 4 并与 schema 类型不符。
-        cfg = load_config({"enhance_config": {"max_aspect": 3.5}}).enhance
-        self.assertIsInstance(cfg.max_aspect, float)
-        self.assertEqual(cfg.max_aspect, 3.5)
-        # 字符串数字也接受（配置页可能存成字符串）
-        self.assertEqual(load_config({"enhance_config": {"max_aspect": "2.5"}}).enhance.max_aspect, 2.5)
+    def test_compress_mb_fields_stay_floats_and_old_int_units_are_not_read(self):
+        # v1.4.3：容量只按 MB 暴露且是小数；旧的 KB/字节键退役，不再参与解析。
+        schema = json.loads((ROOT / "_conf_schema.json").read_text("utf-8"))
+        items = schema["reference_compress_config"]["items"]
+        self.assertEqual(items["target_mb"]["type"], "float")
+        self.assertEqual(items["min_mb"]["type"], "float")
+        self.assertNotIn("target_kb", items)
+        self.assertNotIn("min_bytes", items)
+
+        cfg = load_config({"reference_compress_config": {
+            "target_mb": 0.0625, "min_mb": 0.0,
+        }}).reference_compress
+        self.assertIsInstance(cfg.target_mb, float)
+        self.assertEqual(cfg.target_mb, 0.0625)
+        self.assertEqual(cfg.target_bytes, 65_536)
+        self.assertEqual(cfg.min_bytes, 0)
+
+        legacy = load_config({"reference_compress_config": {
+            "target_kb": 64, "min_bytes": 0,
+        }}).reference_compress
+        self.assertEqual(legacy.target_mb, items["target_mb"]["default"])
+        self.assertEqual(legacy.min_mb, items["min_mb"]["default"])
 
     def test_enhance_raw_byte_limit_matches_the_base64_limit(self):
         # C-4：原图字节上限 = 10 MiB × 3/4 = 7 864 320 B，其 base64 恰好不超过 10 MiB。
@@ -253,97 +264,64 @@ class ConfigTests(unittest.TestCase):
         )
         self.assertLessEqual({"openai_chat", "dashscope_multimodal"}, set(options))
 
-    def test_enhance_schema_group_matches_the_parser(self):
-        # schema 里的 enhance_config 组与 core.config 的读取点必须一一对应：
-        # 「schema 有、解析不转发」= 用户填了却静默丢键。8 键、默认值与官方限值一致。
+    def test_baidu_schema_group_matches_the_parser(self):
+        # schema 的 baidu_config 组与 core.config 的读取点一一对应：7 键、双开关默认关、
+        # 解析结果与声明一致（schema 改了但解析没跟着改会红）。
         schema = json.loads((ROOT / "_conf_schema.json").read_text("utf-8"))
-        items = schema["enhance_config"]["items"]
+        self.assertNotIn("enhance_config", schema)
+        self.assertNotIn("upscale_config", schema)
+        items = schema["baidu_config"]["items"]
         self.assertEqual(
             set(items),
             {
-                "enable", "api_key", "secret_key", "max_image_mb",
-                "max_edge", "max_aspect", "timeout_seconds", "enable_proxy",
+                "api_key", "secret_key", "enable_enhance", "enable_upscale",
+                "timeout_seconds", "enable_proxy", "max_image_mb",
             },
         )
-        self.assertFalse(items["enable"]["default"])
+        self.assertFalse(items["enable_enhance"]["default"])
+        self.assertFalse(items["enable_upscale"]["default"])
         self.assertEqual(items["api_key"]["default"], "")
         self.assertEqual(items["secret_key"]["default"], "")
-        self.assertEqual(items["max_aspect"]["type"], "float")
-        # 默认值解析结果与 schema 声明一致（schema 改了但解析没跟着改会红）
-        defaults = load_config({}).enhance
-        self.assertEqual(defaults.enabled, items["enable"]["default"])
-        self.assertEqual(defaults.api_key, items["api_key"]["default"])
-        self.assertEqual(defaults.secret_key, items["secret_key"]["default"])
-        self.assertEqual(defaults.max_image_mb, items["max_image_mb"]["default"])
-        self.assertEqual(defaults.max_edge, items["max_edge"]["default"])
-        self.assertEqual(defaults.max_aspect, items["max_aspect"]["default"])
-        self.assertEqual(defaults.timeout_seconds, items["timeout_seconds"]["default"])
-        self.assertEqual(defaults.enable_proxy, items["enable_proxy"]["default"])
-
-    def test_upscale_schema_group_matches_the_parser(self):
-        """U12：``upscale_config`` 7 键、默认值三方一致（schema ↔ dataclass ↔ load_config）。
-
-        与增强的「分别建模」硬约束配套：放大的键**不得**借用 ``enhance_config`` 的任何
-        阈值（schema 侧独立成组），且 ``enable`` 必须默认 false（零网络零费用）。
-        """
-        schema = json.loads((ROOT / "_conf_schema.json").read_text("utf-8"))
-        self.assertIn("upscale_config", schema)
-        items = schema["upscale_config"]["items"]
-        self.assertEqual(
-            set(items),
-            {
-                "enable", "api_key", "secret_key", "max_image_mb",
-                "max_pixels", "timeout_seconds", "enable_proxy",
-            },
-        )
-        self.assertEqual(items["max_image_mb"]["type"], "int")
-        self.assertEqual(items["max_pixels"]["type"], "int")
-        # dataclass 默认值 == schema 默认值（逐键）
-        from imago_fusion.core.models import UpscaleConfig
-
-        declared = UpscaleConfig()
-        for field, key in (
-            ("enabled", "enable"),
+        defaults = load_config({}).baidu
+        for attr, key in (
             ("api_key", "api_key"),
             ("secret_key", "secret_key"),
-            ("max_image_mb", "max_image_mb"),
-            ("max_pixels", "max_pixels"),
+            ("enable_enhance", "enable_enhance"),
+            ("enable_upscale", "enable_upscale"),
             ("timeout_seconds", "timeout_seconds"),
             ("enable_proxy", "enable_proxy"),
+            ("max_image_mb", "max_image_mb"),
         ):
             with self.subTest(key=key):
-                self.assertEqual(
-                    items[key]["default"], getattr(declared, field),
-                    f"schema 默认与 UpscaleConfig 默认不一致：{key}",
-                )
-        # load_config({}) 的解析结果 == schema 默认值（解析没转发会红）
-        defaults = load_config({}).upscale
-        self.assertFalse(defaults.enabled)
-        self.assertEqual(defaults.api_key, items["api_key"]["default"])
-        self.assertEqual(defaults.secret_key, items["secret_key"]["default"])
-        self.assertEqual(defaults.max_image_mb, items["max_image_mb"]["default"])
-        self.assertEqual(defaults.max_pixels, items["max_pixels"]["default"])
-        self.assertEqual(defaults.timeout_seconds, items["timeout_seconds"]["default"])
-        self.assertEqual(defaults.enable_proxy, items["enable_proxy"]["default"])
-        # 官方硬限派生量：base64 ≤4M ⇒ 原图 3 145 728 B；乘积上限 2000×2000。
-        self.assertEqual(defaults.max_raw_bytes, 3_145_728)
-        self.assertEqual(defaults.max_pixels, 4_000_000)
-        # clamp 守卫：调高不会被接受（服务端超限也计费），调低按各自下限夹住。
-        clamped_high = load_config({
-            "upscale_config": {"max_image_mb": 99, "max_pixels": 9_999_999, "timeout_seconds": 999},
-        }).upscale
-        self.assertEqual(clamped_high.max_image_mb, 4)
-        self.assertEqual(clamped_high.max_pixels, 4_000_000)
-        self.assertEqual(clamped_high.timeout_seconds, 60)
-        clamped_low = load_config({
-            "upscale_config": {"max_image_mb": 0, "max_pixels": 1, "timeout_seconds": 1},
-        }).upscale
-        self.assertEqual(clamped_low.max_image_mb, 1)
-        self.assertEqual(clamped_low.max_pixels, 100_000)
-        self.assertEqual(clamped_low.timeout_seconds, 5)
-        # 两组配置互不串读：只填 enhance_config 不会点亮放大，反之亦然。
-        self.assertFalse(load_config({"enhance_config": {"enable": True}}).upscale.enabled)
-        self.assertFalse(load_config({"upscale_config": {"enable": True}}).enhance.enabled)
+                self.assertEqual(defaults.__getattribute__(attr), items[key]["default"])
+
+    def test_baidu_endpoint_views_keep_their_own_hard_limits(self):
+        """共享凭据/容量，但两个端点的硬限与开关各自独立。"""
+        cfg = load_config({"baidu_config": {
+            "enable_enhance": True, "enable_upscale": True, "max_image_mb": 10,
+        }}).baidu
+        enhance = cfg.enhance_view()
+        upscale = cfg.upscale_view()
+        self.assertTrue(enhance.enabled)
+        self.assertTrue(upscale.enabled)
+        self.assertEqual(enhance.max_image_mb, 10)
+        self.assertEqual(upscale.max_image_mb, 4)
+        # 官方硬限派生量：增强 base64 ≤10M ⇒ 原图 7 864 320 B；放大 ≤4M ⇒ 3 145 728 B。
+        self.assertEqual(enhance.max_raw_bytes, 7_864_320)
+        self.assertEqual(upscale.max_raw_bytes, 3_145_728)
+        # 像素乘积上限是放大侧的**固定内控**（2000×2000），不是配置键。
+        self.assertEqual(upscale.max_pixels, 4_000_000)
+        # 开关互不串读：只开增强不会点亮放大，反之亦然。
+        only_enhance = load_config({"baidu_config": {"enable_enhance": True}}).baidu
+        self.assertTrue(only_enhance.enhance_view().enabled)
+        self.assertFalse(only_enhance.upscale_view().enabled)
+        only_upscale = load_config({"baidu_config": {"enable_upscale": True}}).baidu
+        self.assertFalse(only_upscale.enhance_view().enabled)
+        self.assertTrue(only_upscale.upscale_view().enabled)
+        # 两把 Key 必须同一应用：缺一即两端点都视为未配置。
+        half = load_config({"baidu_config": {"api_key": "K"}}).baidu
+        self.assertFalse(half.enhance_view().configured)
+        self.assertFalse(half.upscale_view().configured)
 
     def test_inject_reference_note_defaults_agree_everywhere(self):
         """U18：开关默认值三方一致（schema == load_config == RuntimeConfig 默认）。"""
@@ -365,8 +343,7 @@ class ConfigTests(unittest.TestCase):
             set(schema["task_config"]["items"]),
             {
                 "generation_timeout", "llm_retry", "max_concurrent_tasks", "llm_caption",
-                "llm_caption_cm_context", "llm_caption_pregen", "at_trigger_user",
-                "inject_reference_note",
+                "llm_caption_pregen", "at_trigger_user", "inject_reference_note",
             },
         )
 

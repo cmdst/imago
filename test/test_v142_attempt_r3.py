@@ -244,7 +244,7 @@ class LocalIdentityLinkTests(_SchedulerTests):
     async def test_text_fallback_leg_is_zero_and_never_a_trim(self):
         def behaviour(config, request):
             if request.references:
-                raise ProviderError("blocked", status=400, block_reason="SAFETY")
+                raise ProviderError("This model does not support image input", status=400)
             return [ImageResult(data=b"image")]
 
         _Adapter.behaviour = staticmethod(behaviour)

@@ -5,15 +5,18 @@ import binascii
 import copy
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 from quart import jsonify, request
 
 from ..core.config import API_TYPES, load_config
 from ..core.errors import DuplicateImage
+from ..core.models import DEFAULT_FALLBACK_CAPTION_PROMPT
+from ..core.provider_defaults import PROVIDER_TYPE_DEFAULTS, provider_type_defaults
 
-try:  # v1.3.0 共享形状源（后端独占实现）；旧库上导入失败时降级为只读空目录。
+try:  # 共享形状源（后端独占实现）；旧库上导入失败时降级为只读空目录。
     from ..core import params as core_params
-except ImportError:  # pragma: no cover - 仅在未同步 v1.3.0 core 时触发
+except ImportError:  # pragma: no cover - 仅在未同步 v1.4.3 core 时触发
     core_params = None
 
 
@@ -49,6 +52,8 @@ _MISSING = object()
 
 # 节点条目的已知键（schema 形状）。保存时按“缺席=保留 / 出现=按值写入”处理，
 # 旧条目里不在表内的键原样保留，避免升级/降级时吞字段。
+# v1.4.3：``custom_params`` 已从表里删除 —— 节点级自定义参数整体退役，Schema 删键、
+# 适配器不再读取、界面不再提供控件；旧客户端若仍提交该键见 ``RETIRED_PROVIDER_FIELDS``。
 PROVIDER_FIELDS = (
     "id",
     "api_type",
@@ -65,11 +70,27 @@ PROVIDER_FIELDS = (
     "enable_proxy",
     "fallback_order",
     "thinking",
-    "custom_params",
 )
 
-# 参考图文字降级组的展示/校验描述。字段表是 WebUI 与 Web API 的唯一形状源
-# （catalog.groups 由它生成），前端不复制任何字段名。
+#: 已退役的节点级键：任何来源的写入都不再落盘（``extra`` 保留时显式剔除）。
+RETIRED_PROVIDER_FIELDS = frozenset({"custom_params"})
+
+#: 组配置里**已退役**的键：迁移器先搬走或写前阻断，这里再确保保存回路不会把它们
+#: 重新写回（否则退休键会一直漂在配置里，宿主 schema 也会判 stale）。
+RETIRED_GROUP_KEYS: dict[str, frozenset[str]] = {
+    "reference_fallback_config": frozenset({
+        "vision_timeout_seconds", "max_extra_attempts", "experimental_reference_config",
+    }),
+    "reference_compress_config": frozenset({"target_kb", "min_bytes", "max_pixels"}),
+    "baidu_config": frozenset(),
+}
+
+#: 密钥字段在快照里的固定占位符：前端把它原样回传时按“保留已保存的值”处理。
+#: 真实密钥永不出现在任何响应里（连长度也不暴露）。
+MASKED_SECRET = "********"
+
+# 三组配置的展示/校验描述。字段表是 WebUI 与 Web API 的唯一形状源
+# （``catalog.groups`` 由它生成），前端不复制任何字段名。
 GROUP_DEFS: dict[str, dict[str, Any]] = {
     "reference_fallback_config": {
         "payload": "reference_fallback",
@@ -117,14 +138,28 @@ GROUP_DEFS: dict[str, dict[str, Any]] = {
                 "help": "与“外观摘要”的 400 字上限相互独立。",
             },
             {
-                "key": "vision_timeout_seconds",
-                "label": "识图超时（秒）",
+                "key": "caption_prompt",
+                "label": "降级专用的识图提示词",
+                "control": "textarea",
+                "type": "str",
+                "default": "",
+                "default_prompt": DEFAULT_FALLBACK_CAPTION_PROMPT,
+                "help": (
+                    "这条提示词只作用于本组：参考图被明确安全拒绝时的纯文字重绘。"
+                    "留空 = 使用插件内置的专用默认识图提示词（不是副脑提示词）。"
+                    "改它不会改变副脑（optimizer_config.optimizer_prompt）；人设图降级（B）"
+                    "完全不读这条提示词、也不发起任何视觉调用。"
+                ),
+            },
+            {
+                "key": "timeout_seconds",
+                "label": "整段降级时长（秒，0 = 继承节点）",
                 "control": "number",
                 "type": "int",
-                "default": 20,
-                "min": 5,
-                "max": 60,
-                "help": "单次识图调用上限，且必须小于任务剩余预算。",
+                "default": 0,
+                "min": 0,
+                "max": 3600,
+                "help": "识别与纯文字重绘共用的总时长；0 = 使用该节点自己的超时。",
             },
             {
                 "key": "notify_user",
@@ -137,7 +172,7 @@ GROUP_DEFS: dict[str, dict[str, Any]] = {
         ],
     },
     # v1.4.1 参考图压缩组：只压缩「发往绘图节点的那一份副本」，
-    # 本地 inputs/ 原素材与出图结果都不受影响；与下面的百度增强 / 放大是两条独立链路。
+    # 本地 inputs/ 原素材与出图结果都不受影响；与百度增强/放大是两条独立链路。
     "reference_compress_config": {
         "payload": "reference_compress",
         "label": "参考图压缩",
@@ -145,7 +180,8 @@ GROUP_DEFS: dict[str, dict[str, Any]] = {
             "发往绘图节点的参考图副本会先按最长边与目标体积压缩（显式参考图、引用消息、"
             "URL/base64/data 与 Persona 参考图一视同仁）。只改这一份副本：本地的 inputs/ 原素材、"
             "任务记录与出图结果都不受影响；与「增强」「放大」是两回事，那两个开关只处理成品图。"
-            "关闭时零解码、零新增文件、零新增日志。"
+            "关闭时零解码、零新增文件、零新增日志。体积一律用 MB 表示（1 MB = 1,048,576 字节），"
+            "保存时按你输入的小数原样往返，不做两位小数截断。"
         ),
         "fields": [
             {
@@ -180,27 +216,27 @@ GROUP_DEFS: dict[str, dict[str, Any]] = {
                 "help": "范围 40-95。未达标时按 10 递减重试，最低不低于 40。",
             },
             {
-                "key": "target_kb",
-                "label": "目标体积（KB）",
+                "key": "target_mb",
+                "label": "目标体积（MB）",
                 "control": "number",
-                "type": "int",
-                "default": 128,
-                "min": 32,
-                "max": 2048,
+                "type": "float",
+                "default": 0.125,
+                "min": 0.03125,
+                "max": 2,
                 "help": (
-                    "范围 32-2048，按 1 KB = 1024 字节计算。这是软目标，不是硬限制："
-                    "达不到就发最小候选并标注 target_unmet，不会为了达标把图压坏。"
+                    "范围 0.03125-2 MB（1 MB = 16,777,216/16 = 1,048,576 字节）。这是软目标，"
+                    "不是硬限制：达不到就发最小候选并标注 target_unmet，不会为了达标把图压坏。"
                 ),
             },
             {
-                "key": "min_bytes",
-                "label": "压缩起点（字节）",
+                "key": "min_mb",
+                "label": "压缩起点（MB）",
                 "control": "number",
-                "type": "int",
-                "default": 32768,
+                "type": "float",
+                "default": 0.03125,
                 "min": 0,
-                "max": 1048576,
-                "help": "小于该字节数的参考图原样发送（零解码）；0 = 所有参考图都参与压缩。",
+                "max": 1,
+                "help": "小于该体积的参考图原样发送（零解码）；0 = 所有参考图都参与压缩。",
             },
             {
                 "key": "keep_alpha",
@@ -210,15 +246,87 @@ GROUP_DEFS: dict[str, dict[str, Any]] = {
                 "default": False,
                 "help": "关闭时按白底 JPEG 压缩（体积更小）；开启时保留 alpha 输出 PNG。",
             },
+        ],
+    },
+    # v1.4.3 百度合组：一整对凭据 + 两个独立 Boolean 开关 + 共享超时/代理/容量。
+    # 两组旧配置（enhance_config / upscale_config）由迁移器合并，本组不再读写旧键。
+    "baidu_config": {
+        "payload": "baidu",
+        "label": "百度图像增强（共享凭据）",
+        "description": (
+            "清晰度增强（尺寸不变）与无损放大（长宽各 2×）共用同一对百度「图像增强与特效」凭据、"
+            "同一个 Base64 容量、同一个超时与代理开关，但各自保留开关、默认双关。"
+            "两把 Key 必须属于同一个应用；任一为空即视为未配置，插件不发起任何请求、也不产生费用。"
+            "每张成品图按次计费，失败/跳过都保留上一级产物。"
+        ),
+        "fields": [
             {
-                "key": "max_pixels",
-                "label": "像素总数上限（像素）",
+                "key": "api_key",
+                "label": "API Key",
+                "control": "secret",
+                "type": "str",
+                "default": "",
+                "secret": True,
+                "help": (
+                    "明文存插件配置（核心 schema 没有 password 类型），不要贴群、贴日志或截图。"
+                    "留空 = 保留已保存的值；要删除请勾选下面的“清除”。"
+                ),
+            },
+            {
+                "key": "secret_key",
+                "label": "Secret Key",
+                "control": "secret",
+                "type": "str",
+                "default": "",
+                "secret": True,
+                "help": "与 API Key 成对使用，必须是同一个应用；任一为空即视为未配置。",
+            },
+            {
+                "key": "enable_enhance",
+                "label": "启用清晰度增强（输出尺寸不变）",
+                "control": "switch",
+                "type": "bool",
+                "default": False,
+                "help": "按次计费；控制台必须在同一应用里勾选「图像清晰度增强」，否则会以 error_code=6 降级。",
+            },
+            {
+                "key": "enable_upscale",
+                "label": "启用无损放大（长宽各 2×）",
+                "control": "switch",
+                "type": "bool",
+                "default": False,
+                "help": "按次计费；这是另一个控制台勾选项（「图像无损放大」），勾了增强不等于勾了放大。",
+            },
+            {
+                "key": "timeout_seconds",
+                "label": "单张超时（秒，两端点共用）",
                 "control": "number",
                 "type": "int",
-                "default": 40000000,
-                "min": 1000000,
-                "max": 100000000,
-                "help": "范围 1000000-100000000。像素总数超过该值的参考图不参与压缩。",
+                "default": 20,
+                "min": 5,
+                "max": 60,
+                "help": "增强与放大各自按这个预算计算单张调用。",
+            },
+            {
+                "key": "enable_proxy",
+                "label": "两个端点都走插件出站代理",
+                "control": "switch",
+                "type": "bool",
+                "default": False,
+                "help": "与节点自己的代理开关相互独立。",
+            },
+            {
+                "key": "max_image_mb",
+                "label": "共享容量（MB，Base64）",
+                "control": "number",
+                "type": "int",
+                "default": 10,
+                "min": 1,
+                "max": 10,
+                "help": (
+                    "范围 1-10 MB。增强端硬限 10 MB、放大端硬限 4 MB，分别取 min(共享, 上限)："
+                    "共享 10 时实际是增强 10 / 放大 4。超限的图在本地跳过，不产生请求与费用。"
+                ),
             },
         ],
     },
@@ -277,26 +385,32 @@ def _text(value) -> str:
 
 
 def _catalog() -> dict[str, Any]:
-    """把后端 ``core.params`` 的共享形状整理成 GET 的 ``catalog``。"""
-    catalog: dict[str, Any] = {"version": 1, "api_types": []}
-    if core_params is None:
-        catalog["thinking_values"] = []
-        catalog["thinking_labels"] = {}
-        catalog["groups"] = _groups_meta()
-        return catalog
-    builder = getattr(core_params, "build_catalog", None)
-    if callable(builder):
-        try:
-            built = builder()
-            if isinstance(built, Mapping):
-                catalog.update(built)
-        except Exception:  # pragma: no cover - 共享形状损坏时不让页面整体 500
-            pass
-    catalog.setdefault("version", 1)
-    catalog.setdefault("api_types", [])
-    catalog["thinking_values"] = [str(item) for item in getattr(core_params, "THINKING_VALUES", ())]
-    catalog["thinking_labels"] = dict(getattr(core_params, "THINKING_LABELS", {}) or {})
-    catalog["groups"] = _groups_meta()
+    """协议目录：七种稳定 ID + 中文显示名 + 默认地址 + 思考承载字段。
+
+    这里**只**翻译显示名，``value`` 永远是存量配置里的英文协议值；默认地址是
+    「新建节点或仍为空/未手改时」的回填来源，不是运行时兜底地址（运行时仍用配置里
+    实际存的值）。节点级参数字段表已随 ``custom_params`` 一起退役。
+    """
+    thinking_values = [str(item) for item in getattr(core_params, "THINKING_VALUES", ())]
+    catalog: dict[str, Any] = {
+        "version": 2,
+        "api_types": [],
+        "thinking_values": thinking_values,
+        "thinking_labels": dict(getattr(core_params, "THINKING_LABELS", {}) or {}),
+        "groups": _groups_meta(),
+    }
+    for item in PROVIDER_TYPE_DEFAULTS:
+        catalog["api_types"].append({
+            "value": item.api_type,
+            "label": item.label,
+            "default_base_url": item.default_base_url,
+            "requires_base_url": item.requires_base_url,
+            "requires_api_keys": item.requires_api_keys,
+            "requires_provider_id": item.requires_provider_id,
+            "thinking": (
+                core_params.thinking_carrier(item.api_type) if core_params is not None else ""
+            ) or "none",
+        })
     return catalog
 
 
@@ -310,24 +424,39 @@ def _api_type_set() -> set[str]:
 
 
 def _api_type_meta(api_type: str) -> dict[str, Any]:
+    """取某协议的目录项（未知类型给“无地址/无思考”的保守形状）。"""
     for entry in _api_type_entries():
         if str(entry.get("value", "")) == api_type:
             return dict(entry)
-    return {"value": api_type, "label": api_type, "param_mode": "ignored", "fields": [],
-            "capabilities": {"quality": "none", "thinking": "none", "references": "none"}}
+    fallback = provider_type_defaults(api_type)
+    return {
+        "value": api_type,
+        "label": fallback.label if fallback else api_type,
+        "default_base_url": fallback.default_base_url if fallback else "",
+        "requires_base_url": fallback.requires_base_url if fallback else True,
+        "requires_api_keys": fallback.requires_api_keys if fallback else True,
+        "requires_provider_id": fallback.requires_provider_id if fallback else False,
+        "thinking": "none",
+    }
 
 
-def _parse_params(text: str, api_type: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    if core_params is None:
-        return {}, []
-    parser = getattr(core_params, "parse_custom_params", None)
-    if not callable(parser):
-        return {}, []
+def _origin(url: str) -> tuple[str, str, int] | None:
+    """把接口地址归约成 ``(scheme, host, port)``；无法解析返回 None。
+
+    只用于「换主机是否要重新确认凭据」的比较：默认端口按 scheme 归一
+    （https→443 / http→80），其余原样比较，路径不参与。
+    """
     try:
-        params, errors = parser(text, api_type)
-    except Exception:  # pragma: no cover - 解析器异常不应让 GET 失败
-        return {}, [{"line": 0, "key": "", "reason": "parse_failed", "message": "参数解析失败"}]
-    return dict(params or {}), [dict(item) for item in (errors or []) if isinstance(item, Mapping)]
+        parsed = urlsplit(str(url or "").strip())
+    except ValueError:
+        return None
+    if not parsed.scheme or not parsed.hostname:
+        return None
+    scheme = parsed.scheme.lower()
+    port = parsed.port
+    if port is None:
+        port = {"https": 443, "http": 80}.get(scheme, 0)
+    return (scheme, parsed.hostname.lower(), port)
 
 
 def _groups_meta() -> list[dict[str, Any]]:
@@ -404,11 +533,22 @@ def _coerce_group_value(
 
 
 def _group_values_from(raw: Mapping[str, Any] | None, definition: Mapping[str, Any]) -> dict[str, Any]:
+    """把一组配置投影成前端形状。
+
+    密钥字段**永不回显**：已保存则给固定占位符 :data:`MASKED_SECRET`，未保存给空串；
+    同时给 ``*_configured`` 布尔值，让面板能显示“已配置/未配置”而不暴露长度。
+    """
     stored = dict(raw or {})
     values: dict[str, Any] = {}
     for field in definition["fields"]:
-        value, ok = _coerce_group_value(field, stored.get(field["key"], field["default"]), strict=False)
-        values[field["key"]] = value if ok else field["default"]
+        key = field["key"]
+        if field.get("secret"):
+            configured = bool(_text(stored.get(key, "")).strip())
+            values[key] = MASKED_SECRET if configured else ""
+            values[f"{key}_configured"] = configured
+            continue
+        value, ok = _coerce_group_value(field, stored.get(key, field["default"]), strict=False)
+        values[key] = value if ok else field["default"]
     return values
 
 
@@ -437,13 +577,22 @@ def _group_warnings(
 
 
 def _provider_complete(item: Mapping[str, Any]) -> bool:
-    """节点是否配置完整（与 ``core.config.load_config`` 的判据一致）。"""
+    """节点是否配置完整（与 ``core.config.load_config`` 的判据一致）。
+
+    判据来自 :mod:`core.provider_defaults`：原生节点只需要 Provider ID；HTTP 协议
+    需要地址与至少一把 Key。节点级参数已退役，不再参与完整性判断。
+    """
     if not str(item.get("id", "")).strip():
         return False
     api_type = str(item.get("api_type", ""))
-    if api_type == "astrbot_native":
+    meta = _api_type_meta(api_type)
+    if meta.get("requires_provider_id"):
         return bool(str(item.get("astrbot_provider_id", "")).strip())
-    return bool(str(item.get("base_url", "")).strip() and _line_items(item.get("api_keys", [])))
+    needs_url = bool(meta.get("requires_base_url", True))
+    needs_keys = bool(meta.get("requires_api_keys", True))
+    has_url = bool(str(item.get("base_url", "")).strip())
+    has_keys = bool(_line_items(item.get("api_keys", [])))
+    return (has_url or not needs_url) and (has_keys or not needs_keys)
 
 
 def _provider_enabled(item: Mapping[str, Any]) -> bool:
@@ -579,8 +728,6 @@ class PageAPI:
                 provider_id = f"未命名节点 {index + 1}"
             api_type = str(item.get("api_type", ""))
             meta = _api_type_meta(api_type)
-            raw_params = str(item.get("custom_params", "") or "")
-            params, param_errors = _parse_params(raw_params, api_type)
             keys = _line_items(item.get("api_keys", []))
             enabled = _provider_enabled(item)
             configured.append(
@@ -589,11 +736,15 @@ class PageAPI:
                     "api_type": api_type,
                     "enabled": enabled,
                     "thinking": str(item.get("thinking", "") or ""),
-                    "custom_params": raw_params,
-                    "params": params,
-                    "param_errors": param_errors,
-                    "param_mode": str(meta.get("param_mode", "ignored")),
-                    "capabilities": dict(meta.get("capabilities") or {}),
+                    # v1.4.3：节点级参数整体退役 —— 快照里没有 custom_params/params/
+                    # param_errors/param_mode/capabilities；只保留“这个协议叫什么、
+                    # 默认地址是什么、思考走哪个字段”这类只读元信息。
+                    "label": str(meta.get("label", api_type)),
+                    "default_base_url": str(meta.get("default_base_url", "")),
+                    "requires_base_url": bool(meta.get("requires_base_url", True)),
+                    "requires_api_keys": bool(meta.get("requires_api_keys", True)),
+                    "requires_provider_id": bool(meta.get("requires_provider_id", False)),
+                    "thinking_carrier": str(meta.get("thinking", "none")),
                     "model": str(item.get("model", "")),
                     "reference_image_limit": _safe_int(item.get("reference_image_limit"), 0, 0),
                     "available_models": [str(value) for value in (item.get("available_models", []) or [])],
@@ -642,6 +793,17 @@ class PageAPI:
         fallback = group_snapshots["reference_fallback"]
         fallback["vision_provider_id"] = vision_provider_id
         fallback["vision_provider_ready"] = bool(vision_provider_id and vision_provider_id in chat_ids)
+        # 百度合组：快照只给**派生提示**（有效容量、凭据是否成对），不回显任何密钥。
+        # 派生值不参与保存回路（前端只回传字段表里声明的键）。
+        baidu_raw = dict(self.plugin.raw_config.get("baidu_config") or {})
+        shared_mb = min(10, _safe_int(baidu_raw.get("max_image_mb"), 10, 1))
+        baidu = group_snapshots["baidu"]
+        baidu["configured"] = bool(
+            _text(baidu_raw.get("api_key", "")).strip() and _text(baidu_raw.get("secret_key", "")).strip()
+        )
+        baidu["shared_image_mb"] = shared_mb
+        baidu["enhance_image_mb"] = min(shared_mb, 10)
+        baidu["upscale_image_mb"] = min(shared_mb, 4)
         return {
             "providers": configured,
             "catalog": _catalog(),
@@ -775,6 +937,19 @@ class PageAPI:
                     )
                 native = api_type == "astrbot_native"
 
+                # v1.4.3：节点级自定义参数已退役。旧页面/旧客户端如果仍提交内容，
+                # 明确拒绝（400，整单零写入），既不写回配置也不“看起来保存成功”；
+                # 缺席或空串视为“没有这个字段”，因此旧页面原样保存仍然可行。
+                if "custom_params" in item and item.get("custom_params") not in (None, ""):
+                    return _err(
+                        f"节点「{provider_id}」提交了已退役的节点参数（custom_params）："
+                        "v1.4.3 起节点级自定义参数整体移除，请改用调用时的独立参数。",
+                        400,
+                        code="node_params_retired",
+                        field="custom_params",
+                        index=index,
+                    )
+
                 def warn(code: str, key: str, message: str):
                     warnings.append({"code": code, "key": key, "node": provider_id, "message": message})
 
@@ -841,13 +1016,6 @@ class PageAPI:
                             thinking = candidate
                         else:
                             warn("param_invalid_value", "thinking", f"节点「{provider_id}」的思考档位无效，已保留原值。")
-
-                custom_params = text_field(
-                    "custom_params",
-                    str(old.get("custom_params", "") or ""),
-                    label="高级参数",
-                    strip=False,
-                )
 
                 if "available_models" in item:
                     raw_models = item.get("available_models")
@@ -926,6 +1094,40 @@ class PageAPI:
                     stream = _as_bool(old.get("stream", False), False)[0]
 
                 base_url = text_field("base_url", str(old.get("base_url", "")).strip(), label="接口地址")
+
+                # v1.4.3：宿主原生面板没有跨兄弟字段的实时联动（模板列表只在新建行套默认值），
+                # 所以这里做一次可证明安全的「保存归一」：
+                #   ① 新建节点没填地址 ⇒ 按协议默认地址补齐（仅当协议确实声明了默认值）；
+                #   ② 已有节点地址仍等于「上一协议的默认地址」（＝未手改）且协议变了 ⇒ 跟到新协议默认地址。
+                # 手填地址、出站代理地址与默认地址为空（原生 / 自定义）时一律原样保留，绝不猜测。
+                protocol_meta = _api_type_meta(api_type)
+                protocol_default = str(protocol_meta.get("default_base_url") or "").strip()
+                old_api_type = str(old.get("api_type") or "").strip()
+                old_default = ""
+                if old_api_type and old_api_type != api_type:
+                    old_default = str(_api_type_meta(old_api_type).get("default_base_url") or "").strip()
+                if not native and not base_url and protocol_default:
+                    base_url = protocol_default
+                    warn(
+                        "base_url_default_applied",
+                        "base_url",
+                        f"节点「{provider_id}」新建时没填接口地址，已按协议默认值补齐：{protocol_default}",
+                    )
+                elif (
+                    not native
+                    and base_url
+                    and old_default
+                    and protocol_default
+                    and base_url == old_default
+                    and protocol_default != old_default
+                ):
+                    base_url = protocol_default
+                    warn(
+                        "base_url_default_followed",
+                        "base_url",
+                        f"节点「{provider_id}」的地址仍是上一接口的默认值，已随接口类型改为：{protocol_default}",
+                    )
+
                 model = text_field("model", str(old.get("model", "")).strip(), label="模型")
                 default_size = text_field(
                     "default_size",
@@ -933,7 +1135,30 @@ class PageAPI:
                     label="默认尺寸",
                 )
 
-                extra = {key: value for key, value in old.items() if key not in PROVIDER_FIELDS and key != "__template_key"}
+                # v1.4.3：换主机不得把既有密钥悄悄发往新域。只要节点里还存着 Key，
+                # 且本次提交的地址 origin（scheme/host/port）与已保存的不同（含从空地址
+                # 变成有地址），就必须在本次一并提交新 Key 或显式清空，否则整单拒绝。
+                if not native and stored_keys and base_url and not clear_keys and not submitted_keys:
+                    new_origin = _origin(base_url)
+                    stored_origin = _origin(str(old.get("base_url", "")).strip())
+                    if new_origin is not None and new_origin != stored_origin:
+                        return _err(
+                            f"节点「{provider_id}」的目标主机已变更：已保存的 API Key 不会自动发往新域。"
+                            "请重新填写该主机的 API Key，或先勾选“清空 API Key”并确认。",
+                            400,
+                            code="cross_host_requires_keys",
+                            field="api_keys",
+                            index=index,
+                        )
+
+                # 未知键原样保留（升级/降级不吞字段），但已退役的节点级键绝不写回。
+                extra = {
+                    key: value
+                    for key, value in old.items()
+                    if key not in PROVIDER_FIELDS
+                    and key not in RETIRED_PROVIDER_FIELDS
+                    and key != "__template_key"
+                }
                 entry = {
                     **extra,
                     "id": provider_id,
@@ -951,7 +1176,6 @@ class PageAPI:
                     "enable_proxy": enable_proxy,
                     "fallback_order": fallback_order,
                     "thinking": thinking,
-                    "custom_params": custom_params,
                     "__template_key": "provider",
                 }
 
@@ -990,62 +1214,13 @@ class PageAPI:
                         }
                     )
 
-                capabilities = dict(_api_type_meta(api_type).get("capabilities") or {})
-                param_mode = str(_api_type_meta(api_type).get("param_mode", "ignored"))
-                if thinking and str(capabilities.get("thinking", "none")) == "none":
+                carrier = str(_api_type_meta(api_type).get("thinking", "none"))
+                if thinking and carrier == "none":
                     warn(
                         "thinking_ignored",
                         "thinking",
                         f"节点「{provider_id}」的思考档位会保存但不会发送（{api_type} 没有思考字段）；切换接口后仍保留。",
                     )
-
-                # FF-09：区分「未声明但会透传」与「原生节点根本不发」，不写空头承诺。
-                _params, param_errors = _parse_params(custom_params, api_type)
-                for error in param_errors:
-                    if str(error.get("reason", "")) != "unknown_for_type":
-                        continue
-                    key = str(error.get("key", ""))
-                    if key == "quality" and api_type == "openai_image":
-                        continue
-                    if param_mode == "ignored":
-                        message = (
-                            f"节点「{provider_id}」的参数「{key}」不会被发送：原生节点由 AstrBot Provider 处理，"
-                            "插件不发送自定义参数；该键只保留在配置里。"
-                        )
-                    else:
-                        message = (
-                            f"节点「{provider_id}」的参数「{key}」未获 {api_type} 公开声明支持，会原样透传给服务端；"
-                            "服务端可能返回 400，插件不会自动重试，也不会因此触发参考图降级。"
-                        )
-                    warnings.append(
-                        {
-                            "code": "param_unsupported_for_type",
-                            "key": key,
-                            "api_type": api_type,
-                            "node": provider_id,
-                            "param_mode": param_mode,
-                            "passthrough": param_mode != "ignored",
-                            "message": message,
-                        }
-                    )
-                # 原生节点把鉴权交给 AstrBot Provider，本插件不发送任何自定义参数：
-                # 已解析出的键也要明确告知“只保存、不会发送”，不留空头承诺。
-                if param_mode == "ignored" and custom_params.strip():
-                    for key in _params:
-                        warnings.append(
-                            {
-                                "code": "param_unsupported_for_type",
-                                "key": key,
-                                "api_type": api_type,
-                                "node": provider_id,
-                                "param_mode": param_mode,
-                                "passthrough": False,
-                                "message": (
-                                    f"节点「{provider_id}」的参数「{key}」不会被发送：原生节点由 AstrBot Provider 处理，"
-                                    "插件不发送自定义参数；该键只保留在配置里。"
-                                ),
-                            }
-                        )
 
                 updates[provider_id] = entry
                 seen.add(provider_id)
@@ -1110,14 +1285,63 @@ class PageAPI:
                 return _err(f"{definition['label']}配置格式无效", 400, code="invalid_request", field=payload_key)
             warnings.extend(_group_warnings(name, definition, payload, provider_ids=group_provider_ids))
             old_group = dict(self.plugin.raw_config.get(name) or {})
+            # 已退役的键不再写回（迁移器已搬走/阻断；宿主 schema 也会判 stale）。
+            for retired in RETIRED_GROUP_KEYS.get(name, frozenset()):
+                old_group.pop(retired, None)
             for field in definition["fields"]:
                 key = field["key"]
+                if field.get("secret"):
+                    # 密钥三态：缺席/空串/掩码占位符 = 保留；非空且不是占位符 = 替换；
+                    # clear_<key>=true = 清除。真实值永不回显，也不进任何 warning 文本。
+                    clear, clear_ok = _as_bool(payload.get(f"clear_{key}", False), False)
+                    if f"clear_{key}" in payload and not clear_ok:
+                        warnings.append({
+                            "code": "param_invalid_value",
+                            "key": f"{name}.{key}",
+                            "message": f"{definition['label']}的「{field['label']}」清除标记取值无效，已忽略。",
+                        })
+                        clear = False
+                    if clear:
+                        old_group[key] = ""
+                        continue
+                    if key not in payload:
+                        continue
+                    raw_secret = payload.get(key)
+                    if not isinstance(raw_secret, str):
+                        warnings.append({
+                            "code": "param_invalid_value",
+                            "key": f"{name}.{key}",
+                            "message": f"{definition['label']}的「{field['label']}」必须是文本，已保留原值。",
+                        })
+                        continue
+                    candidate = raw_secret.strip()
+                    if not candidate or candidate == MASKED_SECRET:
+                        continue
+                    old_group[key] = candidate
+                    continue
                 if key not in payload:
                     continue
                 value, ok = _coerce_group_value(field, payload[key], strict=True, provider_ids=group_provider_ids)
                 if ok:
                     old_group[key] = value
             merged_groups[name] = old_group
+
+        # 百度合组：开关打开但两把 Key 未成对时如实提示（运行时会零请求，不静默计费）。
+        baidu_group = merged_groups.get("baidu_config")
+        if baidu_group is not None:
+            paired = bool(
+                _text(baidu_group.get("api_key", "")).strip()
+                and _text(baidu_group.get("secret_key", "")).strip()
+            )
+            if not paired and (baidu_group.get("enable_enhance") or baidu_group.get("enable_upscale")):
+                warnings.append({
+                    "code": "baidu_keys_incomplete",
+                    "key": "baidu_config.api_key",
+                    "message": (
+                        "百度开关已打开，但 API Key / Secret Key 未成对齐全："
+                        "插件不会发起任何百度请求（也不会产生费用），补齐两把 Key 后自动生效。"
+                    ),
+                })
 
         optimizer_present = "optimizer_provider_id" in body or "vision_provider_id" in body
         old_optimizer = dict(self.plugin.raw_config.get("optimizer_config", {}) or {})

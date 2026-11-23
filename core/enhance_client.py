@@ -19,7 +19,7 @@
 3. 不改 ``task.state`` / ``task.stage``：增强属于 ``PROCESSING_RESULT`` 阶段。
 
 代理：``core/network.py`` 与 ``services/scheduler._ProxySession`` 都**不动**；需要
-代理时本模块自己按「``enhance_config.enable_proxy`` 且顶层 ``proxy_url`` 非空」在
+代理时本模块自己按「``baidu_config.enable_proxy`` 且顶层 ``proxy_url`` 非空」在
 请求里传 ``proxy=``（与 ``_ProxySession`` 同语义）。代理地址**绝不进日志**。
 """
 

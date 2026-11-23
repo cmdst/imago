@@ -1,5 +1,41 @@
 # 更新日志
 
+## [1.4.3] - 2026-11-23
+
+**一句话**：把配置面收拢成一套可迁移的契约，退役三处历史暗门（节点级 `custom_params`、ChatMemory 配文上下文、指令参考图预识图），并把百度两个能力合并成一套共享凭据；升级走独立迁移器，无损则写、不无损则写前阻断。
+
+### 新增
+
+- **独立迁移器** `tools/migrate_v143.py`（纯标准库，默认 dry-run）：把 1.4.1/1.4.2 的 `enhance_config` + `upscale_config` 合并为 `baidu_config`（整对凭据逐字节搬运、容量按两端点可接受区间求交、超时取共享值），`target_kb`/`min_bytes` 精确换算成 `target_mb`/`min_mb`，`max_extra_attempts` 迁移成 `max_retries_per_node`；`vision_timeout_seconds`、`max_pixels`、`llm_caption_cm_context`、`optimizer_config.reference_caption` 只在迁移时识别、迁移后删除。半对/异对凭据、显式空值冲突、旧有效值更严等情况**在写入前阻断**并给出稳定原因码；`--apply` 先做 0600 原字节备份，再以临时文件 + fsync + 原子替换落盘，失败保留原件与备份。
+- **百度共享配置组** `baidu_config`（7 键）：一套 `api_key`/`secret_key`、共享 `timeout_seconds` / `enable_proxy` / `max_image_mb`，两个独立开关 `enable_enhance`（尺寸不变）与 `enable_upscale`（长宽各 2×，在增强之后）。增强有效容量 `min(共享,10)`、放大 `min(共享,4)`；任一 Key 为空即视为未配置，零请求、零费用。
+- **七协议中文显示名与默认地址**：`openai_image`「OpenAI 图像接口」、`openai_chat`「OpenAI 对话接口」、`gemini_official`「Gemini 官方接口」、`dashscope_multimodal`「百炼多模态接口」、`custom_endpoint`「自定义 JSON 接口」、`astrbot_native`「AstrBot 原生服务」、`xai_image`「xAI 图像接口」。宿主配置面板通过 `labels` 元数据展示中文，选项值仍是稳定英文 ID；插件管理台切换接口时只回填「空地址」或「未手改的上一协议默认值」。
+- **指令与指令组中文说明**：19 条指令/指令组（含 7 条额度子指令）都有可直接显示的功能说明，来自同一张 `core.commands.COMMAND_DESCRIPTIONS`；只加说明，不改指令名、别名与管理员权限。
+- **插件 Logo**：根目录 `logo.png`（256×256 PNG，与发布源逐字节一致）。
+
+### 变更
+
+- **参考图压缩只按 MB 配置**：`target_mb` / `min_mb` 为小数（1 MB = 1,048,576 B），保存再读不截断；像素总数上限改为固定内控（16,777,216，读头即判、不解码），配置面不再有像素旋钮。
+- **参考图文字降级只看"实发角色"**：只有真正发出过 Persona 图的任务才允许用静态身份文本走纯文字腿；显式参考图与 Persona 图都没发时不降级，绝不会把 Persona 图送去视觉模型。降级阶段改为**单一共享时钟**：`min(任务剩余, 节点可用时长, 配置阶段时长)`，视觉与全部文字尝试共用同一个截止时间，不再逐次重置；任务总预算仍然是唯一能产生 `TIMED_OUT` 的时钟。
+- **关系声明按实发子集判定**：纯文字腿的图片/附件/关系声明恒为零，且不残留上一轮图片指令；真实带图请求继续遵守 `task_config.inject_reference_note`（默认开）。
+- **换目标主机必须重填密钥**：插件页在切换接口/改地址时不会把既有 Key 发往新主机；服务端保存同样拒绝（`cross_host_requires_keys`），要么提交新 Key，要么取消启用。宿主面板走核心 Schema 校验，插件页的自动回填只是插件页能力。
+
+### 退役
+
+- **节点级 `custom_params`（高级参数原文）**：Schema 键、管理台文本框、`/providers` 快照/保存、七种适配器的节点级合并通路全部移除；旧页面提交非空值会被 400 拒绝且整单零写入，提交空值或不提交仍可正常保存。调用级参数（LLM 工具的 `extra_params`）与独立 `thinking` / `default_size` 保留。
+- **ChatMemory 配文上下文**（`task_config.llm_caption_cm_context`）与 `optimizer_config.reference_caption`：配置键、运行时字段、提示词与预生成/投递两个时点的读取路径全部删除；普通配文、人设语气、预生成与 `@` 行为不变。
+- **参考图"预识图"**：只保留降级阶段按需识图（A 步骤），其提示词是独立配置项 `reference_fallback_config.caption_prompt`，留空恢复专用默认，不读取副脑提示词，也不影响 B 纯文字重试。
+
+### 升级
+
+从 1.4.1/1.4.2 升级必须**先跑迁移器再换代码**：
+
+```bash
+python tools/migrate_v143.py --config /path/to/imago_fusion_config.json          # 预检（默认 dry-run）
+python tools/migrate_v143.py --config /path/to/imago_fusion_config.json --apply  # 备份后原子写入
+```
+
+预检输出只给路径、行号与稳定原因码，不打印密钥。任何阻断项都必须在写入前解决，不要手工改半对凭据。
+
 ## [1.4.2] - 2026-11-20
 
 ### 🐛 核心修复 (Bug Fixes)

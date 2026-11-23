@@ -99,9 +99,10 @@ def _file_uri_with_key(uri: str, api_key: str, api_host: str) -> str:
 class GeminiAdapter(ProviderAdapter):
     """Gemini ``generateContent`` 图像生成。
 
-    v1.3.0 起：``size`` 折算 ``imageConfig.aspectRatio``；节点参数 ``image_size``
-    写 ``imageConfig.imageSize``（分辨率档，不是质量）；``thinking`` 仅在
+    ``size`` 折算 ``imageConfig.aspectRatio``；调用级 ``image_size`` 写
+    ``imageConfig.imageSize``（分辨率档，不是质量）；``thinking`` 仅在
     ``core.params.GEMINI_THINKING_CAPS`` 显式声明的模型上发送 ``thinkingLevel``。
+    节点级参数已于 v1.4.3 退役，请求体只合并调用级 ``extra_params``。
     """
 
     _dedicated = frozenset({"size", "image_size"})
@@ -112,10 +113,11 @@ class GeminiAdapter(ProviderAdapter):
             {"inlineData": {"mimeType": image.mime_type, "data": base64.b64encode(image.data).decode()}}
             for image in request.references
         )
-        params = self.merged_params(request, reserved={"size"})
-        # image_size 有专属容器（imageConfig.imageSize），先取出再记其余无容器键。
-        image_size = str(params.pop("image_size", "") or "").strip().upper()
-        self.log_param_errors()
+        params = self.request_params(request, reserved=self._dedicated)
+        # image_size 有专属容器（imageConfig.imageSize）：节点级参数退役后，它只剩
+        # 调用级入口；因为属于专用槽（``_dedicated``），必须直接从 ``extra_params``
+        # 读取，不能指望它留在通用参数里。
+        image_size = str((request.extra_params or {}).get("image_size", "") or "").strip().upper()
         # BF-08：Gemini 没有 quality 容器，但冻结契约要求"显式质量例外传递"——
         # 不映射成 image_size/thinking，原样放进 generationConfig（厂商可拒绝），
         # 并提示该模型未声明支持，绝不宣称已支持。
@@ -126,9 +128,9 @@ class GeminiAdapter(ProviderAdapter):
                     "（该模型未声明支持 quality，供应商可能拒绝）",
                 )
         generation_config: dict = {"responseModalities": ["TEXT", "IMAGE"]}
-        # 尺寸真正生效（F2）：取值口径 = 调用级 → 节点参数 → 节点默认；识别不出比例
-        # 时不写 imageConfig，保持 v1.2.2 的请求体不变。
-        ratio = _aspect_ratio(request.size or self.node_size() or self.config.default_size)
+        # 尺寸真正生效（F2）：取值口径 = 调用级 → 节点默认（节点级参数已退役）；
+        # 识别不出比例时不写 imageConfig，保持 v1.2.2 的请求体不变。
+        ratio = _aspect_ratio(request.size or self.config.default_size)
         image_config: dict = {}
         if ratio:
             image_config["aspectRatio"] = ratio

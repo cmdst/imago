@@ -5,8 +5,10 @@
 **实际出站形状与调用顺序**，不是内部实现细节——所以文字请求"没有图片"这件事
 是在适配器收到的 ``request.references`` 上验的，而不是读某个标志位。
 
-与 v1.3.0 的口径差（本轮反转）：
-- 可触发原因从 {image_unsupported, image_invalid, safety} 收窄为**仅 safety**；
+与 v1.3.0 / v1.4.0 的口径差（v1.4.3 反转回来）：
+- 可触发原因只有**附件可归因**的 {image_unsupported, image_invalid}（且要有证据）；
+  ``safety``（明确内容政策拒绝）与 ``text_rejected`` 一律不转文字，不用文字绕开
+  供应商策略；
 - 作用域从"任务级末尾救援"改为"节点内"，文字阶段失败就结束该节点；
 - 额度是**每节点纯文字调用总数**（N，0..3），不是"额外次数"，也不按模型刷新。
 """
@@ -27,14 +29,23 @@ from imago_fusion.core.models import (
     TaskState,
 )
 from imago_fusion.core.prompting import REFERENCE_RELATION_SUFFIX
+from imago_fusion.core.references import CAPTION_MAX_IMAGES
 from imago_fusion.services import scheduler as scheduler_module
+from imago_fusion.core.prompting import fallback_notice_text
 from imago_fusion.services.scheduler import (
-    FALLBACK_NOTICE_TEXT,
     FALLBACK_TEXT_HEADER,
     TaskScheduler,
 )
 
 IMAGE = b"\x89PNG\r\n\x1a\n-fake-bytes"
+
+
+def _degrade_then_transient(config, request, key, index):
+    """带图腿 ⇒ 附件可归因拒绝（进文字阶段）；文字腿 ⇒ 5xx（唯一可重试类）。"""
+
+    if request.references:
+        raise ProviderError("This model does not support image input", status=400)
+    raise ProviderError("upstream 503", status=503)
 
 
 class DummySession:
@@ -150,14 +161,16 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
         return task
 
     @staticmethod
-    def _safety():
-        return ProviderError("blocked", status=400, block_reason="SAFETY")
+    def _attachment_rejected():
+        # v1.4.3：能触发降级的是"附件本身不可用"，不是"内容被政策拒绝"。
+        return ProviderError("This model does not support image input", status=400)
+
 
     # ---------------------------------------------------------------- T-S1
-    async def test_safety_rejected_node_retries_once_without_images(self):
+    async def test_attachment_rejected_node_retries_once_without_images(self):
         def behaviour(config, request, key, index):
             if index == 0:
-                raise self._safety()
+                raise self._attachment_rejected()
             return [ImageResult(data=b"image")]
 
         _Adapter.behaviour = behaviour
@@ -186,7 +199,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_text_failure_ends_node_and_next_node_starts_with_images(self):
         def behaviour(config, request, key, index):
             if config.id == "node_a":
-                raise self._safety()
+                raise self._attachment_rejected()
             return [ImageResult(data=b"node-b")]
 
         _Adapter.behaviour = behaviour
@@ -205,17 +218,15 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
         # 每个节点各自识图一次：A 一次，B 没有安全拒绝所以不再识图。
         self.assertEqual(len(self.captioner.calls), 1)
         info = task.runtime["reference_fallback"]
-        # N=1：纯文字那一次**仍然**是安全拒绝，次数用尽 ⇒ exhausted（不是 text_failed），
-        # 本节点照样结束，B 重新带图（t4/F1 回归口径）。
-        self.assertEqual([node["outcome"] for node in info["nodes"]], ["exhausted"])
+        # 文字腿撞上的是同一个"附件不可用"错误：它不可重试，所以本节点以
+        # text_failed 结束（exhausted 只留给"可重试故障把额度用完"），B 重新带图。
+        self.assertEqual([node["outcome"] for node in info["nodes"]], ["text_failed"])
 
     # ---------------------------------------------------------------- T-S3
     async def test_quota_three_gives_exactly_three_text_calls(self):
-        def behaviour(config, request, key, index):
-            # 每一次都被判安全拒绝：额度决定"最多撞几次"，N=3 → 恰 3 次纯文字。
-            raise self._safety()
-
-        _Adapter.behaviour = behaviour
+        # 带图腿被拒（附件可归因）⇒ 进文字阶段；文字腿是 5xx ⇒ 值得再花额度。
+        # 额度决定"最多撞几次"，N=3 → 恰 3 次纯文字。
+        _Adapter.behaviour = _degrade_then_transient
         runtime = _runtime(
             providers=(_provider(),),
             reference_fallback=ReferenceFallbackConfig(enable=True, max_retries_per_node=3),
@@ -239,10 +250,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
 
     # ---------------------------------------------------------------- T-S4
     async def test_quota_one_gives_exactly_one_text_call(self):
-        def behaviour(config, request, key, index):
-            raise self._safety()
-
-        _Adapter.behaviour = behaviour
+        _Adapter.behaviour = _degrade_then_transient
         runtime = _runtime(providers=(_provider(),))
         scheduler = self._scheduler(runtime)
         task = self._task()
@@ -257,7 +265,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
     # ---------------------------------------------------------------- T-S5
     async def test_quota_zero_keeps_image_only_routing(self):
         def behaviour(config, request, key, index):
-            raise self._safety()
+            raise self._attachment_rejected()
 
         _Adapter.behaviour = behaviour
         runtime = _runtime(
@@ -278,7 +286,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
 
     # ---------------------------------------------------------------- T-S6
     async def test_disabled_feature_has_no_runtime_key_and_no_extra_calls(self):
-        _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._safety())
+        _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._attachment_rejected())
         runtime = _runtime(
             providers=(_provider(),),
             reference_fallback=ReferenceFallbackConfig(enable=False, max_retries_per_node=3),
@@ -298,7 +306,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_quota_is_per_node_and_not_refreshed_per_model(self):
         def behaviour(config, request, key, index):
             if config.id == "node_a":
-                raise self._safety()
+                raise self._attachment_rejected()
             return [ImageResult(data=b"node-b")]
 
         _Adapter.behaviour = behaviour
@@ -312,10 +320,11 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
             results = await scheduler._generate(task)
         finally:
             await scheduler.close()
-        # A 的 m1 安全拒绝 → 2 次纯文字（额度耗尽）→ 直接进 B，既不回 m2、也不再识图。
+        # A 的 m1 被拒 → 一次纯文字（本节点的文字阶段就此结束，换模型不刷新额度）
+        # → 直接进 B；B 自己带图，不再识图。
         self.assertEqual(
             [(call[0], call[1], call[2]) for call in _Adapter.calls],
-            [("node_a", "m1", 1), ("node_a", "m1", 0), ("node_a", "m1", 0), ("node_b", "model", 1)],
+            [("node_a", "m1", 1), ("node_a", "m1", 0), ("node_b", "model", 1)],
         )
         self.assertTrue(results)
         self.assertEqual(len(self.captioner.calls), 1)
@@ -323,7 +332,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
     # ---------------------------------------------------------------- T-S9
     async def test_text_request_keeps_rejected_attempt_snapshot(self):
         def behaviour(config, request, key, index):
-            raise self._safety()
+            raise self._attachment_rejected()
 
         _Adapter.behaviour = behaviour
         runtime = _runtime(providers=(_provider(),))
@@ -348,7 +357,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
     # ---------------------------------------------------------------- T-S10
     async def test_config_is_read_once_per_generate(self):
         def behaviour(config, request, key, index):
-            raise self._safety() if index == 0 else ProviderError("boom", status=400)
+            raise self._attachment_rejected() if index == 0 else ProviderError("boom", status=400)
 
         _Adapter.behaviour = behaviour
         runtime = _runtime(
@@ -367,13 +376,13 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
 
     # ---------------------------------------------------------------- T-S11
     async def test_budget_gate_skips_before_vision(self):
-        _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._safety())
+        _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._attachment_rejected())
         runtime = _runtime(providers=(_provider(),))
         scheduler = self._scheduler(runtime)
         task = self._task()
         try:
             with self.assertRaises(ProviderError):
-                await scheduler._generate(task, remaining=54)
+                await scheduler._generate(task, remaining=0)
         finally:
             await scheduler.close()
         self.assertEqual(self.captioner.calls, [])
@@ -382,7 +391,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
 
     # ---------------------------------------------------------------- T-S12
     async def test_cancelled_task_stops_the_whole_generation(self):
-        _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._safety())
+        _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._attachment_rejected())
         runtime = _runtime(providers=(_provider(),))
         scheduler = self._scheduler(runtime)
         task = self._task()
@@ -400,10 +409,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
 
     # ---------------------------------------------------------------- T-S13
     async def test_text_prompt_is_byte_identical_across_retries(self):
-        def behaviour(config, request, key, index):
-            raise self._safety()
-
-        _Adapter.behaviour = behaviour
+        _Adapter.behaviour = _degrade_then_transient
         runtime = _runtime(
             providers=(_provider(),),
             reference_fallback=ReferenceFallbackConfig(enable=True, max_retries_per_node=2),
@@ -422,11 +428,13 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_notice_respects_notify_user(self):
         def behaviour(config, request, key, index):
             if index == 0:
-                raise self._safety()
+                raise self._attachment_rejected()
             return [ImageResult(data=b"image")]
 
         _Adapter.behaviour = behaviour
-        for notify, expected in ((True, FALLBACK_NOTICE_TEXT), (False, "")):
+        # 文案按**可归因的真实原因**取（这里=附件不可用），不冒充平台政策结论。
+        notice = fallback_notice_text("image_unsupported")
+        for notify, expected in ((True, notice), (False, "")):
             _Adapter.calls = []
             _Adapter.requests = []
             self.captioner = _Captioner()
@@ -448,7 +456,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_nodes_failing_raises_last_error(self):
         def behaviour(config, request, key, index):
             if index == 0:
-                raise self._safety()
+                raise self._attachment_rejected()
             raise ProviderError("text stage boom", status=400)
 
         _Adapter.behaviour = behaviour
@@ -465,7 +473,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_successful_text_retry_is_not_polluted(self):
         def behaviour(config, request, key, index):
             if index == 0:
-                raise self._safety()
+                raise self._attachment_rejected()
             return [ImageResult(data=b"text-image")]
 
         _Adapter.behaviour = behaviour
@@ -484,7 +492,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_runtime_evidence_shape(self):
         def behaviour(config, request, key, index):
             if index == 0:
-                raise self._safety()
+                raise self._attachment_rejected()
             return [ImageResult(data=b"image")]
 
         _Adapter.behaviour = behaviour
@@ -496,13 +504,16 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await scheduler.close()
         info = task.runtime["reference_fallback"]
-        self.assertEqual(
-            set(info),
-            {"attempted", "mode", "vision_calls", "text_attempts", "extra_attempts", "reason", "nodes", "notice"},
+        self.assertTrue(
+            {
+                "attempted", "mode", "vision_calls", "text_attempts", "extra_attempts",
+                "reason", "nodes", "notice",
+            }
+            <= set(info)
         )
         self.assertEqual(info["extra_attempts"], info["text_attempts"])
         node = info["nodes"][0]
-        self.assertEqual(node["kind"], "safety")
+        self.assertEqual(node["kind"], "image_unsupported")
         self.assertEqual(node["node"], "node_a")
         self.assertEqual(node["model"], "model")
         self.assertEqual(node["outcome"], "succeeded")
@@ -510,13 +521,11 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(node["vision_calls"], 1)
 
     # ---------------------------------------------------------------- T-S18
-    async def test_no_output_error_keeps_priority(self):
-        def behaviour(config, request, key, index):
-            if index == 0:
-                raise NoOutputError("empty", status=200, block_reason="SAFETY")
-            raise NoOutputError("text stage empty", status=200)
-
-        _Adapter.behaviour = behaviour
+    async def test_safety_no_output_does_not_degrade(self):
+        # 结构化 safety（含 HTTP 200）明确是内容政策拒绝：不转文字、不烧视觉额度。
+        _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(
+            NoOutputError("empty", status=200, block_reason="SAFETY")
+        )
         runtime = _runtime(providers=(_provider(),))
         scheduler = self._scheduler(runtime)
         task = self._task()
@@ -525,11 +534,13 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
                 await scheduler._generate(task)
         finally:
             await scheduler.close()
-        self.assertEqual(task.runtime["reference_fallback"]["reason"], "text_failed")
+        self.assertEqual([call[2] for call in _Adapter.calls], [1])
+        self.assertEqual(self.captioner.calls, [])
+        self.assertNotIn("reference_fallback", task.runtime)
 
     # ---------------------------------------------------------------- T-S19
-    async def test_too_many_references_skips_with_capacity(self):
-        _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._safety())
+    async def test_many_references_cap_the_caption_input(self):
+        _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._attachment_rejected())
         refs = [ImageInput(IMAGE, "image/png") for _ in range(5)]
         runtime = _runtime(providers=(_provider(),))
         scheduler = self._scheduler(runtime)
@@ -539,11 +550,14 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
                 await scheduler._generate(task)
         finally:
             await scheduler.close()
-        self.assertEqual(self.captioner.calls, [])
-        self.assertEqual([call[2] for call in _Adapter.calls], [5])
+        # 识图只取前 ``CAPTION_MAX_IMAGES`` 张（省钱也省时）；多出来的图不拒绝请求。
+        self.assertEqual(len(self.captioner.calls), 1)
+        self.assertEqual(len(self.captioner.calls[0]["images"]), CAPTION_MAX_IMAGES)
+        # 带图腿发的是**全部** 5 张（用户原样提交），文字腿仍是纯文字。
+        self.assertEqual([call[2] for call in _Adapter.calls], [5, 0])
         info = task.runtime["reference_fallback"]
-        self.assertEqual(info["reason"], "capacity")
-        self.assertEqual(info["nodes"][0]["outcome"], "skipped")
+        self.assertEqual(info["nodes"][0]["outcome"], "text_failed")
+        self.assertEqual(info["vision_calls"], 1)
 
     # ---------------------------------------------------------------- T-S20
     async def test_text_prompt_drops_relation_suffix_and_position_words(self):
@@ -551,7 +565,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
 
         def behaviour(config, request, key, index):
             if index == 0:
-                raise self._safety()
+                raise self._attachment_rejected()
             return [ImageResult(data=b"image")]
 
         _Adapter.behaviour = behaviour
@@ -578,7 +592,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
 
     # ---------------------------------------------------------------- T-S21
     async def test_vision_failure_blocks_text_generation(self):
-        _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._safety())
+        _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._attachment_rejected())
         self.captioner = _Captioner(error=RuntimeError("vision down"))
         runtime = _runtime(providers=(_provider(),))
         scheduler = self._scheduler(runtime)
@@ -596,7 +610,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
 
     # ---------------------------------------------------------------- T-S22
     async def test_empty_caption_blocks_text_generation(self):
-        _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._safety())
+        _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._attachment_rejected())
         self.captioner = _Captioner(text="")
         runtime = _runtime(providers=(_provider(),))
         scheduler = self._scheduler(runtime)
@@ -611,7 +625,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
 
     # ---------------------------------------------------------------- T-S23
     async def test_prompt_unrebuildable_skips_before_vision(self):
-        _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._safety())
+        _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._attachment_rejected())
         runtime = _runtime(providers=(_provider(),))
         scheduler = self._scheduler(runtime)
         task = self._task()
@@ -626,7 +640,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
 
     # ---------------------------------------------------------------- T-S24
     async def test_no_vision_provider_skips_before_vision(self):
-        _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._safety())
+        _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._attachment_rejected())
         runtime = _runtime(providers=(_provider(),), vision_provider_id="")
         scheduler = self._scheduler(runtime)
         task = self._task()
@@ -647,7 +661,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
             _runtime(
                 providers=(_provider(),),
                 reference_fallback=ReferenceFallbackConfig(
-                    enable=True, max_retries_per_node=2, vision_timeout_seconds=5,
+                    enable=True, max_retries_per_node=2, timeout_seconds=5,
                 ),
             ),
             captioner=advancing,
@@ -658,8 +672,9 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(scheduler_module.time, "monotonic", lambda: clock["now"]):
             outcome = await scheduler._text_stage(
                 task, scheduler.config_getter(), attempt, request,
-                {"kind": "safety", "evidence": "block:SAFETY"},
+                {"kind": "image_unsupported", "convertible": True, "evidence": "text"},
                 status=200, deadline=clock["now"] + 40.5, text_quota=2,
+                explicit_count=1,
             )
         info = task.runtime["reference_fallback"]
         # 识图发过一次；余量跌到 10s（< 15s 保护线）⇒ 一次纯文字都不发起。
@@ -687,14 +702,14 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
         advancing = _Captioner(text="一名短发女性", on_call=lambda: clock.update(now=1290.0))
 
         def behaviour(config, request, key, index):
-            raise self._safety()
+            raise self._attachment_rejected()
 
         _Adapter.behaviour = behaviour
         runtime = _runtime(
             providers=(_provider(),),
             generation_timeout=300,
             reference_fallback=ReferenceFallbackConfig(
-                enable=True, max_retries_per_node=2, vision_timeout_seconds=5,
+                enable=True, max_retries_per_node=2, timeout_seconds=5,
             ),
         )
         scheduler = self._scheduler(runtime, captioner=advancing)
@@ -725,8 +740,8 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_non_safety_text_failure_stops_even_with_quota_left(self):
         def behaviour(config, request, key, index):
             if index == 0:
-                raise self._safety()
-            raise ProviderError("upstream 500", status=500)
+                raise self._attachment_rejected()
+            raise ProviderError("text request rejected", status=400)
 
         _Adapter.behaviour = behaviour
         runtime = _runtime(
@@ -755,7 +770,7 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_attempt_errors_marks_text_attempts(self):
         def behaviour(config, request, key, index):
             if index == 0:
-                raise self._safety()
+                raise self._attachment_rejected()
             raise ProviderError("boom", status=400)
 
         _Adapter.behaviour = behaviour

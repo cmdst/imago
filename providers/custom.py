@@ -10,18 +10,17 @@ from ..core.params import format_param
 class CustomEndpointAdapter(ProviderAdapter):
     """自定义 JSON 接口（``free`` 模式：未知参数整包透传给 ``parameters``）。
 
-    v1.3.0 起：节点 ``custom_params`` 与调用级 ``extra_params`` 合并后放入
-    ``parameters``（调用级覆盖节点级）；``size``/``aspect_ratio`` 用专用槽；调用级
-    ``extra_params`` 里的布尔/整数按 JSON 标量发送，其余保持字符串。
+    节点级参数已于 v1.4.3 退役：只有调用级 ``extra_params`` 进入 ``parameters``；
+    ``size``/``aspect_ratio`` 用专用槽；调用级参数里的布尔/整数按 JSON 标量发送，
+    其余保持字符串。
     """
 
     _dedicated = frozenset({"size"})
 
     async def generate(self, session, request: GenerationRequest, api_key: str) -> list:
         size = self.effective_size(request)
-        params = self.merged_params(request, reserved=self._dedicated)
-        self.log_param_errors()
-        self.thinking_decision()  # custom 不自动注入思考；需要时由用户显式写参
+        params = self.request_params(request, reserved=self._dedicated)
+        self.thinking_decision()  # custom 不自动注入思考；调用级参数可显式给
         parameters = {
             key: self._scalar(value) for key, value in params.items()
         }

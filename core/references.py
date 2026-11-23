@@ -391,9 +391,10 @@ class RejectionVerdict:
     """一次失败尝试的拒绝判定结果。
 
     ``kind`` 取值：``image_unsupported`` / ``image_invalid`` / ``safety`` /
-    ``text_rejected`` / ``unknown``。``convertible`` 是 v1.3.0 遗留的"可直接改
-    文字重绘"标记，v1.4.0 的降级判据只认 ``kind == "safety"`` 且 ``evidence``
-    非空（``services.scheduler`` 的 ``_is_safety_rejection``）。
+    ``text_rejected`` / ``unknown``。``convertible`` 表示"这次失败可归因到附件本身、
+    且允许改写成纯文字"：**v1.4.3 的降级判据 = ``convertible`` 且 ``evidence`` 非空**
+    （``services.scheduler`` 的 ``_conversion_verdict``）。``safety``（明确的整次内容
+    政策拒绝）恒为 ``False``，因此永远不借文字绕开。
     """
 
     kind: str = "unknown"

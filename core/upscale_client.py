@@ -443,7 +443,7 @@ class BaiduUpscaler:
             )
         elif exc.kind == "config":
             self._warn_once(
-                f"upscale_config:{code}",
+                f"upscale_request:{code}",
                 "放大 失败：请求参数被拒（error_code=%s），本次任务改为保留上一级结果。",
                 code,
             )

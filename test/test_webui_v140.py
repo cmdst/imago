@@ -1,10 +1,19 @@
-"""IMAGO·FUSION v1.4.0 Web API / WebUI 专属回归。
+"""IMAGO·FUSION 双配置面回归（v1.4.0 建立，v1.4.3 逐条改写）。
 
 覆盖双界面契约的读写形状：catalog 单一来源、三态保存、密钥不回显、类型切换、
-主节点停用语义、参考图文字降级单组（v1.4.0 起实验遮挡整组删除）与原子性；
-并以子进程运行 ``test/test_webui_v140.js``，验证真实 ``app.js`` 的渲染与载荷。
+主节点停用语义、三组参考图策略与原子性；并以子进程运行
+``test/test_webui_v140.js``，验证真实 ``app.js`` 的渲染与载荷。
 
-v1.4.0 新增契约用例（§10.5）：T-P1..T-P5 / T-U3 / T-Y1。
+v1.4.3 改写说明（逐条按批准行为替换，不删用例凑绿）：
+* 节点级 ``custom_params`` 整体退役 —— 快照不再下发 ``params``/``param_errors``/
+  ``param_mode``/``capabilities``，提交非空旧值写前拒绝（``node_params_retired``），
+  磁盘上的历史残留只识别不参与运行；
+* catalog 升到 version 2，只描述「协议 → 中文显示名 / 默认地址 / 必填项 / 思考承载」，
+  不再下发每协议字段表；
+* 参考图策略三组并存：文字降级（含 ``caption_prompt`` 与共享 ``timeout_seconds``）、
+  参考图压缩（MB 小数）、百度共享配置（一对凭据 + 两个开关）。
+
+v1.4.0 保留的契约用例（§10.5）：T-P1..T-P5 / T-U3 / T-Y1。
 """
 
 from __future__ import annotations
@@ -20,7 +29,11 @@ import pytest
 from quart import Quart
 
 from imago_fusion.core.config import load_config
-from imago_fusion.integrations.web_api import PROVIDER_FIELDS, PageAPI
+from imago_fusion.integrations.web_api import (
+    PROVIDER_FIELDS,
+    RETIRED_PROVIDER_FIELDS,
+    PageAPI,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 JS_TEST = REPO_ROOT / "test" / "test_webui_v140.js"
@@ -108,6 +121,8 @@ def base_config():
                 "default_size": "1024x1024",
                 "timeout": 180,
                 "thinking": "high",
+                # v1.4.2 及更早版本写在节点上的高级参数原文：v1.4.3 只识别、不再
+                # 参与运行；保存一次就会被清掉（见 TestProvidersSave）。
                 "custom_params": "quality=high\nfoo=bar",
                 "extra_legacy": {"keep": True},
             },
@@ -135,7 +150,8 @@ def base_config():
             "enable": False,
             "max_retries_per_node": 1,
             "caption_max_chars": 200,
-            "vision_timeout_seconds": 20,
+            "caption_prompt": "",
+            "timeout_seconds": 0,
             "notify_user": True,
         },
     }
@@ -183,65 +199,95 @@ def save(env, body):
 
 # ---------------------------------------------------------------- catalog / GET
 class TestProvidersRead:
-    def test_provider_fields_are_the_frozen_sixteen(self):
-        assert len(PROVIDER_FIELDS) == 16
+    def test_provider_fields_are_the_frozen_fifteen(self):
+        assert len(PROVIDER_FIELDS) == 15
         assert set(PROVIDER_FIELDS) == {
             "enabled", "id", "api_type", "base_url", "api_keys", "astrbot_provider_id",
             "stream", "enable_proxy", "fallback_order", "model", "reference_image_limit",
-            "available_models", "default_size", "timeout", "thinking", "custom_params",
+            "available_models", "default_size", "timeout", "thinking",
         }
+        # 节点级高级参数已退役：字段表里没有它，但仍登记在「只识别不写回」名单里。
+        assert "custom_params" not in PROVIDER_FIELDS
+        assert RETIRED_PROVIDER_FIELDS == frozenset({"custom_params"})
 
-    def test_catalog_has_seven_types_and_openai_image_thinking_is_complexity(self, env):
+    def test_catalog_v2_only_translates_labels(self, env):
         catalog = get_state(env)["catalog"]
-        assert catalog["version"] == 1
-        values = [entry["value"] for entry in catalog["api_types"]]
-        assert values == [
+        assert catalog["version"] == 2
+        # 稳定英文协议 ID 原样保留、顺序冻结；中文只出现在 label 上。
+        assert [entry["value"] for entry in catalog["api_types"]] == [
             "openai_image", "openai_chat", "gemini_official", "dashscope_multimodal",
             "custom_endpoint", "astrbot_native", "xai_image",
         ]
-        by_value = {entry["value"]: entry for entry in catalog["api_types"]}
-        assert by_value["openai_image"]["capabilities"]["thinking"] == "complexity"
-        assert by_value["openai_chat"]["capabilities"]["thinking"] == "reasoning_effort"
-        assert by_value["gemini_official"]["capabilities"]["thinking"] == "thinking_level"
-        for value in ("dashscope_multimodal", "custom_endpoint", "astrbot_native", "xai_image"):
-            assert by_value[value]["capabilities"]["thinking"] == "none"
-        expected = {
-            "openai_image": ("native", "complexity", "edits"),
-            "openai_chat": ("none", "reasoning_effort", "inline"),
-            "gemini_official": ("undocumented", "thinking_level", "inline"),
-            "dashscope_multimodal": ("none", "none", "array"),
-            "custom_endpoint": ("none", "none", "array"),
-            "astrbot_native": ("none", "none", "inline"),
-            "xai_image": ("undocumented", "none", "edits"),
+        assert {entry["value"]: entry["label"] for entry in catalog["api_types"]} == {
+            "openai_image": "OpenAI 图像接口",
+            "openai_chat": "OpenAI 对话接口",
+            "gemini_official": "Gemini 官方接口",
+            "dashscope_multimodal": "百炼多模态接口",
+            "custom_endpoint": "自定义 JSON 接口",
+            "astrbot_native": "AstrBot 原生服务",
+            "xai_image": "xAI 图像接口",
         }
-        for value, (quality, thinking, references) in expected.items():
-            caps = by_value[value]["capabilities"]
-            assert (caps["quality"], caps["thinking"], caps["references"]) == (quality, thinking, references), value
-
-    def test_catalog_quality_allows_unknown_for_type_passthrough(self, env):
-        catalog = get_state(env)["catalog"]
         by_value = {entry["value"]: entry for entry in catalog["api_types"]}
-        assert by_value["openai_image"]["capabilities"]["quality"] == "native"
-        assert by_value["xai_image"]["capabilities"]["quality"] == "undocumented"
-        assert "quality" not in [field["key"] for field in by_value["xai_image"]["fields"]]
+        # 思考承载随协议不同（openai_image→complexity、chat→reasoning_effort、
+        # gemini→thinking_level），其余协议没有承载 → "none"。
+        assert [by_value[value]["thinking"] for value in by_value] == [
+            "complexity", "reasoning_effort", "thinking_level", "none", "none", "none", "none",
+        ]
+        # 默认地址与必填项是「表单初值」的唯一来源，native/custom 没有地址。
+        assert by_value["openai_image"]["default_base_url"] == "https://api.openai.com/v1"
+        assert by_value["openai_chat"]["default_base_url"] == "https://api.openai.com/v1"
+        assert by_value["gemini_official"]["default_base_url"] == (
+            "https://generativelanguage.googleapis.com/v1beta"
+        )
+        assert by_value["dashscope_multimodal"]["default_base_url"].endswith(
+            "/api/v1/services/aigc/multimodal-generation/generation"
+        )
+        assert by_value["xai_image"]["default_base_url"] == "https://api.x.ai/v1"
+        assert by_value["astrbot_native"]["default_base_url"] == ""
+        assert by_value["custom_endpoint"]["default_base_url"] == ""
+        assert by_value["astrbot_native"]["requires_provider_id"] is True
+        assert by_value["astrbot_native"]["requires_base_url"] is False
+        for value in ("openai_image", "openai_chat", "gemini_official",
+                      "dashscope_multimodal", "custom_endpoint", "xai_image"):
+            assert by_value[value]["requires_provider_id"] is False, value
+            assert by_value[value]["requires_base_url"] is True, value
 
-    def test_catalog_groups_only_expose_reference_policy_groups(self, env):
+    def test_catalog_carries_no_per_protocol_field_table(self, env):
+        catalog = get_state(env)["catalog"]
+        # v1.4.3：节点级参数退役后，catalog 不再下发每协议字段表/能力三元组；
+        # quality 之类的值只能由调用级参数（extra_params）传入。
+        for entry in catalog["api_types"]:
+            assert set(entry) == {
+                "value", "label", "default_base_url",
+                "requires_base_url", "requires_api_keys", "requires_provider_id",
+                "thinking",
+            }, entry["value"]
+            assert "fields" not in entry and "capabilities" not in entry
+        # 协议目录自身不含 quality 字样（压缩组的 jpeg_quality 属于另一个域）。
+        assert "quality" not in json.dumps(catalog["api_types"], ensure_ascii=False)
+
+    def test_catalog_groups_are_the_three_v143_groups(self, env):
         groups = {group["key"]: group for group in get_state(env)["catalog"]["groups"]}
-        # v1.4.0：实验遮挡组整组删除；v1.4.1 起「参考图策略」是两组合法成员
-        # （文字降级 + 参考图压缩），压缩组自己的字段语义由 test_webui_v141.py 深检。
-        assert set(groups) == {"reference_fallback_config", "reference_compress_config"}
+        # v1.4.3：「参考图与成品图」三组 —— 文字降级、参考图压缩、百度共享配置。
         assert [group["key"] for group in get_state(env)["catalog"]["groups"]] == [
-            "reference_fallback_config", "reference_compress_config",
+            "reference_fallback_config", "reference_compress_config", "baidu_config",
         ]
         group = groups["reference_fallback_config"]
         assert [field["key"] for field in group["fields"]] == [
             "enable", "max_retries_per_node", "caption_max_chars",
-            "vision_timeout_seconds", "notify_user",
+            "caption_prompt", "timeout_seconds", "notify_user",
         ]
-        serialized = json.dumps(group, ensure_ascii=False)
+        serialized = json.dumps(groups, ensure_ascii=False)
         for obsolete in ("occluder_provider_id", "occlusion_prompt", "max_images",
-                         "max_extra_attempts", "depends_on"):
-            assert obsolete not in serialized
+                         "max_extra_attempts", "vision_timeout_seconds", "target_kb",
+                         "min_bytes", "max_pixels", "depends_on"):
+            assert obsolete not in serialized, obsolete
+        # 百度组：一对秘钥 + 两个开关 + 共享超时/代理/容量。
+        baidu = groups["baidu_config"]
+        assert [field["key"] for field in baidu["fields"]] == [
+            "api_key", "secret_key", "enable_enhance", "enable_upscale",
+            "timeout_seconds", "enable_proxy", "max_image_mb",
+        ]
     def test_get_never_echoes_api_keys(self, env):
         _status, text = request(env[0])
         body = json.dumps(text, ensure_ascii=False)
@@ -251,16 +297,26 @@ class TestProvidersRead:
         assert main["api_keys_configured"] is True
         assert "api_keys" not in main
 
-    def test_node_carries_new_fields_and_parsed_params(self, env):
+    def test_node_carries_protocol_meta_and_no_param_channel(self, env):
         main = next(item for item in get_state(env)["providers"] if item["id"] == "main")
         assert main["enabled"] is True
         assert main["thinking"] == "high"
-        assert main["custom_params"] == "quality=high\nfoo=bar"
-        assert main["params"]["quality"] == "high"
-        assert main["params"]["foo"] == "bar"
-        assert main["param_mode"] == "typed"
-        assert main["capabilities"]["thinking"] == "complexity"
-        assert any(error["reason"] == "unknown_for_type" for error in main["param_errors"])
+        assert main["thinking_carrier"] == "complexity"
+        assert main["label"] == "OpenAI 图像接口"
+        assert main["default_base_url"] == "https://api.openai.com/v1"
+        assert main["requires_base_url"] is True
+        assert main["requires_api_keys"] is True
+        assert main["requires_provider_id"] is False
+        # 节点级参数的四个通道全部消失：原文、解析结果、错误、模式、能力表。
+        for gone in ("custom_params", "params", "param_errors", "param_mode", "capabilities"):
+            assert gone not in main, gone
+        # 历史残留仍在磁盘上（只识别不运行），但快照不得回显原文。
+        assert env[2]["providers"][0]["custom_params"] == "quality=high\nfoo=bar"
+
+        native = next(item for item in get_state(env)["providers"] if item["id"] == "native")
+        assert native["thinking_carrier"] == "none"
+        assert native["requires_provider_id"] is True
+        assert native["requires_base_url"] is False
 
     def test_stored_primary_wins_even_with_worse_fallback_order(self, env):
         state = get_state(env)
@@ -321,8 +377,9 @@ class TestProvidersSave:
         stored = env[2]["providers"][0]
         assert stored["model"] == "gpt-image-1"
         assert stored["thinking"] == "high"
-        assert stored["custom_params"] == "quality=high\nfoo=bar"
         assert stored["api_keys"] == ["sk-main", "sk-backup"]
+        # 未提交的旧节点参数残留到不了磁盘：保存一次即清（它已不是运行入口）。
+        assert "custom_params" not in stored
         assert stored["timeout"] == 180
         assert stored["fallback_order"] == 5
         assert stored["enabled"] is True
@@ -337,7 +394,7 @@ class TestProvidersSave:
         stored = env[2]["providers"][0]
         assert stored["enabled"] is False
         assert stored["thinking"] == ""
-        assert stored["custom_params"] == ""
+        assert "custom_params" not in stored
         assert stored["model"] == ""
         assert stored["fallback_order"] == 0
         assert stored["default_size"] == ""
@@ -397,23 +454,25 @@ class TestProvidersSave:
         assert env[2]["providers"][0]["api_keys"] == []
         assert env[2]["providers"][0]["enabled"] is False
 
-    def test_type_switch_keeps_shared_fields_and_zeroes_native_only(self, env):
+    def test_type_switch_keeps_shared_fields_and_address(self, env):
+        # 手填地址（不是任何协议默认值）不得被切换动作改写；密钥/模型同样保留。
         status, payload = save(env, {"providers": [{
             "id": "main", "api_type": "xai_image",
-            "enabled": True, "thinking": "max", "custom_params": "resolution=2k",
+            "enabled": True, "thinking": "max",
         }]})
         assert status == 200, payload
         stored = env[2]["providers"][0]
         assert stored["api_type"] == "xai_image"
         assert stored["thinking"] == "max"
-        assert stored["custom_params"] == "resolution=2k"
         assert stored["base_url"] == "https://api.invalid/v1"
         assert stored["model"] == "gpt-image-1"
         assert stored["api_keys"] == ["sk-main", "sk-backup"]
         assert stored["astrbot_provider_id"] == ""
         assert stored["stream"] is False
+        assert "custom_params" not in stored
         main = next(item for item in payload["providers"] if item["id"] == "main")
-        assert main["param_mode"] == "typed"
+        # xAI 没有思考承载 → 只保存不发送。
+        assert main["thinking_carrier"] == "none"
 
     def test_native_requires_provider_id(self, env):
         status, payload = save(env, {"providers": [{
@@ -481,14 +540,24 @@ class TestProvidersSave:
         assert payload["ok"] is False
         assert dict(env[2]) == before
 
-    def test_param_unsupported_warning_for_typed_type(self, env):
+    def test_node_params_are_rejected_before_any_write(self, env):
+        # 旧客户端仍可能提交 custom_params：写前拒绝，配置一个字节都不动。
+        before = copy.deepcopy(dict(env[2]))
         status, payload = save(env, {"providers": [{
             "id": "main", "api_type": "xai_image",
             "custom_params": "quality=high",
         }]})
-        assert status == 200
-        assert any(w["code"] == "param_unsupported_for_type" for w in payload["warnings"])
-        assert env[2]["providers"][0]["custom_params"] == "quality=high"
+        assert status == 400
+        assert payload["error"]["code"] == "node_params_retired"
+        assert payload["error"]["field"] == "custom_params"
+        assert dict(env[2]) == before
+        assert env[2].saved == 0
+        # 空串等价于「旧页面原样保存」，不触发拒绝；但也不会被写回磁盘。
+        status, payload = save(env, {"providers": [{
+            "id": "main", "api_type": "xai_image", "custom_params": "",
+        }]})
+        assert status == 200, payload
+        assert "custom_params" not in env[2]["providers"][0]
 
     def test_thinking_ignored_warning_for_unsupported_protocol(self, env):
         status, payload = save(env, {"providers": [{
@@ -756,18 +825,56 @@ class TestConfigGroups:
     def test_fallback_group_writes_and_clamps(self, env):
         status, payload = save(env, {"reference_fallback": {
             "enable": True, "max_retries_per_node": 9, "caption_max_chars": 999,
-            "vision_timeout_seconds": 1, "notify_user": False,
+            "timeout_seconds": 1, "notify_user": False,
         }})
         assert status == 200, payload
         stored = env[2]["reference_fallback_config"]
         assert stored["enable"] is True
         assert stored["max_retries_per_node"] == 3
         assert stored["caption_max_chars"] == 400
-        assert stored["vision_timeout_seconds"] == 5
+        # 共享降级时长 0..3600：0 = 继承节点超时，1 秒是合法的小值（不再是 5..60）。
+        assert stored["timeout_seconds"] == 1
         assert stored["notify_user"] is False
         assert payload["reference_fallback"]["enable"] is True
+        assert payload["reference_fallback"]["timeout_seconds"] == 1
+        from imago_fusion.integrations.web_api import GROUP_DEFS as _GROUP_DEFS
+
+        timeout_field = next(
+            field for field in _GROUP_DEFS["reference_fallback_config"]["fields"]
+            if field["key"] == "timeout_seconds"
+        )
+        assert (timeout_field["min"], timeout_field["max"]) == (0, 3600)
         # 旧键不再被写入，也不会因为被提交而复活。
-        assert "max_extra_attempts" not in stored
+        for retired in ("max_extra_attempts", "vision_timeout_seconds"):
+            assert retired not in stored, retired
+
+    def test_fallback_timeout_zero_means_inherit_node_timeout(self, env):
+        status, payload = save(env, {"reference_fallback": {
+            "timeout_seconds": 0,
+        }})
+        assert status == 200, payload
+        assert env[2]["reference_fallback_config"]["timeout_seconds"] == 0
+        assert payload["reference_fallback"]["timeout_seconds"] == 0
+
+    def test_caption_prompt_round_trips_verbatim(self, env):
+        prompt = "只描述画面主体与构图，不写风格评价。"
+        status, payload = save(env, {"reference_fallback": {"caption_prompt": prompt}})
+        assert status == 200, payload
+        assert env[2]["reference_fallback_config"]["caption_prompt"] == prompt
+        assert payload["reference_fallback"]["caption_prompt"] == prompt
+        # 空白按原文保存，运行期才替换成内置默认（快照不替用户改写内容）。
+        status, payload = save(env, {"reference_fallback": {"caption_prompt": "   "}})
+        assert status == 200, payload
+        assert payload["reference_fallback"]["caption_prompt"] == "   "
+        from imago_fusion.core.config import load_config
+
+        builtin = load_config({}).reference_fallback.caption_prompt
+        assert load_config(
+            {"reference_fallback_config": {"caption_prompt": "   "}}
+        ).reference_fallback.caption_prompt == builtin
+        assert load_config(
+            {"reference_fallback_config": {"caption_prompt": "自定义"}}
+        ).reference_fallback.caption_prompt == "自定义"
     def test_fallback_group_invalid_value_warns_and_keeps_old(self, env):
         status, payload = save(env, {"reference_fallback": {"max_retries_per_node": "many"}})
         assert status == 200
@@ -939,44 +1046,44 @@ class TestRepairFindings:
         assert dict(raw) == before
 
     # FF-09：告警必须说明 xAI quality 实际会透传，不能伪称“不会发送”。
-    def test_xai_quality_warning_matches_real_send_body(self, env):
-        status, payload = save(env, {"providers": [{
-            "id": "main", "api_type": "xai_image", "custom_params": "quality=high",
-        }]})
-        assert status == 200
-        warning = next(
-            w for w in payload["warnings"]
-            if w["code"] == "param_unsupported_for_type" and w["key"] == "quality"
-        )
-        assert warning["passthrough"] is True
-        assert "会原样透传" in warning["message"]
-        assert "不会发送" not in warning["message"]
-        stored = next(item for item in env[2]["providers"] if item["id"] == "main")
+    def test_xai_quality_now_only_arrives_at_call_level(self, env):
+        # v1.4.3：quality 不再是「节点参数」，只能由调用级 extra_params 传入；
+        # 真实请求构造器必须原样保留它并给出透传说明（不是静默丢弃）。
         from imago_fusion.core.models import GenerationRequest, ProviderConfig
         from imago_fusion.providers.xai_image import XaiImageAdapter
 
         config = ProviderConfig(
             id="main",
             api_type="xai_image",
-            base_url=stored["base_url"],
-            api_keys=tuple(stored["api_keys"]),
-            custom_params=stored["custom_params"],
+            base_url="https://api.invalid/v1",
+            api_keys=("sk-main",),
         )
-        options = XaiImageAdapter(config)._node_options(GenerationRequest(prompt="p"))
+        # 节点级写入一律拒绝。
+        status, payload = save(env, {"providers": [{
+            "id": "main", "api_type": "xai_image", "custom_params": "quality=high",
+        }]})
+        assert status == 400
+        assert payload["error"]["code"] == "node_params_retired"
+        # 调用级仍然生效。
+        options = XaiImageAdapter(config)._request_options(
+            GenerationRequest(prompt="p", extra_params={"quality": "high"})
+        )
         assert options.get("quality") == "high"
 
-    def test_native_quality_is_not_sent(self, env):
+    def test_native_node_has_no_param_channel_at_all(self, env):
+        # native 节点既不接受节点参数，也没有任何参数下发通道：保留的只有
+        # provider 绑定、模型与思考（且思考无承载 → 只保存不发送）。
         status, payload = save(env, {"providers": [{
-            "id": "main", "api_type": "astrbot_native", "astrbot_provider_id": "cpa/gemini",
-            "custom_params": "quality=high",
+            "id": "native", "api_type": "astrbot_native", "astrbot_provider_id": "cpa/gemini",
+            "thinking": "high",
         }]})
-        assert status == 200
-        warning = next(
-            w for w in payload["warnings"]
-            if w["code"] == "param_unsupported_for_type" and w["key"] == "quality"
-        )
-        assert warning["passthrough"] is False
-        assert "不会被发送" in warning["message"]
+        assert status == 200, payload
+        stored = env[2]["providers"][1]
+        assert "custom_params" not in stored
+        node = next(item for item in payload["providers"] if item["id"] == "native")
+        assert node["thinking_carrier"] == "none"
+        assert node["base_url"] == ""
+        assert any(w["code"] == "thinking_ignored" for w in payload["warnings"])
 
 
 # ---------------------------------------------------------------- 前端静态契约
@@ -1019,11 +1126,14 @@ class TestWebuiAssets:
     def test_node_regression_suite(self, tmp_path):
         if not JS_TEST.exists():
             pytest.fail("缺少 test/test_webui_v140.js")
-        # 把真实 core/params.py 的 catalog 桥接给 Node，夹具偏差会直接红。
-        from imago_fusion.core.params import build_catalog
-
+        # v1.4.3：catalog 由真实 PageAPI 快照生成后桥接给 Node —— 前端夹具一旦
+        # 与后端字段漂移就红，且不再依赖已退役的 core.params.build_catalog()。
+        raw = RawConfig(base_config())
+        app, _plugin = build_app(raw)
+        status, state = request(app)
+        assert status == 200
         catalog_file = tmp_path / "catalog.json"
-        catalog_file.write_text(json.dumps(build_catalog(), ensure_ascii=False), encoding="utf-8")
+        catalog_file.write_text(json.dumps(state["catalog"], ensure_ascii=False), encoding="utf-8")
         env = dict(os.environ, IMAGO_WEBUI_CATALOG=str(catalog_file))
         result = subprocess.run(
             ["node", str(JS_TEST)], capture_output=True, text=True,
@@ -1043,13 +1153,14 @@ class TestV140Contract:
         fallback = state["reference_fallback"]
         assert set(fallback) >= {
             "enable", "max_retries_per_node", "caption_max_chars",
-            "vision_timeout_seconds", "notify_user",
+            "caption_prompt", "timeout_seconds", "notify_user",
             "vision_provider_id", "vision_provider_ready",
         }
         assert state["catalog"]["groups"][0]["key"] == "reference_fallback_config"
         for obsolete in ("experimental_reference", "occluder_ready", "dependency_ready"):
             assert obsolete not in state
-        assert "max_extra_attempts" not in fallback
+        for retired in ("max_extra_attempts", "vision_timeout_seconds"):
+            assert retired not in fallback, retired
 
     @pytest.mark.parametrize("raw,expected", [(3, 3), (4, 3), (-1, 0), ("2", 2)])
     def test_p2_save_clamps_retry_budget(self, env, raw, expected):
@@ -1102,8 +1213,9 @@ class TestV140Contract:
 
         # 旧快照（后端已删组）里多出的键不得被当作组定义，也不得进 payload。
         assert "experimental_reference_config" not in GROUP_DEFS
-        assert "reference_compress_config" in GROUP_DEFS
-        assert set(GROUP_DEFS) == {"reference_fallback_config", "reference_compress_config"}
+        assert set(GROUP_DEFS) == {
+            "reference_fallback_config", "reference_compress_config", "baidu_config",
+        }
         status, payload = save(env, {"providers": [], "experimental_reference": {"enable": True}})
         assert status == 200, payload
         assert "experimental_reference" not in payload
@@ -1117,21 +1229,38 @@ class TestV140Contract:
         assert schema_keys == {field["key"] for field in definition["fields"]}
         assert schema_keys == {
             "enable", "max_retries_per_node", "caption_max_chars",
-            "vision_timeout_seconds", "notify_user",
+            "caption_prompt", "timeout_seconds", "notify_user",
         }
+        # v1.4.3 根键：11 个；旧的 enhance_config / upscale_config 已由 baidu_config 合并取代。
         assert set(schema) == {
             "log_with_bot_id", "providers", "optimizer_config", "quota_config",
             "task_config", "storage_config", "reference_fallback_config",
-            "reference_compress_config",
-            "enhance_config", "upscale_config", "proxy_url", "template_override",
+            "reference_compress_config", "baidu_config", "proxy_url", "template_override",
         }
+        for retired in ("enhance_config", "upscale_config"):
+            assert retired not in schema, retired
         # 边界只在两处：schema 的 default 与 web_api 的 min/max。
         items = schema["reference_fallback_config"]["items"]
         assert items["max_retries_per_node"]["default"] == 1
+        # ★caption_prompt 的 Schema 初值就是内置默认识图提示词；GROUP_DEFS 让输入框
+        # 留空显示占位符，两者等价：留空的运行期语义就是「用这条默认」。
+        caption_field = next(
+            field for field in definition["fields"] if field["key"] == "caption_prompt"
+        )
+        assert caption_field["default"] == ""
+        assert items["caption_prompt"]["default"] == caption_field["default_prompt"]
+        assert items["timeout_seconds"]["default"] == 0
         by_key = {field["key"]: field for field in definition["fields"]}
         assert (by_key["max_retries_per_node"]["min"], by_key["max_retries_per_node"]["max"]) == (0, 3)
         assert (by_key["caption_max_chars"]["min"], by_key["caption_max_chars"]["max"]) == (80, 400)
-        assert (by_key["vision_timeout_seconds"]["min"], by_key["vision_timeout_seconds"]["max"]) == (5, 60)
+        # 共享降级时长：0 = 继承节点超时，上界 3600（与 core.config 的 clamp 一致）。
+        assert (by_key["timeout_seconds"]["min"], by_key["timeout_seconds"]["max"]) == (0, 3600)
+        # 节点级高级参数不得回到 Schema 的节点模板里。
+        assert "custom_params" not in schema["providers"]["templates"]["provider"]["items"]
         app_js = (REPO_ROOT / "pages" / "webui" / "app.js").read_text(encoding="utf-8")
-        for obsolete in ("experimental", "occluder", "occlusion", "max_extra_attempts", "遮挡"):
-            assert obsolete not in app_js
+        # 文案里可以出现「custom_params 已退役」，但不得留下任何读写通道：
+        # 控件、载荷键、解析函数、参数模式一律不存在。
+        for obsolete in ("experimental", "occluder", "occlusion", "max_extra_attempts", "遮挡",
+                         'data-field="custom_params"', "custom_params:", "param_mode",
+                         "data-param=", "param_errors", "PARAM_FIELDS"):
+            assert obsolete not in app_js, obsolete

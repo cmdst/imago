@@ -119,11 +119,10 @@ class NativeAdapter(ProviderAdapter):
             raise ProviderError(
                 "原生节点未选择 AstrBot Provider（astrbot_provider_id 为空）"
             )
-        # v1.3.0：原生节点不发送节点参数与思考控制（AC-25c），但必须留 DEBUG 痕迹，
-        # 不能静默丢；具体子请求计数（≤4）与调度器的适配器调用计数分开统计。
-        self.log_param_errors()
-        params, _errors = self.node_params()
-        for key in params:
+        # v1.4.3：原生节点不发送任何节点级/调用级参数（节点级已整体退役），也不发送
+        # 思考控制，但仍留 DEBUG 痕迹，不静默丢；具体子请求计数（≤4）与调度器的
+        # 适配器调用计数分开统计。
+        for key in (request.extra_params or {}):
             self._debug(
                 "参数 忽略 api_type=astrbot_native key=%s reason=unsupported", key,
             )

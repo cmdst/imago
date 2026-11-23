@@ -10,10 +10,10 @@ from ..core.params import format_param
 class OpenAIImageAdapter(ProviderAdapter):
     """OpenAI ``images`` 协议（generations JSON / edits multipart）。
 
-    v1.3.0 起支持节点级参数与思考控制：``quality`` 等 ``custom_params`` 按
-    "节点级 → 调用级 → 保留键" 的顺序合并进请求体；``thinking`` 独立映射到
-    ``complexity``（OpenAI 的"规划算力"，与渲染质量无关），并覆盖用户误写在
-    ``custom_params`` 里的同名/近义键。
+    节点级参数在 v1.4.3 退役：请求体只合并**调用级** ``extra_params``（LLM 工具
+    显式给出的 ``--key value``），并过滤保留键；``thinking`` 独立映射到
+    ``complexity``（OpenAI 的"规划算力"，与渲染质量无关），若调用级参数里也写了
+    同名/近义键，以 ``thinking`` 为准并 WARN。
     """
 
     # 有专用槽位的键：``size`` 由请求或 default_size 决定，不从通用参数里取。
@@ -21,16 +21,15 @@ class OpenAIImageAdapter(ProviderAdapter):
     _thinking_conflicts = ("complexity", "reasoning_effort", "thinking_level")
 
     def _body_params(self, request: GenerationRequest) -> dict[str, object]:
-        """合并节点/调用参数并叠加思考控制，返回要写进请求体的键值表。"""
-        params = self.merged_params(request, reserved=self._dedicated)
-        self.log_param_errors()
+        """整理调用级参数并叠加思考控制，返回要写进请求体的键值表。"""
+        params = self.request_params(request, reserved=self._dedicated)
         decision = self.thinking_decision()
         if decision.applied:
             for key in self._thinking_conflicts:
                 if key in params:
                     params.pop(key)
                     self._warn(
-                        "thinking 覆盖 custom_params 中的 %s（节点 %s）",
+                        "thinking 覆盖调用级参数中的 %s（节点 %s）",
                         key, self.config.id,
                     )
             params[decision.carrier] = decision.value

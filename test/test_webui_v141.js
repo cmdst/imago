@@ -125,8 +125,9 @@ function field(key, label, control, type, extra) {
   );
 }
 
-const COMPRESS_KEYS = ['enable', 'max_edge', 'jpeg_quality', 'target_kb', 'min_bytes', 'keep_alpha', 'max_pixels'];
-const FALLBACK_KEYS = ['enable', 'max_retries_per_node', 'caption_max_chars', 'vision_timeout_seconds', 'notify_user'];
+const COMPRESS_KEYS = ['enable', 'max_edge', 'jpeg_quality', 'target_mb', 'min_mb', 'keep_alpha'];
+const FALLBACK_KEYS = ['enable', 'max_retries_per_node', 'caption_max_chars', 'caption_prompt', 'timeout_seconds', 'notify_user'];
+const BAIDU_KEYS = ['api_key', 'secret_key', 'enable_enhance', 'enable_upscale', 'timeout_seconds', 'enable_proxy', 'max_image_mb'];
 
 const COMPRESS_GROUP = {
   key: 'reference_compress_config',
@@ -137,10 +138,9 @@ const COMPRESS_GROUP = {
     { key: 'enable', label: '启用参考图压缩', control: 'switch', type: 'bool', default: true, help: '关闭后零解码、零新增文件、零新增日志' },
     { key: 'max_edge', label: '最长边上限（像素）', control: 'number', type: 'int', default: 1536, min: 0, max: 4096, help: '0 = 完全不缩放' },
     { key: 'jpeg_quality', label: 'JPEG 起始质量', control: 'number', type: 'int', default: 85, min: 40, max: 95, help: '40-95，未达标按 10 递减' },
-    { key: 'target_kb', label: '目标体积（KB）', control: 'number', type: 'int', default: 128, min: 32, max: 2048, help: '1 KB = 1024 字节；目标不是硬限制' },
-    { key: 'min_bytes', label: '压缩起点（字节）', control: 'number', type: 'int', default: 32768, min: 0, max: 1048576, help: '小于该字节数原样发送' },
-    { key: 'keep_alpha', label: '保留透明通道', control: 'switch', type: 'bool', default: false, help: '关闭时白底 JPEG；开启时 PNG' },
-    { key: 'max_pixels', label: '像素总数上限', control: 'number', type: 'int', default: 40000000, min: 1000000, max: 100000000, help: '超过不参与压缩' }
+    { key: 'target_mb', label: '目标体积（MB）', control: 'number', type: 'float', default: 0.125, min: 0.03125, max: 2, help: '1 MB = 1,048,576 字节；目标不是硬限制' },
+    { key: 'min_mb', label: '压缩起点（MB）', control: 'number', type: 'float', default: 0.03125, min: 0, max: 1, help: '小于该体积原样发送，0 = 只按像素守卫拦截' },
+    { key: 'keep_alpha', label: '保留透明通道', control: 'switch', type: 'bool', default: false, help: '关闭时白底 JPEG；开启时 PNG' }
   ]
 };
 
@@ -153,8 +153,25 @@ const FALLBACK_GROUP = {
     { key: 'enable', label: '启用文字降级', control: 'switch', type: 'bool', default: false, help: '默认关闭' },
     { key: 'max_retries_per_node', label: '每节点纯文字重试次数', control: 'number', type: 'int', default: 1, min: 0, max: 3, help: '0 = 关闭' },
     { key: 'caption_max_chars', label: '描述长度上限（字符）', control: 'number', type: 'int', default: 200, min: 80, max: 400, help: '80-400' },
-    { key: 'vision_timeout_seconds', label: '识图超时（秒）', control: 'number', type: 'int', default: 20, min: 5, max: 60, help: '单次识图上限' },
+    { key: 'caption_prompt', label: '识图提示词', control: 'textarea', type: 'str', default: '', help: '留空 = 使用插件内置默认识图提示词' },
+    { key: 'timeout_seconds', label: '整段降级时长（秒）', control: 'number', type: 'int', default: 0, min: 0, max: 3600, help: '0 = 继承节点超时' },
     { key: 'notify_user', label: '降级时告知用户', control: 'switch', type: 'bool', default: true, help: '默认告知' }
+  ]
+};
+
+const BAIDU_GROUP = {
+  key: 'baidu_config',
+  payload: 'baidu',
+  label: '百度图像增强（共享凭据）',
+  description: '增强与放大共用一套凭据、超时、代理与容量；两个开关分别计费。',
+  fields: [
+    { key: 'api_key', label: 'API Key', control: 'secret', type: 'str', default: '', secret: true, help: '已保存的密钥不会出现在页面、快照或日志里' },
+    { key: 'secret_key', label: 'Secret Key', control: 'secret', type: 'str', default: '', secret: true, help: '与 API Key 同属一个应用' },
+    { key: 'enable_enhance', label: '启用图像清晰度增强', control: 'switch', type: 'bool', default: false, help: '输出尺寸不变' },
+    { key: 'enable_upscale', label: '启用图像无损放大', control: 'switch', type: 'bool', default: false, help: '长宽各 2 倍' },
+    { key: 'timeout_seconds', label: '单图超时（秒）', control: 'number', type: 'int', default: 20, min: 5, max: 60, help: '两能力共享' },
+    { key: 'enable_proxy', label: '走代理', control: 'switch', type: 'bool', default: false, help: '两能力共享' },
+    { key: 'max_image_mb', label: '单图容量（MB）', control: 'number', type: 'int', default: 10, min: 1, max: 10, help: '共享上限；增强最多 10 MB、放大最多 4 MB' }
   ]
 };
 
@@ -172,7 +189,7 @@ function baseCatalog() {
     ],
     thinking_values: ['', 'off', 'low', 'high'],
     thinking_labels: { '': '跟随默认（不发送）', off: '关闭', low: '低', high: '高' },
-    groups: JSON.parse(JSON.stringify([FALLBACK_GROUP, COMPRESS_GROUP]))
+    groups: JSON.parse(JSON.stringify([FALLBACK_GROUP, COMPRESS_GROUP, BAIDU_GROUP]))
   };
 }
 
@@ -193,13 +210,20 @@ function baseSnapshot() {
     ],
     catalog: baseCatalog(),
     reference_fallback: {
-      enable: false, max_retries_per_node: 1, caption_max_chars: 200, vision_timeout_seconds: 20,
-      notify_user: true, vision_provider_id: '', vision_provider_ready: false
+      enable: false, max_retries_per_node: 1, caption_max_chars: 200, caption_prompt: '',
+      timeout_seconds: 0, notify_user: true, vision_provider_id: '', vision_provider_ready: false
     },
     // 关键夹具：从配置里读出来就是 false / 0 —— 前端必须原样往返，不能按 truthy 覆盖。
     reference_compress: {
-      enable: false, max_edge: 0, jpeg_quality: 85, target_kb: 128,
-      min_bytes: 32768, keep_alpha: false, max_pixels: 40000000
+      enable: false, max_edge: 0, jpeg_quality: 85, target_mb: 0.125,
+      min_mb: 0.03125, keep_alpha: false
+    },
+    baidu: {
+      api_key: '********', api_key_configured: true,
+      secret_key: '', secret_key_configured: false,
+      enable_enhance: false, enable_upscale: false, timeout_seconds: 20,
+      enable_proxy: false, max_image_mb: 10,
+      shared_image_mb: 10, enhance_image_mb: 10, upscale_image_mb: 4, configured: false
     },
     primary_provider_id: 'main',
     stored_primary_provider_id: 'main',
@@ -232,8 +256,8 @@ const window = {
         warnings: [
           {
             code: 'param_invalid_value',
-            key: 'reference_compress_config.target_kb',
-            message: '参考图压缩的「目标体积（KB）」取值无效，已保留原值。'
+            key: 'reference_compress_config.target_mb',
+            message: '参考图压缩的「目标体积（MB）」取值无效，已保留原值。'
           }
         ],
         data: baseSnapshot()
@@ -284,20 +308,22 @@ function fakeGroupInput(payload, key, value, type) {
     const html = groupCards();
     assert.ok(html.includes('data-group="reference_fallback_config"'), '缺少文字降级卡片');
     assert.ok(html.includes('data-group="reference_compress_config"'), '缺少参考图压缩卡片');
+    assert.ok(html.includes('data-group="baidu_config"'), '缺少百度共享凭据卡片');
     const cards = html.match(/class="card config-card/g) || [];
-    assert.strictEqual(cards.length, 2, '应渲染 2 张组卡片，实际 ' + cards.length);
+    assert.strictEqual(cards.length, 3, '应渲染 3 张组卡片，实际 ' + cards.length);
   });
 
-  check('标题区泛化为「参考图策略」且说明与增强/放大分离', () => {
+  check('标题区泛化为「参考图与成品图」并说明三组各管什么', () => {
     const html = groupCards();
     const head = html.slice(0, html.indexOf('<article'));
-    assert.ok(head.includes('参考图策略'), '标题区应泛化为参考图策略');
+    assert.ok(head.includes('参考图与成品图'), '标题区应泛化为参考图与成品图');
     assert.ok(!head.includes('<h2>参考图文字降级</h2>'), '标题区不得写死单组名');
-    assert.ok(head.includes('增强') && head.includes('放大'), '需要说明与增强/放大是两回事');
+    assert.ok(head.includes('增强') && head.includes('放大'), '需要说明百度两级的顺序与保留策略');
+    assert.ok(head.includes('压缩、降级与百度增强'), '标题需覆盖三组');
     assert.ok(html.includes('参考图压缩'), '压缩组卡片标题');
   });
 
-  check('压缩组按 catalog 渲染 7 个控件', () => {
+  check('压缩组按 catalog 渲染 6 个控件', () => {
     const html = groupCards();
     COMPRESS_KEYS.forEach(key => {
       assert.ok(html.includes('data-group-field="' + key + '"'), '缺少 ' + key);
@@ -319,22 +345,22 @@ function fakeGroupInput(payload, key, value, type) {
   check('数值控件带 min/max/step（单位与钳制可见）', () => {
     const card = (groupCards().split('data-group="reference_compress_config"')[1] || '');
     const expect = {
-      max_edge: ['min="0"', 'max="4096"'],
-      jpeg_quality: ['min="40"', 'max="95"'],
-      target_kb: ['min="32"', 'max="2048"'],
-      min_bytes: ['min="0"', 'max="1048576"'],
-      max_pixels: ['min="1000000"', 'max="100000000"']
+      max_edge: ['min="0"', 'max="4096"', 'step="1"'],
+      jpeg_quality: ['min="40"', 'max="95"', 'step="1"'],
+      target_mb: ['min="0.03125"', 'max="2"'],
+      min_mb: ['min="0"', 'max="1"']
     };
     Object.keys(expect).forEach(key => {
       const at = card.indexOf('data-group-field="' + key + '"');
       assert.ok(at > 0, '缺少控件 ' + key);
       const chunk = card.slice(Math.max(0, at - 90), at + 90);
       expect[key].forEach(token => assert.ok(chunk.includes(token), key + ' 缺少 ' + token));
-      assert.ok(chunk.includes('step="1"'), key + ' 缺少 step=1');
     });
+    const target = card.slice(Math.max(0, card.indexOf('data-group-field="target_mb"') - 90), card.indexOf('data-group-field="target_mb"') + 90);
+    assert.ok(target.includes('step="0.0001"') || target.includes('step="any"'), 'MB 小数必须可输入');
   });
 
-  check('保存载荷含压缩组全部 7 键（catalog 字段表装配）', () => {
+  check('保存载荷含压缩组全部 6 键（catalog 字段表装配）', () => {
     const payload = ui.buildProviderPayload();
     assert.ok(payload.reference_compress, '载荷缺少 reference_compress_config');
     assert.strictEqual(
@@ -348,7 +374,7 @@ function fakeGroupInput(payload, key, value, type) {
     assert.strictEqual(values.enable, false, 'enable=false 不能被感叹号/默认值覆盖');
     assert.strictEqual(values.max_edge, 0, 'max_edge=0 是有效值（禁止缩放）');
     assert.strictEqual(values.keep_alpha, false);
-    assert.strictEqual(values.target_kb, 128);
+    assert.strictEqual(values.target_mb, 0.125);
   });
 
   check('载荷不夹带只读派生字段', () => {
@@ -392,14 +418,14 @@ function fakeGroupInput(payload, key, value, type) {
     const target = fakeGroupInput('reference_compress', 'max_edge', '1024', 'number');
     ui.syncGroupField(target);
     assert.strictEqual(ui.buildProviderPayload().reference_compress.max_edge, 1024);
-    const blank = fakeGroupInput('reference_compress', 'target_kb', '', 'number');
+    const blank = fakeGroupInput('reference_compress', 'target_mb', '', 'number');
     ui.syncGroupField(blank);
     assert.strictEqual(
-      ui.buildProviderPayload().reference_compress.target_kb,
-      128,
+      ui.buildProviderPayload().reference_compress.target_mb,
+      0.125,
       '清空数字框不应把目标写坏（保留原值）'
     );
-    assert.strictEqual(blank.value, '128', '清空后应回填原值，避免用户误以为已改为 0');
+    assert.strictEqual(blank.value, '0.125', '清空后应回填原值，避免用户误以为已改为 0');
   });
 
   check('0 不会被当作“空”而丢失', () => {
@@ -423,21 +449,21 @@ function fakeGroupInput(payload, key, value, type) {
   check('快照切换后两组数值都跟着更新（不缓存旧值）', () => {
     const snapshot = baseSnapshot();
     snapshot.reference_compress = {
-      enable: true, max_edge: 2048, jpeg_quality: 70, target_kb: 512,
-      min_bytes: 0, keep_alpha: true, max_pixels: 8000000
+      enable: true, max_edge: 2048, jpeg_quality: 70, target_mb: 0.5,
+      min_mb: 0, keep_alpha: true
     };
     ui.applySnapshot(snapshot);
     const html = groupCards();
     const card = html.split('data-group="reference_compress_config"')[1] || '';
     assert.ok((card.split('data-group-field="max_edge"')[1] || '').slice(0, 120).includes('value="2048"'));
     assert.strictEqual(ui.buildProviderPayload().reference_compress.keep_alpha, true);
-    assert.strictEqual(ui.buildProviderPayload().reference_compress.min_bytes, 0);
+    assert.strictEqual(ui.buildProviderPayload().reference_compress.min_mb, 0);
     ui.applySnapshot(baseSnapshot());
   });
 
   check('app.js 不复制压缩组字段表（纯数据驱动）', () => {
     const source = fs.readFileSync(APP, 'utf8');
-    ['max_pixels', 'target_kb', 'min_bytes', 'jpeg_quality', 'keep_alpha', 'max_edge'].forEach(key => {
+    ['target_mb', 'min_mb', 'jpeg_quality', 'keep_alpha', 'max_edge'].forEach(key => {
       assert.ok(
         !source.includes("'" + key + "'") && !source.includes('"' + key + '"'),
         'app.js 不得硬编码字段名 ' + key
@@ -445,6 +471,7 @@ function fakeGroupInput(payload, key, value, type) {
     });
     assert.ok(!source.includes('reference_compress_config'), 'app.js 不得硬编码组 key');
     assert.ok(!source.includes('reference_fallback_config'), 'app.js 不得硬编码组 key');
+    assert.ok(!source.includes('baidu_config'), 'app.js 不得硬编码组 key');
   });
 
   check('样式仍只有一个 max-width 断点，组字段在窄屏单列', () => {

@@ -1,4 +1,6 @@
-/* IMAGO·FUSION v1.4.0 管理台（原生 JS，无构建步骤） */
+/* IMAGO·FUSION v1.4.3 管理台（原生 JS，无构建步骤）
+   节点级自定义参数（custom_params）已退役：本文件不再有原文框、结构化参数控件，
+   也不再向后端提交该字段；协议元信息全部来自后端 catalog（core/provider_defaults.py）。 */
 function getBridge(){return window.AstrBotPluginPage||null}
 async function waitBridge(){for(let i=0;i<30;i++){const b=getBridge();if(b&&typeof b.ready==='function'){await b.ready();return}await new Promise(r=>setTimeout(r,100))}throw new Error('AstrBot Plugin Page Bridge 未就绪')}
 async function apiGet(endpoint,params={}){const b=getBridge();if(!b||typeof b.apiGet!=='function')throw new Error('Bridge 未就绪');return b.apiGet(endpoint,params)}
@@ -29,18 +31,50 @@ function setQuotaDirty(value=true){state.quotaDirty=value;$('#save-quotas').disa
 /* ---------------------------------------------------------------- 共享目录 catalog */
 function catalogEntry(apiType){return (state.catalog.api_types||[]).find(item=>item.value===apiType)||null}
 function catalogLabel(apiType){const entry=catalogEntry(apiType);return entry&&entry.label?entry.label:apiType}
-function paramFields(apiType){const entry=catalogEntry(apiType);return entry&&Array.isArray(entry.fields)?entry.fields:[]}
-function capabilitiesOf(apiType){const entry=catalogEntry(apiType);return entry&&entry.capabilities?entry.capabilities:{}}
+const MASKED_SECRET='********';
+/* 协议元信息只来自后端 catalog：中文标签、默认地址、必填项与思考载体都在那里；
+   前端不维护第二份协议表，避免与适配器请求路径漂移。 */
+function protocolOf(apiType){return catalogEntry(apiType)||{}}
+function defaultBaseUrl(apiType){const entry=protocolOf(apiType);return typeof entry.default_base_url==='string'?entry.default_base_url:''}
+function requiresBaseUrl(apiType){return protocolOf(apiType).requires_base_url!==false}
+function requiresApiKeys(apiType){return protocolOf(apiType).requires_api_keys!==false}
+function requiresProviderId(apiType){return protocolOf(apiType).requires_provider_id===true}
 function thinkingValues(){return Array.isArray(state.catalog.thinking_values)?state.catalog.thinking_values:['']}
 function thinkingLabel(value){const labels=state.catalog.thinking_labels||{};return labels[value]||({ '':'跟随模型默认（不发送）',off:'关闭思考',low:'低',medium:'中',high:'高',max:'最高' })[value]||value}
 function optionLabel(value){
   const map={auto:'自动',low:'低',medium:'中',high:'高',xhigh:'更高',max:'最高',standard:'标准（已退役）',hd:'高清（已退役）',blur:'模糊',mosaic:'马赛克',solid:'纯色覆盖',json:'JSON（官方）',multipart:'multipart（中转兼容）','1k':'1K','1.5k':'1.5K','2k':'2K','4K':'4K'};
   return map[value]||value;
 }
-function qualityText(value){return ({native:'原生支持（quality 参数）',none:'不适用',undocumented:'未文档化（写了会透传）'})[value]||(value===true?'支持（旧形状）':value)||'不适用'}
 function thinkingCapText(value){return ({complexity:'映射为 complexity',reasoning_effort:'映射为 reasoning_effort',thinking_level:'映射为 thinkingLevel（仅能力声明模型）',none:'不发送思考字段'})[value]||value||'不发送'}
-function referencesText(value){return ({edits:'images/edits 或 JSON 图像字段',inline:'内联图像（inlineData/contents）',array:'references[]',none:'不发送参考图'})[value]||(value===true?'支持（旧形状）':value)||'不发送'}
-function reasonLabel(reason){return ({invalid_key:'键名不合法',reserved_key:'保留键，已跳过',invalid_value:'取值无效',duplicate_key:'重复键（首个生效）',unknown_for_type:'当前接口不支持（会保留）',invalid_line:'无法解析的行',parse_failed:'解析失败'})[reason]||reason}
+/* 只有 scheme/host/port 三者相同才算同一目标主机：换主机时既有密钥必须重填，
+   避免把已保存的 Key 悄悄发给新域名。 */
+function urlOrigin(value){
+  const text=String(value||'').trim();
+  if(!text)return '';
+  let parsed;
+  try{parsed=new URL(text)}catch(error){return ''}
+  if(parsed.protocol!=='http:'&&parsed.protocol!=='https:')return '';
+  const port=parsed.port||(parsed.protocol==='https:'?'443':'80');
+  return `${parsed.protocol}//${parsed.hostname.toLowerCase()}:${port}`;
+}
+function keysNeedReentry(item){
+  // 「换主机后必须重填 Key」只在**还没重填、也没勾选清空**时成立：一旦用户在
+  // 本次会话里输入了新 Key（或决定清空），警告与拦截都应立即消失。
+  if(!item||!item.api_keys_configured)return false;
+  if(lineList(item.api_keys).length||item.clear_api_keys)return false;
+  const saved=urlOrigin(item.base_url_saved);
+  const current=urlOrigin(item.base_url);
+  if(!saved||!current)return false;
+  return saved!==current;
+}
+function providerComplete(item){
+  if(!String(item.id||'').trim())return false;
+  if(requiresProviderId(item.api_type))return Boolean(String(item.astrbot_provider_id||'').trim());
+  if(requiresBaseUrl(item.api_type)&&!String(item.base_url||'').trim())return false;
+  if(requiresApiKeys(item.api_type)&&!hasApiKeys(item))return false;
+  if(keysNeedReentry(item))return false;
+  return true;
+}
 
 /* ---------------------------------------------------------------- Persona（保持 v1.2.0 行为） */
 let personaRequestSeq=0;
@@ -181,11 +215,10 @@ function normalizeProvider(item){
     ...item,
     enabled:item.enabled!==false,
     thinking:String(item.thinking||''),
-    custom_params:String(item.custom_params||''),
-    params:item.params&&typeof item.params==='object'?item.params:{},
-    param_errors:Array.isArray(item.param_errors)?item.param_errors:[],
-    param_mode:item.param_mode||'ignored',
-    capabilities:item.capabilities||{},
+    thinking_carrier:String(item.thinking_carrier||'none'),
+    base_url:String(item.base_url||''),
+    // 保存时的地址快照：只有它和当前地址跨主机时，才要求重填密钥。
+    base_url_saved:String(item.base_url||''),
     available_models:lineList(item.available_models),
     api_keys:[],
     clear_api_keys:false,
@@ -203,9 +236,8 @@ function providerBadges(item,index){
 function providerMeta(item,index){
   const parts=[`顺序 ${index+1}`,catalogLabel(item.api_type||'')];
   if(item.model)parts.push(item.model);
-  const params=item.params||{};
-  if(params.quality)parts.push(`质量 ${params.quality}`);
   if(item.thinking)parts.push(`思考 ${thinkingLabel(item.thinking)}`);
+  if(keysNeedReentry(item))parts.push('目标主机已变更');
   return parts.map(part=>escapeHtml(part)).join(' · ');
 }
 function renderNativeFields(item,index){
@@ -215,36 +247,12 @@ function renderNativeFields(item,index){
   <label class="check-line"><input type="checkbox" data-field="stream" ${item.stream?'checked':''}> 流式输出（仅原生）</label>`;
 }
 function renderThinkingField(item){
-  const capability=capabilitiesOf(item.api_type).thinking||'none';
+  const carrier=String(item.thinking_carrier||protocolOf(item.api_type).thinking||'none');
   const options=thinkingValues().map(value=>`<option value="${attr(value)}" ${value===item.thinking?'selected':''}>${escapeHtml(thinkingLabel(value))}</option>`).join('');
-  const hint=capability==='none'
-    ? '当前接口不会自动发送思考字段；此设置只保存，切换接口后仍保留。'
-    : `保存后按 ${escapeHtml(item.api_type)} 协议${escapeHtml(thinkingCapText(capability))}；留空 = 不发送。`;
+  const hint=carrier==='none'
+    ? '当前接口没有思考字段：此设置只保存、不发送，切换接口后仍保留。'
+    : `保存后按 ${escapeHtml(item.api_type)} 协议${escapeHtml(thinkingCapText(carrier))}；留空 = 不发送。`;
   return `<label>思考控制<select data-field="thinking">${options}</select><span class="hint">${hint}</span></label>`;
-}
-function renderParamControl(field,item){
-  const value=item.params?item.params[field.key]:'';
-  const key=field.key;
-  const help=field.help?`<span class="hint">${escapeHtml(field.help)}</span>`:'';
-  if(field.control==='select'){
-    const options=(field.options||[]).map(option=>`<option value="${attr(option)}" ${String(option)===String(value??'')?'selected':''}>${escapeHtml(option===''?'未设置（不发送）':optionLabel(option))}</option>`).join('');
-    return `<label>${escapeHtml(field.label||key)}<select data-param="${attr(key)}" data-control="select">${options}</select>${help}</label>`;
-  }
-  if(field.control==='bool3'){
-    const current=value===true?'true':value===false?'false':'';
-    const options=['','true','false'].map(option=>`<option value="${option}" ${option===current?'selected':''}>${option===''?'未设置（不发送）':option==='true'?'开':'关'}</option>`).join('');
-    return `<label>${escapeHtml(field.label||key)}<select data-param="${attr(key)}" data-control="bool3">${options}</select>${help}</label>`;
-  }
-  if(field.control==='int'||field.control==='float'){
-    const step=field.control==='int'?'1':'any';
-    const attrs=[field.min!=null?`min="${attr(field.min)}"`:'',field.max!=null?`max="${attr(field.max)}"`:''].filter(Boolean).join(' ');
-    return `<label>${escapeHtml(field.label||key)}<input type="number" step="${step}" ${attrs} data-param="${attr(key)}" data-control="${field.control}" value="${attr(value??'')}" placeholder="${attr(field.placeholder||'')}">${help}</label>`;
-  }
-  return `<label>${escapeHtml(field.label||key)}<input data-param="${attr(key)}" data-control="text" value="${attr(value??'')}" placeholder="${attr(field.placeholder||'')}" ${field.max_length?`maxlength="${attr(field.max_length)}"`:''}>${help}</label>`;
-}
-function renderParamErrors(item){
-  const errors=(item.param_errors||[]).map(error=>`<li><span class="param-line">第 ${escapeHtml(error.line||'?')} 行</span>${error.key?` · ${escapeHtml(error.key)}`:''} · ${escapeHtml(reasonLabel(error.reason))}${error.message?`（${escapeHtml(error.message)}）`:''}</li>`).join('');
-  return errors?`<ul class="param-errors">${errors}</ul>`:'';
 }
 function renderProvider(item,index){
   const expanded=state.expanded.has(index);
@@ -256,12 +264,21 @@ function renderProvider(item,index){
     ? `<label>节点 ID<input data-field="id" value="${attr(item.id||'')}"><span class="hint">新增节点可连续键入；ID 需唯一。</span></label>`
     : `<label>节点 ID<input data-field="id" value="${attr(item.id||'')}" readonly aria-readonly="true"><span class="hint">已有节点的 ID 只读：要换名请新增节点并显式删除旧节点，避免密钥与历史配置错位。</span></label>`;
   const apiOptions=(state.catalog.api_types||[]).map(entry=>`<option value="${attr(entry.value)}" ${entry.value===item.api_type?'selected':''}>${escapeHtml(entry.label||entry.value)}</option>`).join('');
-  const advancedFields=paramFields(item.api_type).map(field=>renderParamControl(field,item)).join('');
-  const modeHint=item.param_mode==='typed'
-    ? '上方控件会写入下方“高级参数原文”；未知行原样保留。'
-    : item.param_mode==='free'
-      ? '自定义端点：整包参数透传（未知键会发送）。'
-      : '当前接口忽略高级参数（不会发送）。';
+  const native=requiresProviderId(item.api_type);
+  const urlDefault=defaultBaseUrl(item.api_type);
+  const urlHint=native
+    ? '原生服务由 AstrBot 托管地址与鉴权：这里不填地址、不需要 Key。'
+    : urlDefault
+      ? `默认 ${urlDefault}；切换接口只回填空地址或未手改的默认值，手填地址与出站代理保持不变。`
+      : requiresBaseUrl(item.api_type)
+        ? '该接口没有默认地址：请填完整的 POST 端点（插件不会猜测）。'
+        : '该接口不需要地址。';
+  const urlField=native
+    ? `<p class="hint">原生服务不需要 Base URL（历史地址不会用于任何请求，切回 HTTP 协议时仍保留）。</p>`
+    : `<label>接口地址（Base URL）<input data-field="base_url" value="${attr(item.base_url||'')}" placeholder="${attr(urlDefault||'https://…')}"><span class="hint">${escapeHtml(urlHint)}</span></label>`;
+  const reentry=keysNeedReentry(item)
+    ? `<p class="hint warn-line">目标主机已从「${escapeHtml(item.base_url_saved||'（未填）')}」改到「${escapeHtml(item.base_url||'')}」：请重新填写 API Key（或勾选清空）。服务端同样会拒绝把既有密钥发往新域。</p>`
+    : '';
   return `<article class="provider-node ${expanded?'expanded':''}" data-index="${index}" data-api-type="${attr(item.api_type||'')}">
     <div class="node-main">
       <button class="primary-toggle ${toggleClass}" data-primary="${index}" ${primaryTouch} aria-label="${item.primary?'主节点':'设置为主节点'}">${item.primary?'★':'●'}</button>
@@ -279,8 +296,9 @@ function renderProvider(item,index){
         <h4>基础</h4>
         <div class="field-grid">
           ${idField}
-          <label>接口类型<select data-field="api_type">${apiOptions}</select></label>
-          <label>接口地址（Base URL）<input data-field="base_url" value="${attr(item.base_url||'')}" placeholder="https://…"></label>
+          <label>接口类型<select data-field="api_type">${apiOptions}</select><span class="hint">只翻译显示名；选项值仍是稳定的英文协议 ID，存量节点按原值读取与写回。</span></label>
+          ${urlField}
+          ${reentry}
           <label>API Key（每行一个，节点内轮换）${escapeHtml(keyHint)}<textarea rows="3" data-field="api_keys" placeholder="留空 = 保留已保存的 Key" spellcheck="false"></textarea></label>
           ${clearKeys}
           ${renderNativeFields(item,index)}
@@ -295,19 +313,15 @@ function renderProvider(item,index){
           <label>回退顺序（小者先试）<input type="number" step="1" data-field="fallback_order" value="${Math.trunc(Number(item.fallback_order)||0)}"></label>
           <label>单次超时（秒）<input type="number" min="10" step="1" data-field="timeout" value="${Number(item.timeout)||180}"></label>
           <label>参考图上限（0 = 不限）<input type="number" min="0" step="1" data-field="reference_image_limit" value="${Math.max(0,Number(item.reference_image_limit)||0)}"></label>
-          <label>旧版默认尺寸<input data-field="default_size" value="${attr(item.default_size||'')}" placeholder="1024x1024；留空 = 不发送"><span class="hint">仅当高级参数里没有 size 时兜底。</span></label>
+          <label>默认尺寸<input data-field="default_size" value="${attr(item.default_size||'')}" placeholder="1024x1024；留空 = 不发送"><span class="hint">仅当调用级参数里没有 size 时兜底；不会被节点级参数覆盖。</span></label>
         </div>
       </section>
       <details class="node-advanced">
-        <summary>高级参数（质量 / 分辨率 / 思考 / 自定义）</summary>
-        <p class="hint">${escapeHtml(modeHint)}</p>
+        <summary>思考控制（一次性参数请在调用时传）</summary>
+        <p class="hint">节点级自定义参数（custom_params）已在 v1.4.3 退役：这里没有原文框、没有结构化控件，也不会写回配置；旧客户端若仍提交，服务端会明确拒绝而不是静默忽略。</p>
         <div class="field-grid">
           ${renderThinkingField(item)}
-          ${advancedFields||'<p class="hint">当前接口没有声明参数。</p>'}
         </div>
-        <label class="wide">高级参数原文（key=value 或 key: value，每行一条；保留键由后端校验并在保存结果里提示）<textarea rows="4" data-field="custom_params" spellcheck="false" placeholder="size=1536x1024&#10;quality=high">${escapeHtml(item.custom_params||'')}</textarea><span class="hint">空行与 # 开头的行忽略；非法行只提示，不会让节点失效。</span></label>
-        ${renderParamErrors(item)}
-        <p class="hint">能力：质量 ${escapeHtml(qualityText(capabilitiesOf(item.api_type).quality))} · 思考 ${escapeHtml(thinkingCapText(capabilitiesOf(item.api_type).thinking))} · 参考图 ${escapeHtml(referencesText(capabilitiesOf(item.api_type).references))}</p>
       </details>
     </div>
   </article>`;
@@ -348,6 +362,16 @@ function groupBlocked(group){
   const source=groupState(depends.payload)||{};
   return !Boolean(source[depends.field]);
 }
+function groupDerived(values){
+  // 百度合组的派生提示只读快照给出的派生值：共享上限与两级各自的实际可用 MB，
+  // 以及“两把 Key 是否成对”，绝不回显密钥本身。
+  if(!values||values.shared_image_mb===undefined)return '';
+  const shared=Number(values.shared_image_mb)||0;
+  const enhance=Number(values.enhance_image_mb)||0;
+  const upscale=Number(values.upscale_image_mb)||0;
+  const keys=values.configured?'两把 Key 已配置':'两把 Key 未配置完整（未成对时不会发起任何百度请求）';
+  return `<p class="hint group-derived">共享上限 ${shared} MB（1 MB = 1,048,576 B）· 增强最多 ${enhance} MB · 无损放大最多 ${upscale} MB · ${escapeHtml(keys)}。</p>`;
+}
 function groupCard(group){
   const values=groupState(group.payload)||{};
   const blocked=groupBlocked(group);
@@ -360,6 +384,7 @@ function groupCard(group){
     <div class="card-title"><div><h3>${escapeHtml(group.label)}${defaultOff?' <span class="pill">默认关闭</span>':''}</h3><p>${escapeHtml(group.description||'')}</p></div></div>
     ${dependency}
     ${body}
+    ${groupDerived(values)}
   </article>`;
 }
 function renderGroupField(group,field,value,blocked=false){
@@ -370,8 +395,17 @@ function renderGroupField(group,field,value,blocked=false){
   if(field.control==='switch'||field.type==='bool'){
     return `<label class="check-line">${label}<input type="checkbox" ${data} role="switch" aria-checked="${value?'true':'false'}" ${value?'checked':''} ${disabled}>${help}</label>`;
   }
+  if(field.secret){
+    // 密钥永不回显：快照只给“是否已配置”，输入框永远从空开始；留空 = 保留，勾选 = 清除。
+    const values=groupState(group.payload)||{};
+    const configured=Boolean(values[`${field.key}_configured`]);
+    const clearKey=`clear_${field.key}`;
+    return `<label>${label}<input type="password" autocomplete="new-password" ${data} value="" placeholder="${configured?'已配置：留空 = 保留，输入新值 = 替换':'未配置'}" ${disabled}>${help}<span class="hint">${configured?'已保存的密钥不会出现在页面、快照或日志里。':''}</span></label>
+    <label class="check-line warn-line"><input type="checkbox" data-group-clear="${attr(field.key)}" ${values[clearKey]?'checked':''} ${disabled}> 清除已保存的${label}</label>`;
+  }
   if(field.control==='textarea'){
-    return `<label class="wide">${label}<textarea rows="3" ${data} ${field.max_length?`maxlength="${attr(field.max_length)}"`:''} ${disabled} placeholder="${attr(field.placeholder||'')}">${escapeHtml(value??'')}</textarea>${help}</label>`;
+    const placeholder=field.default_prompt?'留空 = 使用插件内置默认识图提示词':(field.placeholder||'');
+    return `<label class="wide">${label}<textarea rows="4" ${data} ${field.max_length?`maxlength="${attr(field.max_length)}"`:''} ${disabled} placeholder="${attr(placeholder)}">${escapeHtml(value??'')}</textarea>${help}</label>`;
   }
   if(field.control==='select'){
     const options=(field.options||[]).map(option=>`<option value="${attr(option)}" ${String(option)===String(value??'')?'selected':''}>${escapeHtml(optionLabel(option))}</option>`).join('');
@@ -392,7 +426,7 @@ function renderGroups(){
   const root=$('#config-groups');
   const groups=Array.isArray(state.catalog.groups)?state.catalog.groups:[];
   if(!groups.length){root.innerHTML='';return}
-  root.innerHTML=`<div class="groups-head"><p class="eyebrow">参考图策略</p><h2>压缩与降级</h2><p>这两组只作用于「发往绘图节点的参考图」：压缩是在上传前缩小体积，降级是节点明确拒绝参考图时改用文字说明重试。都不影响本地 inputs/ 原素材与出图结果，也不是处理成品图的「增强」与「放大」；两组默认行为都在卡片里写明。</p></div>${groups.map(groupCard).join('')}`;
+  root.innerHTML=`<div class="groups-head"><p class="eyebrow">参考图与成品图</p><h2>压缩、降级与百度增强</h2><p>参考图压缩只作用于发往绘图节点的副本（出站前一次，重试复用同一份）；参考图文字降级只在节点明确拒绝参考图时改走纯文字重试，识图提示词独立于绘图提示；百度合组是成品图的两级后处理：清晰度增强（尺寸不变）之后可选无损放大（长宽各 2×），两级共用一对 Key、一组超时与代理开关，任一级失败都保留上一级产物。三组都不改变本地 inputs/ 原素材与最终出图数量。</p></div>${groups.map(groupCard).join('')}`;
 }
 
 /* ---------------------------------------------------------------- 节点同步与保存 */
@@ -408,6 +442,13 @@ function syncProviderField(target){
   else if(field==='id')value=String(target.value).trim();
   else if(['reference_image_limit','timeout','fallback_order'].includes(field))value=target.value===''?0:Number(target.value);
   if(field==='id'&&!item.isNew){notify('已有节点的 ID 只读：如需换名，请新增节点并显式删除旧节点',true);return}
+  if(field==='api_type'){
+    // 切换协议只回填「空地址」或「未手改的上一协议默认地址」；手填地址、代理地址一律不动，
+    // 原生/自定义接口的默认地址为空串（不会猜）。
+    const previousDefault=defaultBaseUrl(item.api_type);
+    const currentUrl=String(item.base_url||'').trim();
+    if(!currentUrl||(previousDefault&&currentUrl===previousDefault))item.base_url=defaultBaseUrl(value);
+  }
   item[field]=value;
   if(field==='id'){
     if(state.primary===oldId)state.primary=item.id;
@@ -415,52 +456,34 @@ function syncProviderField(target){
     const title=node.querySelector('.provider-title-line strong');
     if(title)title.textContent=item.id||'（未命名）';
   }
-  item.complete=Boolean(item.id&&(item.api_type==='astrbot_native'?item.astrbot_provider_id:(item.base_url&&hasApiKeys(item))));
+  item.complete=providerComplete(item);
   setDirty(true);
-  if(field==='api_type'||field==='enabled')renderProviders();
-}
-function setParamValue(item,key,value,control){
-  const lines=String(item.custom_params||'').split(/\r?\n/).filter(line=>{
-    const match=line.trim().match(/^([a-zA-Z][a-zA-Z0-9_-]{0,31})\s*[=:]/);
-    return !(match&&match[1]===key);
-  });
-  const empty=value===''||value===null||value===undefined;
-  if(!empty)lines.unshift(`${key}=${value===true?'true':value===false?'false':value}`);
-  item.custom_params=lines.filter(line=>line.trim()!=='').join('\n');
-  item.params={...(item.params||{}),[key]:value};
-}
-function syncParam(target){
-  const node=target.closest('.provider-node');
-  if(!node)return;
-  const item=state.providers[Number(node.dataset.index)];
-  const control=target.dataset.control;
-  let value=target.value;
-  if(control==='bool3')value=value===''?'':value==='true';
-  else if(control==='int')value=value===''?'':Math.trunc(Number(value));
-  else if(control==='float')value=value===''?'':Number(value);
-  setParamValue(item,target.dataset.param,value,control);
-  const textarea=node.querySelector('[data-field="custom_params"]');
-  if(textarea)textarea.value=item.custom_params;
-  item.param_errors=[];
-  setDirty(true);
-}
-function syncCustomParams(target){
-  const node=target.closest('.provider-node');
-  if(!node)return;
-  const item=state.providers[Number(node.dataset.index)];
-  item.custom_params=target.value;
-  item.param_errors=[];
-  setDirty(true);
+  if(field==='api_type'||field==='enabled'||field==='astrbot_provider_id')renderProviders();
 }
 function syncGroupField(target){
   const card=target.closest('[data-payload]');
   if(!card)return;
   const payload=card.dataset.payload;
   const values=groupState(payload);
+  const clearFlag=target.dataset.groupClear;
+  if(clearFlag){
+    values[`clear_${clearFlag}`]=Boolean(target.checked);
+    if(target.checked)values[clearFlag]='';
+    setDirty(true);
+    renderGroups();
+    return;
+  }
   const fieldKey=target.dataset.groupField;
   const group=(state.catalog.groups||[]).find(item=>item.payload===payload);
   const field=group?(group.fields||[]).find(item=>item.key===fieldKey):null;
   let value=target.type==='checkbox'?Boolean(target.checked):target.value;
+  if(field&&field.secret){
+    // 密钥只进内存待提交，不进 DOM 回显；非空输入会自动撤销“清除”勾选。
+    values[fieldKey]=String(value||'');
+    if(String(value||''))values[`clear_${fieldKey}`]=false;
+    setDirty(true);
+    return;
+  }
   if(field&&(field.type==='int'||field.type==='float')){
     // 清空数字框不等于“改成 0”：保留已存值并回填显示，避免把 max_edge=0 这类合法值
     // 与“没填”混为一谈，也避免一次误删把目标体积写成 0。
@@ -500,8 +523,7 @@ function buildProviderPayload(){
         stream:item.api_type==='astrbot_native'?Boolean(item.stream):false,
         enable_proxy:Boolean(item.enable_proxy),
         fallback_order:Math.trunc(Number(item.fallback_order)||0),
-        thinking:String(item.thinking||''),
-        custom_params:String(item.custom_params||'')
+        thinking:String(item.thinking||'')
       };
       if(item.clear_api_keys)entry.clear_api_keys=true;
       return entry;
@@ -520,7 +542,14 @@ function buildProviderPayload(){
     // （如识图 Provider 及其可用性）不会回流成配置值，新组也不需要改这里。
     const values={};
     const current=groupState(group.payload)||{};
-    for(const field of (group.fields||[]))values[field.key]=current[field.key];
+    for(const field of (group.fields||[])){
+      if(field.secret){
+        // 空串 = 保留已保存值；占位符永不提交；真实新值才会被后端替换。
+        const raw=current[field.key];
+        values[field.key]=typeof raw==='string'&&raw!==MASKED_SECRET?raw:'';
+        values[`clear_${field.key}`]=Boolean(current[`clear_${field.key}`]);
+      }else values[field.key]=current[field.key];
+    }
     payload[group.payload]=values;
   }
   return payload;
@@ -554,6 +583,11 @@ async function saveProviderConfig(){
     notify('已取消清空密钥；未发送任何清空请求',false);
     return;
   }
+  const reentry=state.providers.filter(item=>keysNeedReentry(item)&&!lineList(item.api_keys).length&&!item.clear_api_keys);
+  if(reentry.length){
+    notify(`节点「${reentry.map(item=>item.id).join('、')}」的目标主机已变更：请重新填写 API Key（或勾选清空）后再保存；不会把既有密钥发往新主机`,true);
+    return;
+  }
   const result=await apiPost('providers/save',buildProviderPayload());
   if(!result.success){notify(result.message||'保存失败',true);return}
   state.warnings=Array.isArray(result.warnings)?result.warnings:[];
@@ -583,8 +617,16 @@ function applySnapshot(result){
   state.catalog=result.catalog||{version:1,api_types:[],groups:[],thinking_values:[],thinking_labels:{}};
   state.groupValues={};
   for(const group of (state.catalog.groups||[])){
-    const values=result[group.payload];
-    state.groupValues[group.payload]=values&&typeof values==='object'?values:{};
+    const raw=result[group.payload];
+    const values=raw&&typeof raw==='object'?{...raw}:{};
+    for(const field of (group.fields||[])){
+      if(!field.secret)continue;
+      // 只保留“是否已配置”，把值永远清成空串：页面不持有密钥副本。
+      values[`${field.key}_configured`]=Boolean(values[`${field.key}_configured`]);
+      values[field.key]='';
+      values[`clear_${field.key}`]=false;
+    }
+    state.groupValues[group.payload]=values;
   }
   state.optimizerProviderId=result.optimizer_provider_id||'';
   state.visionProviderId=result.vision_provider_id||'';
@@ -637,16 +679,14 @@ document.addEventListener('click',async event=>{
   if(deleteButton){deleteButton.disabled=true;const personaId=renderedGalleryTarget('删除参考图');if(!personaId){deleteButton.disabled=false;return}const r=await apiPost('delete',{persona_id:personaId,filename:deleteButton.dataset.delete});notify(r.message,!r.success);if(!r.success)deleteButton.disabled=false;else if(state.current===personaId)await loadPersonaDetail()}
 });
 $('#provider-list').addEventListener('input',event=>{
-  if(event.target.dataset.param){syncParam(event.target);return}
-  if(event.target.dataset.field==='custom_params'){syncCustomParams(event.target);return}
+  // v1.4.3：不再有 data-param / custom_params 分支 —— 节点级参数整体退役。
   if(event.target.dataset.field)syncProviderField(event.target);
 });
 $('#provider-list').addEventListener('change',event=>{
-  if(event.target.dataset.param){syncParam(event.target);return}
   if(event.target.dataset.field)syncProviderField(event.target);
 });
 $('#config-groups').addEventListener('change',event=>{
-  if(event.target.dataset.groupField)syncGroupField(event.target);
+  if(event.target.dataset.groupField||event.target.dataset.groupClear)syncGroupField(event.target);
   if(event.target.matches('[data-fallback-vision]')){
     state.visionProviderId=event.target.value;
     $('#vision-provider').value=state.visionProviderId;
@@ -660,8 +700,10 @@ $('#add-provider').addEventListener('click',()=>{
   let id=`provider_${number}`;
   const ids=new Set(state.providers.map(item=>item.id));
   while(ids.has(id)){number+=1;id=`provider_${number}`}
-  const entry=catalogEntry('openai_image');
-  state.providers.push(normalizeProvider({isNew:true,id,api_type:'openai_image',enabled:true,model:'',reference_image_limit:0,available_models:[],base_url:'',api_keys:[],api_keys_configured:false,default_size:'1024x1024',timeout:180,astrbot_provider_id:'',stream:false,enable_proxy:false,fallback_order:0,complete:false,thinking:'',custom_params:'',params:{},param_errors:[],param_mode:entry?entry.param_mode:'typed',capabilities:entry?entry.capabilities:{}}));
+  // 新建节点从协议默认地址起步（可改）；不填密钥因而不完整，需用户补齐后才参与调用。
+  const added=normalizeProvider({isNew:true,id,api_type:'openai_image',enabled:true,model:'',reference_image_limit:0,available_models:[],base_url:defaultBaseUrl('openai_image'),api_keys:[],api_keys_configured:false,default_size:'1024x1024',timeout:180,astrbot_provider_id:'',stream:false,enable_proxy:false,fallback_order:0,complete:false,thinking:''});
+  added.complete=providerComplete(added);
+  state.providers.push(added);
   if(!state.primary){state.primary=id;state.primaryChosen=true}
   state.expanded.add(state.providers.length-1);
   setDirty(true);
@@ -683,7 +725,7 @@ $('#upload').addEventListener('click',()=>{uploadReferences().catch(error=>notif
 window.addEventListener('beforeunload',event=>{if(!state.dirty&&!state.quotaDirty)return;event.preventDefault();event.returnValue=''});
 
 /* 测试钩子：Node vm 回归直接调用真实渲染/装配逻辑（对线上无副作用）。 */
-window.__imagoWebui={state,catalogEntry,catalogLabel,paramFields,capabilitiesOf,qualityText,thinkingCapText,referencesText,thinkingValues,thinkingLabel,normalizeProvider,renderProviders,renderGroups,groupState,buildProviderPayload,applySnapshot,syncProviderField,syncGroupField,setParamValue,clearConfirmMessage,loadPersonaDetail,renderGallery,readFile,uploadReferences,sameFiles,beginPersonaRequest,personaRequestCurrent,personaRequestSeq:()=>personaRequestSeq,renderedPersonaTarget,renderedGalleryTarget};
+window.__imagoWebui={state,catalogEntry,catalogLabel,protocolOf,defaultBaseUrl,requiresBaseUrl,requiresApiKeys,requiresProviderId,urlOrigin,keysNeedReentry,providerComplete,thinkingCapText,thinkingValues,thinkingLabel,normalizeProvider,renderProviders,renderGroups,groupState,buildProviderPayload,applySnapshot,syncProviderField,syncGroupField,clearConfirmMessage,loadPersonaDetail,renderGallery,readFile,uploadReferences,sameFiles,beginPersonaRequest,personaRequestCurrent,personaRequestSeq:()=>personaRequestSeq,renderedPersonaTarget,renderedGalleryTarget};
 
 (async()=>{
   try{

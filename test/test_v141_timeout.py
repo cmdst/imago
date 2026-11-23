@@ -107,8 +107,8 @@ class NodeTimeoutTests(unittest.IsolatedAsyncioTestCase):
         # 没有冒充任务级超时：state 仍由 _execute 决定，这里根本不该是 TIMED_OUT。
         self.assertNotEqual(task.state, TaskState.TIMED_OUT)
 
-    async def test_text_stage_skips_when_budget_below_guard(self):
-        """保护余量不足 ⇒ 连识图都不发起（``budget`` 跳过），绝不挤占发送预算。"""
+    async def test_text_stage_keeps_vision_but_skips_text_when_budget_below_guard(self):
+        """阶段比保护线还短：识图照发（否则等于没开启），文字一次都不发。"""
         from imago_fusion.core.models import ReferenceFallbackConfig
         from imago_fusion.core.references import RejectionVerdict
 
@@ -119,7 +119,7 @@ class NodeTimeoutTests(unittest.IsolatedAsyncioTestCase):
             return "description"
 
         config = _config(
-            reference_fallback=ReferenceFallbackConfig(enable=True, vision_timeout_seconds=20),
+            reference_fallback=ReferenceFallbackConfig(enable=True, timeout_seconds=20),
             vision_provider_id="vision",
         )
         task = _task()
@@ -130,9 +130,10 @@ class NodeTimeoutTests(unittest.IsolatedAsyncioTestCase):
             task, config, _node(),
             GenerationRequest("draw", references=(ImageInput(PNG, "image/png"),)),
             verdict, status=400, deadline=time.monotonic() + 5.0, text_quota=1,
+            explicit_count=1,
         )
         self.assertIsNone(outcome.results)
-        self.assertEqual(calls["caption"], 0)  # 预算不够就不识图（省钱也省时）
+        self.assertEqual(calls["caption"], 1)  # 只有识图，文字留给下一节点
         info = task.runtime["reference_fallback"]
         self.assertEqual(info["nodes"][0]["reason"], "budget")
 
@@ -363,6 +364,7 @@ class DiagnosticTests(unittest.IsolatedAsyncioTestCase):
             outcome = await scheduler._text_stage(
                 task, config, _node(timeout=30), request, verdict,
                 status=400, deadline=time.monotonic() + 250, text_quota=1,
+                explicit_count=1,
             )
         self.assertIsNone(outcome.results)
         entry = task.runtime["attempt_diagnostics"][-1]
@@ -428,6 +430,7 @@ class DiagnosticTests(unittest.IsolatedAsyncioTestCase):
             outcome = await scheduler._text_stage(
                 task, config, _node(timeout=30), request, verdict,
                 status=400, deadline=time.monotonic() + 250, text_quota=1,
+                explicit_count=1,
             )
         self.assertIsNone(outcome.results)
         entry = task.runtime["attempt_diagnostics"][-1]

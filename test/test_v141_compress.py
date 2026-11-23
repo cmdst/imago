@@ -134,7 +134,20 @@ def photo_like_png(width: int = 3000, height: int = 2000, amp: int = 9, block: i
 
 
 def config(**overrides) -> ReferenceCompressConfig:
-    options = {"enable": True, "min_bytes": 0, "target_kb": 2048}
+    """v1.4.3：配置只认 MB（1 MB = 1,048,576 B），下限固定为内控像素守卫。
+
+    历史用例按字节/千字节表达意图，这里**显式换算**（不是给旧键留后门）：
+    ``min_bytes`` → ``min_mb``、``target_kb`` → ``target_mb``；``max_pixels``
+    已从配置面退役，传了也只忽略（上限由 ``core.compress`` 的固定常量兜住）。
+    """
+    options = {"enable": True, "min_mb": 0.0, "target_mb": 2.0}
+    legacy_min = overrides.pop("min_bytes", None)
+    if legacy_min is not None:
+        options["min_mb"] = float(legacy_min) / (1024 * 1024)
+    legacy_target = overrides.pop("target_kb", None)
+    if legacy_target is not None:
+        options["target_mb"] = float(legacy_target) / 1024
+    overrides.pop("max_pixels", None)
     options.update(overrides)
     return ReferenceCompressConfig(**options)
 
@@ -192,10 +205,13 @@ class SkipTests(unittest.TestCase):
             def close(self):
                 pass
 
+        # v1.4.3：像素总数上限是**固定内控**（16,777,216，读头即判、不解码），
+        # 配置面不再有 max_pixels 旋钮；这里传旧键也不会改变行为。
+        self.assertEqual(logic.COMPRESS_MAX_PIXELS, 16_777_216)
         image = ImageInput(b"\x89PNG" + b"\x00" * 2000, "image/png", "huge.png")
         with patch.object(logic, "Image") as fake:
             fake.open = lambda *a, **k: FakeOpened()
-            outgoing, stats = logic.compress_all([image], config(max_pixels=1_000_000))
+            outgoing, stats = logic.compress_all([image], config())
         self.assertIs(outgoing[0], image)
         self.assertEqual(stats["skipped"][0]["reason"], "too_many_pixels")
 

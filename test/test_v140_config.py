@@ -18,7 +18,11 @@ from pathlib import Path
 from unittest import mock
 
 from imago_fusion.core.config import load_config
-from imago_fusion.core.models import ReferenceFallbackConfig, RuntimeConfig
+from imago_fusion.core.models import (
+    DEFAULT_FALLBACK_CAPTION_PROMPT,
+    ReferenceFallbackConfig,
+    RuntimeConfig,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = REPO_ROOT / "_conf_schema.json"
@@ -55,48 +59,60 @@ def _plugin(raw):
 
 
 class SchemaShapeTests(unittest.TestCase):
-    def test_c1_schema_has_twelve_groups_and_five_fallback_keys(self):
+    def test_c1_schema_groups_match_the_v143_surface(self):
         schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-        # v1.4.1：新增 ``reference_compress_config``（契约 §6.1），组序固定 12 个。
-        self.assertEqual(set(schema), {
+        # v1.4.3：百度两能力合成 ``baidu_config``（共用凭据/超时/代理/容量），
+        # 组序固定 11 个。
+        self.assertEqual(list(schema), [
             "log_with_bot_id", "providers", "optimizer_config", "quota_config",
             "task_config", "storage_config", GROUP, "reference_compress_config",
-            "enhance_config", "upscale_config", "proxy_url", "template_override",
-        })
+            "baidu_config", "proxy_url", "template_override",
+        ])
         compress_items = schema["reference_compress_config"]["items"]
         self.assertEqual(set(compress_items), {
-            "enable", "max_edge", "jpeg_quality", "target_kb",
-            "min_bytes", "keep_alpha", "max_pixels",
+            "enable", "max_edge", "jpeg_quality", "keep_alpha", "target_mb", "min_mb",
         })
         self.assertEqual(compress_items["enable"]["default"], True)
         self.assertEqual(compress_items["max_edge"]["default"], 1536)
         self.assertEqual(compress_items["jpeg_quality"]["default"], 85)
-        self.assertEqual(compress_items["target_kb"]["default"], 128)
-        self.assertEqual(compress_items["min_bytes"]["default"], 32768)
+        # 容量统一按 MB（1 MB = 1,048,576 B），不再暴露 KB/字节/像素旋钮。
+        self.assertEqual(compress_items["target_mb"]["default"], 0.125)
+        self.assertEqual(compress_items["min_mb"]["default"], 0.03125)
         self.assertEqual(compress_items["keep_alpha"]["default"], False)
-        self.assertEqual(compress_items["max_pixels"]["default"], 40000000)
+        self.assertEqual(set(compress_items) & {"target_kb", "min_bytes", "max_pixels"}, set())
         for field in compress_items.values():
             self.assertEqual(set(field) & {"min", "max"}, set())
         items = schema[GROUP]["items"]
         self.assertEqual(set(items), {
-            "enable", NEW_KEY, "caption_max_chars", "vision_timeout_seconds", "notify_user",
+            "enable", NEW_KEY, "caption_max_chars", "caption_prompt",
+            "timeout_seconds", "notify_user",
         })
         self.assertEqual(items[NEW_KEY]["default"], 1)
+        self.assertEqual(items["caption_prompt"]["default"], DEFAULT_FALLBACK_CAPTION_PROMPT)
+        self.assertEqual(items["timeout_seconds"]["default"], 0)
         # schema 只登记类型与默认值；边界在 core/config.py 与 web_api 各钳一次。
         for field in items.values():
             self.assertEqual(set(field) & {"min", "max"}, set())
-        # 组级 hint 说明"只有明确安全/内容合规拒绝才触发"。
         hint = schema[GROUP]["hint"]
         self.assertIn("安全", hint)
         self.assertIn("内容合规", hint)
         self.assertIn("默认关闭", hint)
+        baidu = schema["baidu_config"]["items"]
+        self.assertEqual(set(baidu), {
+            "api_key", "secret_key", "enable_enhance", "enable_upscale",
+            "timeout_seconds", "enable_proxy", "max_image_mb",
+        })
+        self.assertEqual(baidu["enable_enhance"]["default"], False)
+        self.assertEqual(baidu["enable_upscale"]["default"], False)
+        self.assertEqual(baidu["max_image_mb"]["default"], 10)
         self.assertNotIn("遮挡", json.dumps(schema, ensure_ascii=False))
 
     def test_c3_type_surface_has_no_experimental_knobs(self):
         self.assertFalse(hasattr(RuntimeConfig, "experimental_reference"))
         names = set(ReferenceFallbackConfig.__dataclass_fields__)
         self.assertEqual(names, {
-            "enable", NEW_KEY, "caption_max_chars", "vision_timeout_seconds", "notify_user",
+            "enable", NEW_KEY, "caption_max_chars", "caption_prompt",
+            "timeout_seconds", "notify_user",
         })
         self.assertNotIn(OLD_KEY, names)
 

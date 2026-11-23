@@ -11,9 +11,9 @@ from ..core.models import GenerationRequest, ImageResult
 class OpenAIChatAdapter(ProviderAdapter):
     """OpenAI ``chat/completions`` 生图（兼容中转）。
 
-    v1.3.0 起：节点参数与调用级 ``extra_params`` 合并进请求体；``thinking`` 独立映射
-    到 ``reasoning_effort``（``max`` → ``xhigh``）。``size`` 在 Chat 协议里没有承载
-    字段，节点参数里写了也**不发送**，只记 DEBUG（不静默丢，见 rev3 §5）。
+    请求体只合并**调用级** ``extra_params``（节点级参数已于 v1.4.3 退役）；
+    ``thinking`` 独立映射到 ``reasoning_effort``（``max`` → ``xhigh``）。``size`` 在
+    Chat 协议里没有承载字段，调用级写了也**不发送**，只记 DEBUG（不静默丢）。
     """
 
     _dedicated = frozenset({"size"})
@@ -27,8 +27,7 @@ class OpenAIChatAdapter(ProviderAdapter):
                 {"type": "image_url", "image_url": {"url": self.data_url(image)}}
                 for image in request.references
             )
-        params = self.merged_params(request, reserved=self._dedicated)
-        self.log_param_errors()
+        params = self.request_params(request, reserved=self._dedicated)
         if "size" in params:  # 理论上已被 reserved 过滤，防御性保留
             params.pop("size")
             self._debug(
@@ -39,7 +38,7 @@ class OpenAIChatAdapter(ProviderAdapter):
             for key in self._thinking_conflicts:
                 if key in params:
                     params.pop(key)
-                    self._warn("thinking 覆盖 custom_params 中的 %s（节点 %s）", key, self.config.id)
+                    self._warn("thinking 覆盖调用级参数中的 %s（节点 %s）", key, self.config.id)
             params[decision.carrier] = decision.value
         body = {
             "model": self.config.model,

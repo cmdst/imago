@@ -30,6 +30,10 @@ from imago_fusion.providers.native import NativeAdapter
 from imago_fusion.providers.openai_chat import OpenAIChatAdapter
 from imago_fusion.providers.openai_image import OpenAIImageAdapter
 from imago_fusion.providers.xai_image import XaiImageAdapter
+from imago_fusion.core.prompting import (
+    FALLBACK_CAPTION_SAFETY_CLAUSE,
+    fallback_caption_system,
+)
 from imago_fusion.services.scheduler import FALLBACK_CAPTION_SYSTEM
 
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(16)
@@ -147,8 +151,10 @@ class ParameterPreservationTests(unittest.TestCase):
     """T-A2：纯文字请求仍带 count/size/extra_params。"""
 
     def test_custom_keeps_count_size_and_extra_params(self):
-        adapter = CustomEndpointAdapter(_config("custom_endpoint", custom_params="quality=high"))
-        request = GenerationRequest("p", count=2, size="1*1", extra_params={"seed": 7})
+        adapter = CustomEndpointAdapter(_config("custom_endpoint"))
+        request = GenerationRequest(
+            "p", count=2, size="1*1", extra_params={"seed": 7, "quality": "high"},
+        )
         body = _run(adapter, request)
         self.assertEqual(body["count"], 2)
         self.assertEqual(body["size"], "1*1")
@@ -236,7 +242,11 @@ class FallbackCaptionWireTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(text, "一名短发女性站在窗边。")
         call = self.calls[0]
-        self.assertIs(call["system_prompt"], FALLBACK_CAPTION_SYSTEM)
+        # v1.4.3：A 腿 system prompt = 可配置的识图提示词（此用例未配置 ⇒ 专用默认）
+        # + **永远追加**的安全规约；副脑提示词是另一段，不能被这里混用。
+        self.assertEqual(call["system_prompt"], fallback_caption_system(""))
+        self.assertIn(FALLBACK_CAPTION_SAFETY_CLAUSE, call["system_prompt"])
+        self.assertTrue(call["system_prompt"].startswith(FALLBACK_CAPTION_SYSTEM))
         self.assertNotEqual(FALLBACK_CAPTION_SYSTEM, REFERENCE_CAPTION_SYSTEM)
         self.assertEqual(call["chat_provider_id"], "vision-1")
         self.assertEqual(call["prompt"], "参考图用户说明")

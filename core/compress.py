@@ -12,7 +12,13 @@
   更大时返回原图并记 ``no_gain``（§3.5）。
 * **不做无谓解码**：只有 ``min_bytes`` 一个分支在 ``Image.open`` 之前返回（体积达标的
   图仍要过尺寸/EXIF/质量档，不做 ``len<=target`` 早退），像素总数超限时只读文件头、
-  不 ``load()`` 全图（§3.4）。
+  不 ``load()`` 全图（§3.4）。像素上限是**固定本地守卫** ``COMPRESS_MAX_PIXELS``
+  （16,777,216 px = 4096²，见 ``core/models.py``）：它只决定"这张图还值不值得在本地
+  解码重编码"，超限就按**原字节直发**，不写 ``errors``、不改发送约定——**不是**任何
+  供应商 API 的拒传阈值，也不是对外的配置旋钮。
+* **只压发出去的副本、只算一次**：``_prepare`` 每任务算一次，调度器重试/换节点复用
+  同一份 ``runtime["send_references"]``，不重复编码；原输入、顺序、角色都不变
+  （``send_references`` 与 ``send_persona_references`` 按原切片切分）。
 * **不放大**：缩放只按 ``max_edge`` 与尺寸阶梯向下缩；``max_edge == 0`` 表示**禁止
   任何缩放**、只重编码（§3.3 / §3.4）。
 * **异常不外抛**：任何解码/编码/内存异常都降级为"原图直发"，且**绝不**写入
@@ -28,7 +34,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from .models import ImageInput, ReferenceCompressConfig
+from .models import COMPRESS_MAX_PIXELS, ImageInput, ReferenceCompressConfig
 from .security import redact_debug
 
 try:  # pragma: no cover - 取决于运行环境是否带 Pillow
@@ -82,11 +88,6 @@ def _bounded_detail(value: object) -> str:
     return redact_debug(value)[:_MAX_DETAIL_CHARS]
 
 _missing_pillow_warned = False
-
-
-class _TooManyPixels(Exception):
-    """像素总数超过 ``max_pixels``：只读文件头即可判定，不解码全图。"""
-
 
 @dataclass(frozen=True, slots=True)
 class CompressOutcome:
@@ -218,14 +219,12 @@ def compress_reference(
 
     try:
         opened = _open_first_frame(data)
-    except _TooManyPixels:
-        return _passthrough(skipped=SKIP_TOO_MANY_PIXELS)
     except Exception as exc:  # noqa: BLE001 - 任何解码失败都降级为原图直发
         return _passthrough(failed=FAIL_UNDECODABLE, detail=f"{type(exc).__name__}: {exc}")
 
     try:
         width, height = opened.size
-        if int(width) * int(height) > int(config.max_pixels):
+        if int(width) * int(height) > COMPRESS_MAX_PIXELS:
             try:
                 opened.close()
             except Exception:  # pragma: no cover - 关闭失败无副作用

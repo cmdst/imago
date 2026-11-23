@@ -4,13 +4,13 @@ from collections.abc import Mapping
 from typing import Any
 
 from .models import (
-    EnhanceConfig,
+    DEFAULT_FALLBACK_CAPTION_PROMPT,
+    BaiduConfig,
     ProviderConfig,
     QuotaConfig,
     ReferenceCompressConfig,
     ReferenceFallbackConfig,
     RuntimeConfig,
-    UpscaleConfig,
 )
 from .params import API_TYPE_ORDER, THINKING_VALUES
 
@@ -74,6 +74,18 @@ def _float_or_default(value: Any, default: float) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def _fallback_caption_prompt(value: Any) -> str:
+    """参考图降级 A 的专用提示词：空白落固定默认，非空原样保留。
+
+    默认值来自 ``models.DEFAULT_FALLBACK_CAPTION_PROMPT``（与 v1.4.2
+    ``services/scheduler.py`` 的 ``FALLBACK_CAPTION_SYSTEM`` 逐字一致）。
+    这里**绝不**读取 ``optimizer_config.optimizer_prompt``；A 的安全约束由
+    调用方另行固定，配置只能影响风格描述部分。
+    """
+    text = str(value).strip() if value is not None else ""
+    return text or DEFAULT_FALLBACK_CAPTION_PROMPT
 
 
 def matches_template(providers: list[ProviderConfig], reference: str, *, enabled: bool) -> bool:
@@ -178,10 +190,17 @@ def _bool_or_default(value: Any, default: bool) -> bool:
     return default
 
 
+def _group(raw: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    """取一个 object 组；非 Mapping 一律按缺省空组处理，避免坏配置炸加载。"""
+    value = raw.get(key)
+    return value if isinstance(value, Mapping) else {}
+
+
 def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
     providers: list[ProviderConfig] = []
     seen: set[str] = set()
-    for item in raw.get("providers", []) or []:
+    raw_providers = raw.get("providers", [])
+    for item in raw_providers if isinstance(raw_providers, list) else []:
         if not isinstance(item, Mapping):
             continue
         provider_id = str(item.get("id", "")).strip()
@@ -218,21 +237,33 @@ def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
             # v1.3.0 三新键：缺键时取 True/""/""，与 v1.2.0 完全等价（契约 F1/F3）。
             enabled=_enabled_value(item.get("enabled")),
             thinking=_thinking_value(item.get("thinking")),
-            custom_params=str(item.get("custom_params", "") or ""),
+            # v1.4.3 退役节点级自定义参数：Schema 已删除该键，加载时恒为空，
+            # 旧键即使残留也不参与运行时（迁移器负责把它无损搬走或写前阻断）。
+            custom_params="",
         ))
     # 回退顺序：数字小的先试，同值保持列表顺序（Python 排序稳定）。
     providers.sort(key=lambda item: item.fallback_order)
-    optimizer = raw.get("optimizer_config", {}) or {}
-    quota_raw = raw.get("quota_config", {}) or {}
-    tasks = raw.get("task_config", {}) or {}
-    storage = raw.get("storage_config", {}) or {}
-    enhance_raw = raw.get("enhance_config", {}) or {}
-    upscale_raw = raw.get("upscale_config", {}) or {}
-    reference_fallback_raw = raw.get("reference_fallback_config", {}) or {}
-    reference_compress_raw = raw.get("reference_compress_config", {}) or {}
+    optimizer = _group(raw, "optimizer_config")
+    quota_raw = _group(raw, "quota_config")
+    tasks = _group(raw, "task_config")
+    storage = _group(raw, "storage_config")
+    baidu_raw = _group(raw, "baidu_config")
+    reference_fallback_raw = _group(raw, "reference_fallback_config")
+    reference_compress_raw = _group(raw, "reference_compress_config")
     style = _style(optimizer.get("optimizer_style", "default(通用)"))
     checkin_min = max(0, int(quota_raw.get("daily_checkin_quota_min", 1) or 0))
     checkin_max = max(checkin_min, int(quota_raw.get("daily_checkin_quota_max", 3) or 0))
+    # v1.4.3 百度共享配置：唯一凭据/通用设置来源。旧 ``enhance_config`` /
+    # ``upscale_config`` 在这里**完全不读**（只认新版运行配置，旧键由迁移器处理）。
+    baidu = BaiduConfig(
+        api_key=str(baidu_raw.get("api_key", "") or "").strip(),
+        secret_key=str(baidu_raw.get("secret_key", "") or "").strip(),
+        enable_enhance=_bool_or_default(baidu_raw.get("enable_enhance"), False),
+        enable_upscale=_bool_or_default(baidu_raw.get("enable_upscale"), False),
+        timeout_seconds=max(5, min(60, _int_or_default(baidu_raw.get("timeout_seconds"), 20))),
+        enable_proxy=_bool_or_default(baidu_raw.get("enable_proxy"), False),
+        max_image_mb=max(1, min(10, _int_or_default(baidu_raw.get("max_image_mb"), 10))),
+    )
     return RuntimeConfig(
         providers=tuple(providers),
         quota=QuotaConfig(
@@ -249,7 +280,6 @@ def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
         optimize_plain_draw=bool(optimizer.get("optimize_plain_draw", False)),
         optimizer_provider_id=str(optimizer.get("optimizer_provider_id", "")).strip(),
         vision_provider_id=str(optimizer.get("vision_provider_id", "")).strip(),
-        reference_caption=bool(optimizer.get("reference_caption", False)),
         optimizer_prompt=str(optimizer.get("optimizer_prompt", "")).strip(),
         optimizer_style=style,
         fallback_style_injection=bool(optimizer.get("fallback_style_injection", False)),
@@ -257,7 +287,6 @@ def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
         max_concurrent_tasks=max(1, _int_or_default(tasks.get("max_concurrent_tasks"), 2)),
         llm_retry=max(1, min(5, int(tasks.get("llm_retry", 1) or 1))),
         llm_caption=bool(tasks.get("llm_caption", False)),
-        llm_caption_cm_context=bool(tasks.get("llm_caption_cm_context", False)),
         llm_caption_pregen=bool(tasks.get("llm_caption_pregen", False)),
         at_trigger_user=bool(tasks.get("at_trigger_user", True)),
         # 参考图关系声明注入开关：默认 True（升级到 1.2.0 后行为零变化、不需要迁移）。
@@ -268,42 +297,13 @@ def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
         log_with_bot_id=bool(raw.get("log_with_bot_id", False)),
         proxy_url=str(raw.get("proxy_url", "")).strip(),
         template_override=bool(raw.get("template_override", False)),
-        # 百度「图像清晰度增强」：键名与 _conf_schema.json 的 enhance_config 组一一对应
-        # （8 键全部在这里读取，不允许「schema 有、解析不转发」的静默丢键）。
-        # 数值按官方硬限 clamp：base64 ≤10M、最长边 ≤5000px、长宽比 ≤4:1、超时 5-60 s
-        # （最短边 10px 是硬下限，做成 core/enhance.MIN_EDGE_PX 常量、不设配置键）。
-        enhance=EnhanceConfig(
-            enabled=bool(enhance_raw.get("enable", False)),
-            api_key=str(enhance_raw.get("api_key", "") or "").strip(),
-            secret_key=str(enhance_raw.get("secret_key", "") or "").strip(),
-            max_image_mb=max(1, min(10, _int_or_default(enhance_raw.get("max_image_mb"), 10))),
-            max_edge=max(16, min(5000, _int_or_default(enhance_raw.get("max_edge"), 5000))),
-            max_aspect=max(1.0, min(4.0, _float_or_default(enhance_raw.get("max_aspect"), 4.0))),
-            timeout_seconds=max(5, min(60, _int_or_default(enhance_raw.get("timeout_seconds"), 20))),
-            enable_proxy=bool(enhance_raw.get("enable_proxy", False)),
-        ),
-        # 百度「图像无损放大」：独立配置组（`upscale_config`，7 键），**不读**
-        # `enhance_config` 的键、也不被增强读取。数值按官方硬限 clamp：base64 ≤4M
-        # （调高只会换来服务端失败+计费，故上限就是 4）、长宽乘积 ≤2000×2000、
-        # 超时 5-60 s（最短边 16px 是本地省钱守卫，做成 core/upscale.UPSCALE_MIN_EDGE_PX
-        # 常量、不设配置键）。
-        upscale=UpscaleConfig(
-            enabled=bool(upscale_raw.get("enable", False)),
-            api_key=str(upscale_raw.get("api_key", "") or "").strip(),
-            secret_key=str(upscale_raw.get("secret_key", "") or "").strip(),
-            max_image_mb=max(1, min(4, _int_or_default(upscale_raw.get("max_image_mb"), 4))),
-            max_pixels=max(
-                100_000,
-                min(4_000_000, _int_or_default(upscale_raw.get("max_pixels"), 4_000_000)),
-            ),
-            timeout_seconds=max(5, min(60, _int_or_default(upscale_raw.get("timeout_seconds"), 20))),
-            enable_proxy=bool(upscale_raw.get("enable_proxy", False)),
-        ),
-        # 参考图文字降级（`reference_fallback_config`，5 键，默认关闭）：关闭时
-        # 与 v1.2.0 逐字节等价，不产生任何额外请求/文件/费用（契约 F6）。
-        # v1.4.0：`max_retries_per_node` 是**每节点**纯文字调用总数（0..3），
-        # 语义不是"N 次额外"；0 等同关闭。历史键名已移除，一次性迁移见
-        # `main._migrate_reference_fallback_keys`。
+        # 百度共享配置：两个端点只读派生，端点硬限固定，不因共享而放宽。
+        baidu=baidu,
+        enhance=baidu.enhance_view(),
+        upscale=baidu.upscale_view(),
+        # 参考图文字降级（`reference_fallback_config`，6 键，默认关闭）：单一
+        # enable 同时控制 A 识图与 B 纯文字重试；A 提示词独立，空白落专用默认，
+        # 不读取 optimizer_prompt。旧 vision_timeout_seconds 不再读取。
         reference_fallback=ReferenceFallbackConfig(
             enable=bool(reference_fallback_raw.get("enable", False)),
             max_retries_per_node=max(
@@ -312,30 +312,30 @@ def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
             caption_max_chars=max(
                 80, min(400, _int_or_default(reference_fallback_raw.get("caption_max_chars"), 200)),
             ),
-            vision_timeout_seconds=max(
-                5, min(60, _int_or_default(reference_fallback_raw.get("vision_timeout_seconds"), 20)),
+            caption_prompt=_fallback_caption_prompt(reference_fallback_raw.get("caption_prompt")),
+            timeout_seconds=max(
+                0, min(3600, _int_or_default(reference_fallback_raw.get("timeout_seconds"), 0)),
             ),
             notify_user=bool(reference_fallback_raw.get("notify_user", True)),
         ),
-        # 入站参考图压缩（`reference_compress_config`，7 键，默认**开启**）：
-        # 只压缩发往 provider 的副本；关闭时零解码/零文件/零新增日志（契约 §3.9）。
-        # 数值 clamp 一律按 §3.3：max_edge 0-4096（0=禁止缩放）、jpeg_quality 40-95、
-        # target_kb 32-2048、min_bytes 0-1 MiB、max_pixels 1e6-1e8。
+        # 入站参考图压缩（`reference_compress_config`，6 键，默认**开启**）：
+        # 外露容量统一为 MB，字节阈值按 1 MB=1,048,576 B 精确换算；像素总上限
+        # 退出 Schema，只作内部解码安全常量。
         reference_compress=ReferenceCompressConfig(
             enable=_enabled_value(reference_compress_raw.get("enable")),
             max_edge=max(0, min(4096, _int_or_default(reference_compress_raw.get("max_edge"), 1536))),
             jpeg_quality=max(
                 40, min(95, _int_or_default(reference_compress_raw.get("jpeg_quality"), 85)),
             ),
-            target_kb=max(32, min(2048, _int_or_default(reference_compress_raw.get("target_kb"), 128))),
-            min_bytes=max(
-                0, min(1_048_576, _int_or_default(reference_compress_raw.get("min_bytes"), 32768)),
+            target_mb=max(
+                0.03125,
+                min(2.0, _float_or_default(reference_compress_raw.get("target_mb"), 0.125)),
+            ),
+            min_mb=max(
+                0.0,
+                min(1.0, _float_or_default(reference_compress_raw.get("min_mb"), 0.03125)),
             ),
             keep_alpha=_bool_or_default(reference_compress_raw.get("keep_alpha"), False),
-            max_pixels=max(
-                1_000_000,
-                min(100_000_000, _int_or_default(reference_compress_raw.get("max_pixels"), 40_000_000)),
-            ),
         ),
     )
 

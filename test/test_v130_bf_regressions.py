@@ -149,14 +149,17 @@ class AdapterContainerTests(unittest.IsolatedAsyncioTestCase):
     """BF-08/09：质量参数承载与 xAI 专用字段的回退顺序。"""
 
     async def test_gemini_forwards_explicit_quality(self):
-        adapter = GeminiAdapter(_node("g", api_type="gemini_official", model="gemini-3.1-flash-image", custom_params="quality=high"))
+        adapter = GeminiAdapter(_node("g", api_type="gemini_official", model="gemini-3.1-flash-image"))
         session = _Session({"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": base64.b64encode(PNG).decode()}}]}}]})
-        await adapter.generate(session, GenerationRequest("draw"), "key")
+        # v1.4.3：质量只能由调用级 extra_params 指名（节点级参数已退役）。
+        await adapter.generate(
+            session, GenerationRequest("draw", extra_params={"quality": "high"}), "key",
+        )
         config = session.calls[0][1]["json"]["generationConfig"]
         self.assertEqual(config.get("quality"), "high")
 
-    async def test_xai_caller_resolution_beats_node(self):
-        adapter = XaiImageAdapter(_node("x", api_type="xai_image", custom_params="resolution=1k"))
+    async def test_xai_caller_resolution_is_used(self):
+        adapter = XaiImageAdapter(_node("x", api_type="xai_image"))
         session = _Session({"data": [{"url": "https://example.invalid/a.png"}]})
         await adapter.generate(session, GenerationRequest("draw", extra_params={"resolution": "2k"}), "key")
         self.assertEqual(session.calls[0][1]["json"]["resolution"], "2k")

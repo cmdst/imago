@@ -168,7 +168,7 @@ class _BaseAttemptTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def _safety():
-        return ProviderError("blocked", status=400, block_reason="SAFETY")
+        return ProviderError("This model does not support image input", status=400)
 
 
 class SuccessRecordTests(_BaseAttemptTests):

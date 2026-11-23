@@ -42,10 +42,10 @@ def _parameter_value(key: str, value: Any) -> Any:
 class DashScopeMultimodalAdapter(ProviderAdapter):
     """百炼多模态生图。
 
-    v1.3.0 起：节点 ``custom_params``（``prompt_extend``/``watermark``/``seed``/
-    ``negative_prompt``/未知键）与调用级 ``extra_params`` 一起合并进 ``parameters``；
-    ``size`` 仍走专用槽（调用级 → 节点参数 → 节点默认）。百炼没有思考控制字段，
-    ``thinking`` 只会记 DEBUG（``core.params.resolve_thinking``）。
+    请求体只合并**调用级** ``extra_params``（``prompt_extend``/``watermark``/``seed``/
+    ``negative_prompt``/未知键）进 ``parameters``；节点级参数已于 v1.4.3 退役。
+    ``size`` 仍走专用槽（调用级 → 节点默认）。百炼没有思考控制字段，``thinking``
+    只会记 DEBUG（``core.params.resolve_thinking``）。
     """
 
     _dedicated = frozenset({"size", "n"})
@@ -66,8 +66,7 @@ class DashScopeMultimodalAdapter(ProviderAdapter):
         ]
         content.append({"text": request.prompt})
 
-        params = self.merged_params(request, reserved=self._dedicated)
-        self.log_param_errors()
+        params = self.request_params(request, reserved=self._dedicated)
         self.thinking_decision()  # 百炼无思考字段：只写 DEBUG，不发任何东西
         parameters: dict[str, Any] = {
             "prompt_extend": True,

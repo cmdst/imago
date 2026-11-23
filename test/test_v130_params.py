@@ -7,13 +7,14 @@ from imago_fusion.core.config import API_TYPES
 from imago_fusion.providers import ADAPTERS
 
 
-class CatalogTests(unittest.TestCase):
+class ProtocolStabilityTests(unittest.TestCase):
+    """v1.4.3：节点级参数退役后，``core.params`` 只保留**协议与思考**的稳定契约。"""
+
     def test_seven_api_types_share_one_order(self):
         self.assertEqual(len(API_TYPES), 7)
         self.assertEqual(set(params.API_TYPE_ORDER), set(API_TYPES))
         self.assertEqual(set(ADAPTERS), set(params.API_TYPE_ORDER))
-        self.assertEqual(API_TYPES, set(params.API_TYPE_ORDER))
-        # 六个旧类型顺序不变，xai_image 追加在末尾（契约 C1）。
+        # 稳定英文协议 ID：只改显示名，取值一个都不许翻译/改名。
         self.assertEqual(
             params.API_TYPE_ORDER,
             (
@@ -23,97 +24,81 @@ class CatalogTests(unittest.TestCase):
             ),
         )
 
-    def test_catalog_shape_matches_dictionary(self):
-        catalog = params.build_catalog()
-        self.assertEqual(catalog["version"], 1)
-        values = [item["value"] for item in catalog["api_types"]]
-        self.assertEqual(values, list(params.API_TYPE_ORDER))
-        for item in catalog["api_types"]:
-            self.assertEqual(item["fields"], params.PARAM_FIELDS[item["value"]])
-            self.assertIn(item["param_mode"], {"typed", "free", "ignored"})
-
-    def test_capabilities_use_enum_references(self):
-        expected = {
-            "openai_image": {"quality": "native", "thinking": "complexity", "references": "edits"},
-            "openai_chat": {"quality": "none", "thinking": "reasoning_effort", "references": "inline"},
-            "gemini_official": {"quality": "undocumented", "thinking": "thinking_level", "references": "inline"},
-            "dashscope_multimodal": {"quality": "none", "thinking": "none", "references": "array"},
-            "custom_endpoint": {"quality": "none", "thinking": "none", "references": "array"},
-            "astrbot_native": {"quality": "none", "thinking": "none", "references": "inline"},
-            "xai_image": {"quality": "undocumented", "thinking": "none", "references": "edits"},
-        }
-        for api_type, capabilities in expected.items():
-            self.assertEqual(params.capabilities(api_type), capabilities)
-        self.assertEqual(params.capabilities("unknown_type")["references"], "none")
-
-    def test_field_limits_and_options(self):
-        fields = {field["key"]: field for field in params.PARAM_FIELDS["openai_image"]}
-        self.assertIsNone(fields["size"]["max_length"])
+    def test_thinking_carriers_cover_exactly_three_protocols(self):
         self.assertEqual(
-            fields["quality"]["options"], ["", "auto", "low", "medium", "high", "xhigh", "max"],
+            params.THINKING_CARRIERS,
+            {
+                "openai_image": "complexity",
+                "openai_chat": "reasoning_effort",
+                "gemini_official": "thinking_level",
+            },
         )
-        gemini = {field["key"]: field for field in params.PARAM_FIELDS["gemini_official"]}
-        self.assertEqual(gemini["image_size"]["options"], ["", "512", "1K", "2K", "4K"])
-        dashscope = {field["key"]: field for field in params.PARAM_FIELDS["dashscope_multimodal"]}
-        self.assertEqual(dashscope["negative_prompt"]["max_length"], 500)
-        xai = {field["key"]: field for field in params.PARAM_FIELDS["xai_image"]}
-        self.assertEqual(xai["resolution"]["options"], ["", "1k", "1.5k", "2k"])
-        self.assertEqual(xai["edit_mode"]["default"], "json")
+        for api_type in params.API_TYPE_ORDER:
+            expected = params.THINKING_CARRIERS.get(api_type, "")
+            self.assertEqual(params.thinking_carrier(api_type), expected, api_type)
+        self.assertEqual(params.thinking_carrier("unknown_type"), "")
+
+    def test_thinking_values_and_labels_are_in_sync(self):
+        self.assertEqual(tuple(params.THINKING_LABELS), params.THINKING_VALUES)
+        self.assertEqual(params.THINKING_VALUES[0], "")
+        self.assertTrue(params.THINKING_LABELS[""])
+        for value in params.THINKING_VALUES[1:]:
+            self.assertTrue(params.THINKING_LABELS[value], value)
+
+    def test_node_level_param_surface_is_gone(self):
+        # 退役面：旧目录/解析/合并 API 一个都不许留（否则就是运行时后门）。
+        for name in (
+            "PARAM_FIELDS", "API_TYPE_META", "CUSTOM_KEY", "RESERVED_PARAM_KEYS",
+            "capabilities", "param_mode", "build_catalog", "parse_custom_params",
+            "effective_params",
+        ):
+            self.assertFalse(hasattr(params, name), name)
+        # 保留面：调用级参数仍是唯一入口。
+        self.assertTrue(callable(params.request_params))
+        self.assertIn("thinking", params.RESERVED_REQUEST_KEYS)
 
 
-class CustomParamsTests(unittest.TestCase):
-    def test_separators_trim_and_values(self):
-        values, errors = params.parse_custom_params(
-            "size = 1024x1024\nquality: medium", "openai_image",
+class RequestParamsTests(unittest.TestCase):
+    """调用级 ``extra_params`` 的整理规则（节点级参数已退役，不再参与合并）。"""
+
+    def test_unknown_keys_are_kept_verbatim(self):
+        self.assertEqual(
+            params.request_params({"quality": "low", "seed": "7", "providerOptions": '{"a":1}'}),
+            {"quality": "low", "seed": "7", "providerOptions": '{"a":1}'},
         )
-        self.assertEqual(values, {"size": "1024x1024", "quality": "medium"})
-        self.assertEqual(errors, [])
 
-    def test_comments_blank_lines_and_duplicates(self):
-        values, errors = params.parse_custom_params(
-            "\n# 注释\nsize=1:1\nsize=3:4\n", "openai_image",
+    def test_reserved_keys_never_leak_into_the_body(self):
+        merged = params.request_params(
+            {
+                "url": "https://evil.invalid", "api_key": "AK", "token": "T",
+                "references": "x", "thinking": "high", "model": "m",
+                "size": "1:1", "quality": "low",
+            },
+            reserved={"size"},
         )
-        self.assertEqual(values, {"size": "1:1"})
-        self.assertEqual([item["reason"] for item in errors], ["duplicate_key"])
+        self.assertEqual(merged, {"quality": "low"})
 
-    def test_reserved_and_illegal_keys_are_skipped(self):
-        values, errors = params.parse_custom_params(
-            "thinking=high\n9bad=1\nno_separator\nsize=2:3\nimage_urls=x", "openai_image",
+    def test_empty_values_are_dropped_only_when_asked(self):
+        self.assertEqual(params.request_params({"quality": "", "seed": None}), {})
+        self.assertEqual(
+            params.request_params({"quality": "", "seed": None}, drop_empty=False),
+            {"quality": "", "seed": None},
         )
-        self.assertEqual(values, {"size": "2:3"})
-        reasons = {item["key"]: item["reason"] for item in errors}
-        self.assertEqual(reasons["thinking"], "reserved_key")
-        self.assertIn("9bad", reasons)
-        self.assertEqual(reasons["image_urls"], "reserved_key")
 
-    def test_bool_and_int_coercion(self):
-        values, errors = params.parse_custom_params(
-            "prompt_extend=false\nwatermark=yes\nseed=7", "dashscope_multimodal",
+    def test_false_and_zero_are_real_values(self):
+        self.assertEqual(
+            params.request_params({"prompt_extend": False, "seed": 0, "watermark": True}),
+            {"prompt_extend": False, "seed": 0, "watermark": True},
         )
-        self.assertEqual(values, {"prompt_extend": False, "watermark": True, "seed": 7})
-        self.assertEqual(errors, [])
 
-    def test_int_range_and_undeclared_quality(self):
-        values, errors = params.parse_custom_params(
-            "seed=2147483648\nquality=ultra", "dashscope_multimodal",
-        )
-        # 百炼未声明 quality：按字典约定原样透传（unknown_for_type），不硬拒。
-        self.assertEqual(values, {"quality": "ultra"})
-        reasons = {item["key"]: item["reason"] for item in errors}
-        self.assertEqual(reasons, {"seed": "invalid_value", "quality": "unknown_for_type"})
+    def test_none_mapping_is_empty(self):
+        self.assertEqual(params.request_params(None), {})
 
-    def test_unknown_keys_pass_through(self):
-        values, errors = params.parse_custom_params("providerOptions={\"a\":1}", "custom_endpoint")
-        self.assertEqual(values, {"providerOptions": "{\"a\":1}"})
-        self.assertEqual(errors, [])
-
-    def test_effective_params_precedence(self):
-        merged = params.effective_params(
-            {"size": "1:1", "quality": "low"}, {"size": "16:9"}, reserved={"n"},
-        )
-        self.assertEqual(merged, {"size": "16:9", "quality": "low"})
-        dropped = params.effective_params({"quality": ""}, None)
-        self.assertEqual(dropped, {})
+    def test_format_param_renders_scalars_for_wire(self):
+        self.assertEqual(params.format_param(True), "true")
+        self.assertEqual(params.format_param(False), "false")
+        self.assertEqual(params.format_param(7), "7")
+        self.assertEqual(params.format_param("x"), "x")
 
 
 class ThinkingTests(unittest.TestCase):

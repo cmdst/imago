@@ -38,6 +38,75 @@ REFERENCE_STATUS_MISSING = "missing"
 REFERENCE_STATUS_ERROR = "error"
 
 
+# ------------------------------------------------- 降级用「稳定身份文本」凭证
+# 参考图被上游拒绝后，纯文字腿（B 腿）只能使用**进入降级前就已经校验过、且绑定
+# 本任务与正确 Persona** 的静态身份文本。凭证在 ``_prepare`` 完成人格摘要解析时
+# 写入一次，之后只读：缺失、过期（人格提示词变了）、错 Persona、跨任务复用一律
+# 视为不可用 —— 既不猜、也不重新识图，宁可不降级（契约 §5.1）。
+IDENTITY_SOURCE_CACHE = "cache"
+IDENTITY_SOURCE_GENERATED = "generated"
+IDENTITY_KINDS = (IDENTITY_SOURCE_CACHE, IDENTITY_SOURCE_GENERATED)
+
+
+def prompt_digest(prompt: str) -> str:
+    """人格提示词的稳定摘要：判定身份文本是否还属于"这个人格这一版设定"。"""
+    return hashlib.sha256((prompt or "").encode("utf-8")).hexdigest()
+
+
+def character_identity(
+    *,
+    task_id: str,
+    persona_id: str,
+    persona_prompt: str,
+    summary: str,
+    source: str,
+    verified: bool = True,
+) -> dict[str, str | bool] | None:
+    """构造降级用身份凭证；无法判定"已验证"时返回 ``None``（宁可不降级）。
+
+    ``verified=False`` 用来表达"摘要来自缓存但与当前人格提示词不匹配"这类**过期**
+    状态：文本仍可用于本轮正常构图，但**不足以**支撑纯文字重画。
+    """
+    text = " ".join(str(summary or "").split())
+    if not text or not verified or not str(persona_id or "").strip():
+        return None
+    if str(source or "") not in IDENTITY_KINDS:
+        return None
+    return {
+        "task_id": str(task_id or ""),
+        "persona_id": str(persona_id or ""),
+        "prompt_digest": prompt_digest(persona_prompt),
+        "source": str(source),
+        "verified": True,
+        "text": text,
+    }
+
+
+def verified_identity_text(task: object) -> str:
+    """取本任务**当前仍有效**的静态身份文本；任一条不成立就返回空串。
+
+    四道门：凭证存在且 ``verified``、属于本任务、属于本 Persona、人格提示词摘要
+    仍然一致（没被改过/换过）。所有门都是纯比较，**不产生任何模型调用**。
+    """
+    runtime = getattr(task, "runtime", None)
+    if not isinstance(runtime, dict):
+        return ""
+    identity = runtime.get("character_identity")
+    if not isinstance(identity, dict):
+        return ""
+    if identity.get("verified") is not True:
+        return ""
+    if str(identity.get("task_id") or "") != str(getattr(task, "id", "") or ""):
+        return ""
+    if str(identity.get("persona_id") or "") != str(getattr(task, "persona_id", "") or ""):
+        return ""
+    if str(identity.get("source") or "") not in IDENTITY_KINDS:
+        return ""
+    if str(identity.get("prompt_digest") or "") != prompt_digest(getattr(task, "persona_prompt", "")):
+        return ""
+    return " ".join(str(identity.get("text") or "").split())
+
+
 class PersonaReferenceError(RuntimeError):
     """Persona 图库无法**安全**枚举或读取。
 

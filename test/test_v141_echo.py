@@ -395,7 +395,8 @@ class FinishTaskTests(unittest.IsolatedAsyncioTestCase):
         source = png_bytes(320, 240, seed=4)
         outgoing, _ = logic.compress_all(
             [ImageInput(source, PNG_MIME, "ref.png")],
-            ReferenceCompressConfig(max_edge=80, jpeg_quality=60, target_kb=64),
+            # v1.4.3 容量单位改 MB：0.0625 MB = 64 KiB（与旧 target_kb=64 等价）。
+            ReferenceCompressConfig(max_edge=80, jpeg_quality=60, target_mb=0.0625),
         )
         sent = outgoing[0]
         self.assertNotEqual(sent.data, source)
