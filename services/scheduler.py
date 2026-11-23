@@ -228,6 +228,7 @@ class TaskScheduler:
         captioner=None,
         info=None,
         warn=None,
+        bindings=None,
     ):
         self.config_getter = config_getter
         self.session = session
@@ -241,6 +242,10 @@ class TaskScheduler:
         self.captioner = captioner
         self.info = info or (lambda *args, **kwargs: None)
         self.warn = warn or (lambda *args, **kwargs: None)
+        # v1.4.3（T8-F2）：凭据与目标主机的绑定。宿主管理页保存不走插件 WebAPI，
+        # 所以"换域必须重填 Key"的保护必须落在**真正使用凭据之前**；绑定对象由
+        # main 注入（持有 plugin_data 目录），缺失时退化为不干预。
+        self.bindings = bindings
         self.accepting = True
         self.tasks: dict[str, tuple[DrawTask, asyncio.Task]] = {}
         self.recent: dict[str, tuple[DrawTask, float]] = {}
@@ -1034,6 +1039,9 @@ class TaskScheduler:
             a_skip = "budget"
         if a_skip:
             info["a_reason"] = a_skip
+        # v1.4.3（T8-F1）：任务级**额度**在真正发起识图时占用（见下），与"同组
+        # 成功后可复用说明"分开记账。没有安全输入（缺显式图/缺字节/没配视觉）
+        # 一律不占额度、也不降级；额度已被占用后换组不再识图。
         if a_skip and not identity:
             # 既没有可描述的图、也没有已校验的身份文本：不降级、不猜（§5.1）。
             self._fallback_skip(task, provider_id, model, a_skip, kind=kind)
@@ -1049,9 +1057,18 @@ class TaskScheduler:
             cached = info.get("caption_cache")
             if isinstance(cached, dict) and str(cached.get("digest") or "") == digest:
                 # 同一批图已经识过：直接复用，零新增视觉调用（含换节点重试）。
+                # 这是"可复用说明"，与下面的额度占用是两件事。
                 caption = str(cached.get("text") or "").strip()
                 info["caption_reused"] = int(info.get("caption_reused", 0) or 0) + 1
+            elif info.get("vision_attempted"):
+                # v1.4.3（T8-F1）：任务级视觉名额只有一次，**失败也已占用**；
+                # 换了实发组也不能再识一次，更不能把别组的旧说明套过来。
+                info["a_reason"] = "vision_exhausted"
+                a_skip = "vision_exhausted"
             else:
+                # 名额在**真正发起**时占用：后面的失败/超时都不退还（付费事实），
+                # 但缺输入的分支走不到这里，所以不会空耗。
+                info["vision_attempted"] = True
                 info["vision_calls"] = int(info.get("vision_calls", 0) or 0) + 1
                 # 同一时钟的两种用法：识图的**上限**是阶段余量，但一旦余量够大就
                 # 先扣掉纯文字尝试的 15s 保护线，避免识图把整段预算吃光；阶段本身
@@ -1085,14 +1102,19 @@ class TaskScheduler:
                     info["a_reason"] = "vision_failed"
         caption_chars = len(caption)
         if not caption and not identity:
-            # 没有任何可用证据：零文字生成（省流量也省错），交给下一个节点带图重试。
-            self._fallback_node(
-                task, provider_id, model,
-                outcome="vision_failed", reason="vision_failed",
-                vision_calls=int(info.get("vision_calls", 0) or 0), text_attempts=0,
-                caption_chars=0, kind=kind,
-            )
-            return _TextStageOutcome()
+            # 没有说明也可能是"识图名额已用尽"（同组失败过、或换组后不能再识）。
+            # 此时仍允许退到纯文字：用户图确实是被拒绝的那一侧，转换已被判定器
+            # 授权，至少要把用户原始要求重画一次。缺输入/没配视觉走不到这里。
+            floor = bool(explicit_sources) and bool(info.get("vision_attempted"))
+            if not floor:
+                # 没有任何可用证据：零文字生成（省流量也省错），交给下一个节点带图重试。
+                self._fallback_node(
+                    task, provider_id, model,
+                    outcome="vision_failed", reason="vision_failed",
+                    vision_calls=int(info.get("vision_calls", 0) or 0), text_attempts=0,
+                    caption_chars=0, kind=kind,
+                )
+                return _TextStageOutcome()
         # A/B 只用可用来源拼一次，本节点内逐字节复用；绝不虚构"已发送的图片"。
         text_prompt = fallback_text_prompt(base_prompt, caption=caption, identity=identity)
         per_node = max(1, min(3, int(text_quota)))
@@ -1319,6 +1341,31 @@ class TaskScheduler:
         )
         return _TextStageOutcome(error=last_error)
 
+    def _credential_scoped(self, task: DrawTask, providers: list) -> list:
+        """按"凭据与主机绑定"过滤节点（T8-F2）；缺失绑定对象时原样返回。"""
+        bindings = self.bindings
+        if bindings is None:
+            return list(providers)
+        allowed = []
+        for provider in providers:
+            try:
+                ok, reason = bindings.check(provider)
+            except Exception as exc:  # 绑定判定是旁路：出错不得拦住绘图
+                self.debug(task, "task=%s 凭据绑定判定异常 node=%s type=%s",
+                           task.id[:8], provider.id, type(exc).__name__)
+                ok, reason = True, ""
+            if ok:
+                allowed.append(provider)
+                continue
+            task.errors.append(f"credential:{provider.id}:{reason}")
+            self.warn(
+                task,
+                "节点凭据与目标主机不符 node=%s reason=%s：地址变更后必须重新填写 "
+                "API Key（或改用新的凭据）才会继续发送；本轮跳过该节点。",
+                provider.id, reason,
+            )
+        return allowed
+
     async def _generate(self, task: DrawTask, remaining: float | None = None) -> list[ImageResult]:
         config = self.config_getter()
         # v1.4.0：整轮尝试共用**一个** deadline（``created_at + generation_timeout``），
@@ -1337,8 +1384,13 @@ class TaskScheduler:
         proxy_url = config.proxy_url
         # v1.3.0 F1：停用节点完全不参与路由；"完整"口径与 load_config 一致。
         providers = available_providers(config)
+        # v1.4.3（T8-F2）：宿主管理页可以只改地址就保存，插件 WebAPI 的换域拦截
+        # 管不到那条链。这里在使用凭据前统一复核"地址变了吗、Key 换了吗"，未换
+        # Key 却换了主机的一律不参与本轮路由（拒绝发给新域），并在任务里留一条
+        # 可归因的告警；显式换了 Key 或同主机节点不受影响。
+        providers = self._credential_scoped(task, providers)
         if not providers:
-            raise ConfigurationError("没有可用的绘图节点（全部停用或配置不完整）")
+            raise ConfigurationError("没有可用的绘图节点（全部停用、配置不完整或凭据待重填）")
         primary_id = str(task.runtime.get("primary_provider_id", ""))
         # ``模板名/模型名`` 覆写：仅当开关开启且前缀确实是已配置模板名时生效，因此
         # ``cpa_Gemini/web-gemini-image`` 这类原生 id 不会被劫持（DESIGN §4 A4）。
@@ -1364,6 +1416,12 @@ class TaskScheduler:
             if not models:
                 models = [""]
             for model_index, model in enumerate(models, start=1):
+                # v1.4.3（T8-F1 复核）：任务预算一旦真的到期，就**不得**再开新的
+                # 节点/模型尝试。此前只有外层 ``asyncio.timeout`` 会在真实墙上时钟
+                # 到点时掐断，模拟时钟或"文字腿刚好跨过 deadline"的情形仍会再发
+                # 一个必然计费的请求。这里在每次尝试前用同一时钟复核一次。
+                if time.monotonic() >= deadline:
+                    raise asyncio.TimeoutError()
                 attempt = replace(provider, model=model)
                 # 调度位置事实：主/后备节点、同节点第几个模型。终态 INFO 与清单都
                 # 从这里取，**不**在事后按"当前配置"重新猜一次（配置可能已变，且
@@ -1674,6 +1732,16 @@ class TaskScheduler:
         超时、取消都要计入，费用审计不能漏（R2-01）。正常 ``_generate`` 走自己的
         finally，两条路径互不重叠，因此不会双算。
         """
+        # v1.4.3（T8-F2）：单节点探针同样是"真的会发凭据"的路径，必须走同一道
+        # 换域检查；否则宿主只改地址时，运维探针会先把旧 Key 发到新域去。
+        if self.bindings is not None:
+            allowed, reason = self.bindings.check(provider)
+            if not allowed:
+                raise ProviderError(
+                    f"节点凭据与目标主机不符（{reason}）：地址变更后必须重新填写 "
+                    f"API Key 才会继续发送",
+                    code=reason,
+                )
         adapter = ADAPTERS[provider.api_type](provider)
         try:
             key_index = self._key_indices.get(provider.id, 0)

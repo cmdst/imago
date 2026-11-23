@@ -375,19 +375,22 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.config_calls, 1)
 
     # ---------------------------------------------------------------- T-S11
-    async def test_budget_gate_skips_before_vision(self):
+    async def test_task_budget_expiry_blocks_every_request(self):
+        # v1.4.3（T8-F1 复核）：任务预算真的到期时**一个请求都不许发**——不带图腿、
+        # 不调识图、不发纯文字腿。此前这里会先发一次带图请求再判预算，等于为一个
+        # 必然被掐断的尝试付费。
         _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._attachment_rejected())
         runtime = _runtime(providers=(_provider(),))
         scheduler = self._scheduler(runtime)
         task = self._task()
         try:
-            with self.assertRaises(ProviderError):
+            with self.assertRaises(asyncio.TimeoutError):
                 await scheduler._generate(task, remaining=0)
         finally:
             await scheduler.close()
         self.assertEqual(self.captioner.calls, [])
-        self.assertEqual([call[2] for call in _Adapter.calls], [1])
-        self.assertEqual(task.runtime["reference_fallback"]["reason"], "budget")
+        self.assertEqual([call[2] for call in _Adapter.calls], [])
+        self.assertNotIn("reference_fallback", task.runtime)
 
     # ---------------------------------------------------------------- T-S12
     async def test_cancelled_task_stops_the_whole_generation(self):
@@ -591,7 +594,9 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_Adapter.requests[1].references, ())
 
     # ---------------------------------------------------------------- T-S21
-    async def test_vision_failure_blocks_text_generation(self):
+    async def test_vision_failure_falls_back_to_one_plain_text_leg(self):
+        # 与失败原因无关的一条硬边界：识图**尝试过**（失败也已占名额）且拒绝可归因
+        # 到附件时，B 腿仍可发出**一次**纯文字请求；它不带图、不带旧描述。
         _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._attachment_rejected())
         self.captioner = _Captioner(error=RuntimeError("vision down"))
         runtime = _runtime(providers=(_provider(),))
@@ -602,14 +607,16 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
                 await scheduler._generate(task)
         finally:
             await scheduler.close()
-        self.assertEqual([call[2] for call in _Adapter.calls], [1])
+        self.assertEqual([call[2] for call in _Adapter.calls], [1, 0])
         info = task.runtime["reference_fallback"]
-        self.assertEqual(info["reason"], "vision_failed")
-        self.assertEqual(info["text_attempts"], 0)
         self.assertEqual(info["vision_calls"], 1)
+        self.assertEqual(info["text_attempts"], 1)
+        self.assertEqual(tuple(_Adapter.requests[-1].references), ())
 
     # ---------------------------------------------------------------- T-S22
-    async def test_empty_caption_blocks_text_generation(self):
+    async def test_empty_caption_falls_back_to_one_plain_text_leg(self):
+        # 识图**已经真的调用过**（哪怕返回空）owed 的名额已经花掉；这次拒绝可归因
+        # 到附件，所以允许一次不含图、不含描述、不含关系声明的纯文字腿。
         _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._attachment_rejected())
         self.captioner = _Captioner(text="")
         runtime = _runtime(providers=(_provider(),))
@@ -620,8 +627,12 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
                 await scheduler._generate(task)
         finally:
             await scheduler.close()
-        self.assertEqual([call[2] for call in _Adapter.calls], [1])
-        self.assertEqual(task.runtime["reference_fallback"]["reason"], "vision_failed")
+        self.assertEqual([call[2] for call in _Adapter.calls], [1, 0])
+        info = task.runtime["reference_fallback"]
+        self.assertEqual(info["vision_calls"], 1)
+        self.assertEqual(info["text_attempts"], 1)
+        # 纯文字腿：没有附件，也没有把空描述塞进提示词。
+        self.assertEqual(tuple(_Adapter.requests[-1].references), ())
 
     # ---------------------------------------------------------------- T-S23
     async def test_prompt_unrebuildable_skips_before_vision(self):

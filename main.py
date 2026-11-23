@@ -77,6 +77,7 @@ from .core.prompting import (
 from .core.security import parse_extra_params, redact, redact_debug, safe_label
 from .integrations.active_send import ProactiveSender, SendOutcome
 from .integrations.web_api import PageAPI
+from .core.credential_binding import CredentialBindings
 from .services import persona_store
 from .services.persona_store import PersonaStore
 from .services.quota_store import QuotaStore, terminal_refund_amount
@@ -140,6 +141,10 @@ class ImagoFusion(Star):
             lambda: load_config(self.raw_config).max_upload_bytes,
         )
         self.quota_store = QuotaStore(data_dir, self._quota_today)
+        # v1.4.3（T8-F2）：节点凭据与目标主机的绑定状态。宿主管理页保存不经过
+        # 插件 WebAPI，所以"换域必须重填 Key"要在真正使用凭据前判定；状态文件
+        # 只存短哈希指纹与主机，不含任何 Key 明文。
+        self.bindings = CredentialBindings(data_dir)
 
     def _migrate_provider_template_keys(self) -> None:
         """给 providers 条目补齐 AstrBot 管理页要求的模板键并落盘。
@@ -169,67 +174,15 @@ class ImagoFusion(Star):
             except Exception:
                 logger.warning("[ImagoFusion] providers 模板键补齐已应用，但落盘失败（仅本次运行生效）")
 
-    def _migrate_reference_fallback_keys(self) -> None:
-        """v1.3.0 → v1.4.0 降级配置的**安全网**（幂等，只动降级组与实验组）。
-
-        这是兜底，不能替代部署前迁移：正式升级必须先按契约 §7.3 在**换代码之前**
-        完成"备份 → 迁移 → 校验 → 换代码 → 重载"。本方法在 ``initialize()`` 里调用，
-        而插件 ``initialize()`` 必然发生在核心 ``check_config_integrity()`` 之后，
-        届时新版 ``_conf_schema.json`` 之外的键（``experimental_reference_config``
-        整组、``max_extra_attempts``）很可能已被核心当作 stale 键删掉——删掉的值
-        这里不可能找回来。因此它只处理"核心尚未清理"或"用户手工改过配置"的残余情形。
-
-        只做三件事，且只对**已存在**的组生效：
-
-        * ``reference_fallback_config.max_extra_attempts`` → ``max_retries_per_node``
-          （旧值语义是"每任务 0..1 次额外生成"，新键语义是"每节点 0..3 次纯文字
-          生成"，``clamp(int(old), 0, 3)`` 保持"0 仍等于关闭"）；两个键都在时
-          **新键优先**，旧键只删不改写；
-        * ``experimental_reference_config`` 整组删除（实验遮挡功能已移除），该删除
-          与降级组是否存在、是否为 dict 无关；
-        * 组缺失就保持缺失、组不是 dict 就保持原值并只记一条 warning —— 绝不凭空
-          建组、绝不覆盖为 ``{}``（§7.3.1 M6）。
-
-        其它组一个字节都不动；没有真实改动时既不落盘也不告警。
-        """
-        raw = self.raw_config
-        if not isinstance(raw, dict):
-            return
-        changed = False
-        fallback = raw.get("reference_fallback_config")
-        if "reference_fallback_config" in raw and not isinstance(fallback, dict):
-            # 组存在但不是对象：保持原值不动（不建组、不覆盖），只留一条告警。
-            logger.warning(
-                "[ImagoFusion] reference_fallback_config 不是对象，已跳过降级键迁移（保持原值不动）。"
-            )
-        elif isinstance(fallback, dict) and "max_extra_attempts" in fallback:
-            old_value = fallback.pop("max_extra_attempts")
-            changed = True
-            if "max_retries_per_node" not in fallback:
-                try:
-                    migrated = max(0, min(3, int(old_value)))
-                except (TypeError, ValueError):
-                    migrated = 1
-                fallback["max_retries_per_node"] = migrated
-        if "experimental_reference_config" in raw:
-            raw.pop("experimental_reference_config", None)
-            changed = True
-        if not changed:
-            return
-        save_fn = getattr(raw, "save_config", None)
-        if callable(save_fn):
-            try:
-                save_fn()
-            except Exception:
-                logger.warning(
-                    "[ImagoFusion] 参考图降级配置迁移已应用，但落盘失败（仅本次运行生效）"
-                )
-
     async def initialize(self):
         self._migrate_provider_template_keys()
-        # v1.4.0：降级配置的安全网（见方法 docstring——它跑在核心 schema 清理之后，
-        # 只兜住残余旧键；正式升级仍必须先做部署前迁移）。
-        self._migrate_reference_fallback_keys()
+        # v1.4.3：**运行时不再改写**任何退役键。历史的
+        # ``_migrate_reference_fallback_keys()``（``max_extra_attempts`` →
+        # ``max_retries_per_node``、删除 ``experimental_reference_config`` 并落盘）
+        # 已随节点/降级功能的退役一并删除：它让"旧键"在运行时仍然有写入口，等于给
+        # 退役配置留了后门。旧键只由部署前的 ``tools/migrate_v143.py`` 识别与迁移；
+        # 本方法若发现残余旧值，只让它们保持"被忽略"（``core.config`` 不读），
+        # 绝不改写、绝不 ``save_config()``。
         # 原生路线的适配器需要 context / DEBUG 日志 / Provider 失败行，这三样由插件
         # 类提供；注入到 core.runtime 容器，调度器构造适配器时保持既有签名不变。
         runtime.configure(context=self.context, debug=self._debug, error_reporter=self._provider_error)
@@ -265,6 +218,7 @@ class ImagoFusion(Star):
             # 逐节点隔离）全在调度器里，main 不再持有整条降级流程。
             captioner=self._fallback_caption,
             info=self._scheduler_info,
+            bindings=self.bindings,
         )
         api = PageAPI(self)
         for route, handler, methods, desc in (

@@ -1396,6 +1396,30 @@ class PageAPI:
                 rollback_error=rollback_error or None,
             )
 
+        # v1.4.3（T8-F2）：插件页保存成功后，把"节点 → 目标主机 + Key 指纹"重新
+        # 登记一次。这样即使之后宿主管理页只改地址（绕过本接口），运行时也能在
+        # 真正发请求前发现"主机变了、Key 没换"。只登记不存在的键，绝不回显 Key。
+        bindings = getattr(self.plugin, "bindings", None)
+        if bindings is not None:
+            deleted_ids = {str(item) for item in declared_deleted}
+            for entry in (saved if saved is not None else list(old_by_id.values())):
+                node_id = str(entry.get("id") or "")
+                if not node_id or node_id in deleted_ids:
+                    continue
+                remember = getattr(bindings, "remember", None)
+                if callable(remember):
+                    try:
+                        remember(node_id, entry.get("base_url") or "", entry.get("api_keys") or ())
+                    except Exception:
+                        pass
+            for node_id in deleted_ids:
+                forget = getattr(bindings, "forget", None)
+                if callable(forget):
+                    try:
+                        forget(node_id)
+                    except Exception:
+                        pass
+
         store_changed = (primary_present or clear_stored_primary) and primary != stored_before
         if store_changed:
             try:

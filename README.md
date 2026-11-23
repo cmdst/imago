@@ -16,6 +16,23 @@ IMAGO·FUSION 是 **IMAGO·映相** 骨架与 **大香蕉（astrbot_plugin_big_b
 - **Persona 绑定与图库**：WebUI 上传在**点击瞬间**锁定当时的 Persona，读文件挂起期间切换界面不会把图写进后一个 Persona；`/f拍照`、`ref_upload` 与两个工具按宿主 resolver 的最终有效人格精确绑定一次。图库读取区分**缺目录 / 空库 / 枚举或读取失败**三态（读取失败按安全失败处理、不再静默当空库），显式参考图仍在最前、不被节点限额截断，原图不变。
 - **成功 attempt 单一记账**：普通、备用节点、同节点备用模型、文字降级四条真实出图路径统一记录最终成功的节点/模型/模式；任务清单 `attempts.succeeded` 与终态 `INFO` 行来自同一份投影，运行期另记每个实际发往节点的腿的显式/人格图数、有效 `limit` 与未发原因（纯文字腿一律 0/0）。空结果（适配器返回 0 张）现在按 `no_output` 结算并继续 fallback，不再留下伪成功。
 
+## v1.4.3 的收拢（先迁移、再换代码）
+
+`1.4.3` 把散在十处的历史口径收成一套契约。**升级必须先跑迁移器**（`tools/migrate_v143.py`，默认 dry-run），不能无损时它会在**写入前**阻断并给出稳定原因码：
+
+```bash
+python tools/migrate_v143.py --config data/config/imago_fusion_config.json          # 预检
+python tools/migrate_v143.py --config data/config/imago_fusion_config.json --apply   # 写入（0600 原字节备份）
+```
+
+- **百度两个能力合并成 `baidu_config`**：一套凭据 + 两个开关（增强尺寸不变、放大长宽各 2×），共享超时/代理/容量；增强有效上限 `min(共享,10)` MB、放大 `min(共享,4)` MB。
+- **节点级参数整体退役**：`custom_params` 从 Schema、插件页、保存接口与适配器里全部移除；`thinking`、`default_size` 仍是独立节点设置，真正的「调用级参数」（`size`/`quality`/`resolution`/`edit_mode`/`image_size` 等）只从请求的 `extra_params` 进来。
+- **七协议只翻译显示名**：选项值保持稳定英文 ID；插件页切换接口只回填空地址或未手改的旧默认值。
+- **参考图压缩改用 MB 小数**（`target_mb`/`min_mb`，1 MB = 1,048,576 B），像素总数改固定内控 16,777,216（读头即判、不解码）。
+- **降级只看实发角色**、共用一套降级时钟；纯文字腿不带图、不带关系声明；每任务最多一次真实识图调用（失败也占名额），换图集不再识图。
+- **退役 ChatMemory 配文上下文**：配文预生成与最终发送都不再读写会话记忆。
+- **换域必须重填 Key**：插件页保存时 400 拒绝（`cross_host_requires_keys`）；宿主保存路径由运行时在真正使用凭据前拦下（`credential_origin_changed`），不把旧 Key 发往新主机。
+
 ## 与 IMAGO·映相 的关系
 
 | 项 | IMAGO·映相 (`imago`) | IMAGO·FUSION (`imago_fusion`) |
@@ -59,13 +76,21 @@ IMAGO·FUSION 是 **IMAGO·映相** 骨架与 **大香蕉（astrbot_plugin_big_b
 
 ### 2. HTTP 直连节点
 
-| 类型 | 地址示例 | 说明 |
-| --- | --- | --- |
-| `openai_image` | `https://api.example.com/v1` | images API / multipart |
-| `openai_chat` | `https://api.example.com/v1` | chat/completions |
-| `gemini_official` | `http://127.0.0.1:8317/v1beta` | generateContent；**本地反代必须带 `/v1beta`**，否则 404 |
-| `dashscope_multimodal` | 百炼完整 generation URL | MultiModal |
-| `custom_endpoint` | 自定义完整 POST URL | 插件自定义 JSON |
+七种协议用**稳定英文 ID**（存量配置原样可读、原样写回），面板只把显示名翻译成中文：
+
+| 类型（稳定 ID） | 面板显示名 | 默认地址 / 地址口径 | 说明 |
+| --- | --- | --- | --- |
+| `openai_image` | OpenAI 图像接口 | `https://api.openai.com/v1` | images API / multipart |
+| `openai_chat` | OpenAI 对话接口 | `https://api.openai.com/v1` | chat/completions |
+| `gemini_official` | Gemini 官方接口 | `https://generativelanguage.googleapis.com/v1beta` | generateContent；**本地反代必须带 `/v1beta`**，否则 404 |
+| `dashscope_multimodal` | 百炼多模态接口 | `https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation` | 完整 POST URL |
+| `custom_endpoint` | 自定义 JSON 接口 | **无默认**（必须填完整 POST URL，插件不猜） | 插件自定义 JSON |
+| `astrbot_native` | AstrBot 原生服务 | **留空**（地址与鉴权都由 AstrBot Provider 决定） | 原生路由 |
+| `xai_image` | xAI 图像接口 | `https://api.x.ai/v1` | images API；改图默认 JSON，可切 multipart |
+
+**地址联动只在插件管理台里生效**：切换接口类型时，只有「空地址」或「恰好等于上一个类型默认值」的地址会被回填成新类型的默认值；**手填地址、反代地址、`enable_proxy` 一律原样保留**，原生节点不填地址，`custom_endpoint` 不会被猜成任何默认值。宿主（AstrBot 设置页）的通用编辑器**没有跨字段联动**，改类型不会改地址——请按上表手填；插件在保存时只做一件可证明安全的事：把**空地址**补成该类型的默认值，或让**未手改的旧默认值**跟随新类型的默认值。
+
+**换域必须换 Key**：把 `base_url` 换到另一个 `scheme://host:port` 时，如果 API Key 没重新填，插件**拒绝把旧 Key 发往新主机**（插件管理台整单 400；宿主保存路径则由运行时在真正使用凭据前拦下该节点，并在任务里留一条可归因告警）。同主机改路径、手填反代、显式换了新 Key、原生节点都不受影响。
 
 - `api_keys` 支持逐行多个 Key，节点内**按调用顺序轮换**（不随机打乱），第 N 次尝试用第 N%K 个 Key。
 - `fallback_order`：数字小的先试，同值按列表顺序；WebUI 选定的主节点永远第一个尝试。
@@ -83,7 +108,7 @@ IMAGO·FUSION 是 **IMAGO·映相** 骨架与 **大香蕉（astrbot_plugin_big_b
 
 **不推荐开启**：该语法与 AstrBot 原生 provider id 形态相同（都含 `/`），一旦命名碰撞就会改变主节点的实际去向。插件已加碰撞守卫——若 `/` 前的模板名与某个 `astrbot_native` 节点 id **完全相同**，会记一条 WARNING 并**跳过覆写**，把引用留给原生节点解析（例如模板名写成 `cpa_Gemini` 而原生节点 id 就是 `cpa_Gemini`）。守卫只覆盖完全同名的情况，语义上仍建议用节点的 `available_models` 做模型回退，而不是依赖本开关。
 
-## 参考图压缩（默认开启，`reference_compress_config`，7 键）
+## 参考图压缩（默认开启，`reference_compress_config`，6 键）
 
 **为什么**：发往绘图节点的参考图决定了上传耗时与失败率。1.4.1 起，凡是**发往 provider 的参考图副本**都会先压缩一次；本地 `inputs/` 里的原素材、出图结果、增强/放大产物**完全不参与**压缩。
 
@@ -94,26 +119,27 @@ IMAGO·FUSION 是 **IMAGO·映相** 骨架与 **大香蕉（astrbot_plugin_big_b
 | `enable` | **true** | bool | 关闭后**零解码、零新增文件、零新增日志**，发送字节与 1.4.0 逐字节一致（超时修复与回吐守卫**不受影响**） |
 | `max_edge` | 1536 | 0–4096 | 最长边上限，**只缩不放**；`0` = 完全不缩放（含未达标后的缩边轮次） |
 | `jpeg_quality` | 85 | 40–95 | JPEG 起始质量；未达标按 10 递减，下限 40 |
-| `target_kb` | 128 | 32–2048 | 目标体积，**1 KB = 1024 字节** |
-| `min_bytes` | 32768 | 0–1048576 | 小于该字节数直接原样发送（零解码）；`0` = 全部参与 |
+| `target_mb` | 0.125 | 0.03125–2（小数） | 目标体积，**按 1 MB = 1,048,576 B 精确换算**（`0.125` = 128 KiB，`0.03125` = 32 KiB） |
+| `min_mb` | 0.03125 | 0–1（小数） | 小于该体积直接原样发送（零解码）；`0` = 全部参与 |
 | `keep_alpha` | false | bool | 关闭时透明区域合成白底再按 JPEG 输出；开启时保留 alpha 并输出 PNG |
-| `max_pixels` | 40000000 | 1000000–100000000 | 超过该像素数不参与压缩（不解码，避免超大图耗尽内存） |
+
+> `1.4.3` 起容量单位**只用 MB 小数**（`target_mb` / `min_mb`），旧的 `target_kb` / `min_bytes` 两个键已删除。像素总数不再是配置项：`16,777,216 px`（4096×4096）是插件内部固定守卫，读图片头后超限就**不解码**直接原样发送。
 
 **在面板里怎么配**：管理台 →「节点管理」标签页 →「参考图策略」区，第二张卡片就是**参考图压缩**（第一张是**参考图文字降级**，两者独立、互不隶属）。卡片上的每个控件都来自后端 `GROUP_DEFS` 的字段表，所以**界面上的范围、单位、默认值与上表逐项一致**；改完点右上角「保存配置」（`providers/save`），节点与这两组参考图策略在同一次原子写入里落盘。额度是另一个标签页的「保存额度」按钮（`quotas/save`），两者是**不同请求**——点「保存配置」不会顺带保存额度，「保存额度」也不会保存这两组参考图策略。
 
 - 数值控件带 `min`/`max`，越界保存时后端按上表**钳制**（不是拒绝整单）；类型不对（比如把数字填成对象）只对该字段告警「取值无效，已保留原值」，其它字段照写。
 - `enable` 是这个组的唯一总开关：关掉后这张卡片仍然可见（可随时改回去），但**本次保存后立即按原字节发送**，不产生压缩产物、压缩诊断与压缩日志。**这不是关闭全部诊断**：超时、回吐闸那条链路不归压缩组管，开关前后照旧运行。
-- `target_kb` 是**软目标**：达不到就发最小的候选并在日志里标 `target_unmet`；**不会**为了凑体积继续降质或缩边到糊。
+- `target_mb` 是**软目标**：达不到就发最小的候选并在日志里标 `target_unmet`；**不会**为了凑体积继续降质或缩边到糊。保存后原值回读（例如 `0.0625`）不会被截断成整数或两位小数。
 - 这张卡片**不是**「图像清晰度增强」和「图像无损放大」—— 那两个是下面两节的可选外部服务，处理的是**成品图**且按次计费；压缩只处理**发往节点的参考图副本**，纯本地、无网络、无费用。
 
-**算法**：先看体积（低于 `min_bytes` 不动）→ 只读图片头取尺寸（超过 `max_pixels` 直接不解码就放弃）→ 解码首帧 + EXIF 方向归一 → 透明处理 → 长边缩放 → 质量阶梯。最多 9 次编码（3 个质量档 × 3 个尺寸档），达标即停；**最终只接受"比原图更小"的候选**，否则原样发送（`no_gain`）；达不到 `target_kb` 时保留最小候选并标 `target_unmet`，不会为了达标把图压花。
+**算法**：先看体积（低于 `min_mb` 不动）→ 只读图片头取尺寸（超过内部固定上限 16,777,216 px 直接不解码就放弃）→ 解码首帧 + EXIF 方向归一 → 透明处理 → 长边缩放 → 质量阶梯。最多 9 次编码（3 个质量档 × 3 个尺寸档），达标即停；**最终只接受"比原图更小"的候选**，否则原样发送（`no_gain`）；达不到 `target_mb` 时保留最小候选并标 `target_unmet`，不会为了达标把图压花。
 
 **产物与命名**：默认输出 `image/jpeg`，文件名后缀随之改成 `.jpg`；`keep_alpha=true` 且确实带 alpha 时输出 `image/png` + `.png`。压缩只影响发给节点的副本，`task.json` 的 `inputs[]` 仍是**原始字节与原始 sha256**。
 
 **诊断（不含图片内容 / URL / base64）**：
 
 - INFO：`参考图压缩 in=<字节>B out=<字节>B <长边>px q<质量> <耗时>ms`（未达标追加 ` target_unmet`）
-- DEBUG：`参考图压缩 skip reason=<under_min_bytes|too_many_pixels|no_gain> bytes=<n>`
+- DEBUG：`参考图压缩 skip reason=<under_min_bytes|too_many_pixels|no_gain> bytes=<n>`（`min_bytes` 是内部换算视图，不是配置键）
 - WARNING（每任务至多一条）：`参考图压缩失败，回退原图: <异常类型与消息>`；Pillow 不可用时为 `参考图压缩不可用：Pillow 未安装，参考图按原样发送`
 - `task.json` 的 `reference_compress` 记 `in_bytes / out_bytes / compressed / target_unmet / skipped / failed` 的有界摘要；每次尝试实际发出的字节数记在运行期的 `task.runtime["attempt_meta"]["references"][]`。
 
@@ -149,64 +175,41 @@ L1 到期**不会**再被结算成"任务超时"（1.4.0 曾出现"单节点 117
 
 适配器网络异常额外记录 `phase`、`elapsed`、`up_bytes`、`timeout`。`phase` 只认两类**可观察事实**：异常类型本身确证连不上（`connect`）、或已经收到过响应（`read_body`），其余一律 `unknown`——不拿"发过 chunk""请求已发出"去猜 `upload`/`wait_response`；`up_bytes` 只在真的观察到分片回调时才是整数，否则写 `unknown`，**不按图片大小猜**。
 
-## 图像清晰度增强（可选，**默认关闭**）
+## 百度图像增强与放大（可选，**默认关闭**，`baidu_config`，7 键）
 
-出图成功后，把每张成品图送**百度「图像清晰度增强」**（去噪 + 优化纹理细节，**输出尺寸与输入相同**，**不是**放大）后再发送到群聊。配置在插件配置页的「图像清晰度增强（百度）」组（`enhance_config`）。
-
-| 键 | 默认 | 说明 |
-| --- | --- | --- |
-| `enable` | **false** | 总开关。开启后**每张成品图**多一次百度调用（按次计费） |
-| `api_key` / `secret_key` | 空 | 「图像增强与特效」应用的两把 key；任一为空视为未配置，**不发任何请求** |
-| `max_image_mb` | 10 | 本地预检的 **base64** 上限（百度硬限 10M；原图上限 = 10 MiB × 3/4 = 7 864 320 B） |
-| `max_edge` | 5000 | 本地预检的**最长边**上限（px） |
-| `max_aspect` | 4.0 | 本地预检的**长宽比**上限（长边 ÷ 短边，恰好 4:1 允许） |
-| `timeout_seconds` | 20 | 单张超时（同时受任务总超时约束，剩余预算不足会自动跳过） |
-| `enable_proxy` | false | 增强请求走插件顶层的「出站代理地址」；百度是境内公网，一般不需要 |
-
-最短边 ≥10px 是官方硬下限，作为常量实现（`core/enhance.MIN_EDGE_PX`），**不占配置键**——所以本组是 8 键。
-
-- **端点**：`https://aip.baidubce.com/rest/2.0/image-process/v1/image_definition_enhance`（`access_token` 走查询参数，表单体 `image=<base64>`，不带图片头）。鉴权：`oauth/2.0/token` 用两把 key 换 `access_token`（30 天有效，内存缓存，插件重载后重取一次）。
-- **限制**：base64 ≤ 10M（原图约 8M 以内）、最短边 ≥ 10px、最长边 ≤ 5000px、长宽比 ≤ 4:1、支持 jpg/png/bmp。超限在本地先跳过（服务端超限也会计费），并记一条 DEBUG（`reason=` 见下）。
-- **失败降级**：增强失败、超时、超限、额度用尽、应用未勾选该能力（`error_code=6`）等情况**一律发送原图**，任务仍判成功、额度结算不变，日志只留一条 WARNING（每类一次）。增强统计只写 `task.runtime["enhance"]`。
-- **原图保留**：增强图另存为 `task_cache/<任务 ID>/outputs/` 下的新文件（命名规则与结果图落盘一致：uuid hex + 按魔数定的后缀），原图仍在同目录（对账/回滚用，`task.json` 的 `outputs` 记的是增强后的文件，缓存清理按目录整体进行），缓存上限沿用 `storage_config.temp_cache_mb`。
-- **本地跳过的 `reason`**（不是失败、不花钱）：`empty` / `format`（webp/gif/未知）/ `too_large` / `edge_too_short` / `edge_too_long` / `aspect_too_wide` / `budget` / `read_failed` / `output_oversize`。
-- **零副作用**：`enable=false` 时出图链路与 **v1.0.0** 逐字节等价——零网络、零新文件、零新增日志（当前版本见文首「版本」行）。
-
-> 注意：上面这一级是**图像清晰度增强**（`image_definition_enhance`：尺寸不变、只变清晰），**不是**「图像无损放大」——后者是 v1.2.0 新增的**另一级**，见下一节。两者在百度控制台**分别勾选**；没勾当前接口时调用返回 `error_code=6`，插件会降级发原图。
-
-## 图像无损放大（可选，**默认关闭**，与增强可叠加）
-
-出图成功、并走完（可选的）清晰度增强之后，再把成品图送**百度「图像无损放大」**（`image_quality_enhance`）——**长宽方向各放大两倍**（面积 ×4），然后才发送到群聊。配置在插件配置页的「图像无损放大（百度）」组（`upscale_config`，**7 键**）。
-
-**两级顺序（写死、不可交换）**：
+出图成功后，成品图可以依次走两级百度服务，**先增强、后放大**，每一级各自预检、各自熔断、**任一级失败或跳过都保留上一级产物**（绝不回退原图重试）：
 
 ```text
-出图结果 → 落盘 → [第 1 级] 图像清晰度增强（尺寸不变） → [第 2 级] 图像无损放大（2×） → 发送
+出图结果 → 落盘 → [第 1 级] 图像清晰度增强（尺寸不变） → [第 2 级] 图像无损放大（长宽各 2×） → 发送
 ```
 
-先增强后放大：反过来的话是「先 2× 再送增强」，等于把 4 倍像素量喂给增强（费用与耗时都更差），而且放大后的图会顶爆增强接口的 5000px 上限。**每一级各判自己的限值**（判据是「该级实际要上传的字节」），放大拿的是**增强产物**（增强没成功/没开时是原图）。
+| 键 | 默认 | 范围 | 说明 |
+| --- | --- | --- | --- |
+| `api_key` / `secret_key` | 空 | 字符串 | 「图像增强与特效」应用的**同一对** key；任一为空视为未配置，**不发任何请求**。两级共用这一对。 |
+| `enable_enhance` | `false` | bool | 第 1 级：图像清晰度增强（`image_definition_enhance`，去噪/纹理优化，**输出尺寸不变**） |
+| `enable_upscale` | `false` | bool | 第 2 级：图像无损放大（`image_quality_enhance`，**长宽各 2×**、面积 ×4） |
+| `timeout_seconds` | `20` | 5–60 | **两级共用**的单张超时；两级的时钟各自独立重置，同时受任务总超时约束 |
+| `enable_proxy` | `false` | bool | 两级都走插件顶层「出站代理地址」；百度是境内公网，一般不需要 |
+| `max_image_mb` | `10` | 1–10 | **两级共用**的容量上限。增强按 `min(上限, 10)` MB 生效；放大按 `min(上限, 4)` MB 生效（百度放大硬限 4M） |
 
-| 键 | 默认 | 说明 |
-| --- | --- | --- |
-| `enable` | **false** | 总开关。开启后**每张成品图**多一次百度调用（按次计费） |
-| `api_key` / `secret_key` | 空 | 「图像增强与特效」应用的两把 key；任一为空视为未配置，**不发任何请求** |
-| `max_image_mb` | 4 | 本地预检的 **base64** 上限（百度硬限 4M ⇒ 原图上限 = 4 MiB × 3/4 = **3 145 728 B**）；范围 1-4，**调不高** |
-| `max_pixels` | 4000000 | 本地预检的**长宽乘积**上限（百度要求 ≤ 2000×2000 = 4 000 000 px）；`4000×1000` 合法、`2001×2000` 超限 |
-| `timeout_seconds` | 20 | 单张超时（同时受任务总超时约束，剩余预算不足会自动跳过） |
-| `enable_proxy` | false | 放大请求走插件顶层的「出站代理地址」；百度是境内公网，一般不需要 |
+两级的**硬上限写死在代码里，不占配置键**（面板上没有像素旋钮，也不接受小数 MB）：
 
-最短边 16px 是**本地省钱守卫**（官方该接口没有最短边要求），作为常量实现（`core/upscale.UPSCALE_MIN_EDGE_PX`），**不占配置键**——所以本组是 7 键。
+| 级 | base64 上限 | 像素/边比预检 | 本地守卫常量 |
+| --- | --- | --- | --- |
+| 清晰度增强 | ≤ 10M（原图 ≤ 10 MiB × 3/4 = 7,864,320 B） | 最长边 ≤ 5000 px、长宽比 ≤ 4:1、最短边 ≥ 10 px | `core/enhance.MIN_EDGE_PX = 10` |
+| 无损放大 | ≤ 4M（原图 ≤ 4 MiB × 3/4 = 3,145,728 B） | 长宽**乘积** ≤ 2000×2000 = 4,000,000 px（`4000×1000` 合法、`2001×2000` 超限） | `core/upscale.UPSCALE_MIN_EDGE_PX = 16`（本地省钱守卫，官方无最短边要求） |
 
-- **端点**：`https://aip.baidubce.com/rest/2.0/image-process/v1/image_quality_enhance`（`access_token` 走查询参数，表单体 `image=<base64>`，不带图片头）。鉴权与增强同产品：`oauth/2.0/token` 换 `access_token`，内存缓存（30 天 − 5 分钟余量），`110/111/100/HTTP 401` 失效重取 + 恰好重试一次；**缓存与增强互不共享**（同应用时多一次 oauth 调用 / 30 天，换两级彻底解耦）。
-- **限制**：base64 ≤ 4M、长宽**乘积** ≤ 2000×2000、支持 jpg/png/bmp；另有本地最短边 16px 守卫。超限在本地先跳过（服务端超限也会计费），并记一条 DEBUG。
-- **失败降级（与增强同口径，但级间互不牵连）**：放大失败、超时、超限、额度用尽、应用未勾选该能力（`error_code=6`）等情况**一律保留上一级结果**（增强图或原图，**不回退**到原图重试），任务仍判成功、额度结算不变，日志只留一条 WARNING（每类一次，前缀 `放大 失败：`）。统计只写 `task.runtime["upscale"]`（`attempted/succeeded/skipped/failures/circuit_open/log_id` 六个字段，不落 `task.json`）。
-- **两套熔断互相独立**：放大连续遇到 token/permission/quota/transient 或单图超时会**只**熔断本任务的放大（剩余图不再放大、只保留上一级产物），增强那一级继续照跑；反之亦然。
-- **产物**：放大图另存为 `task_cache/<任务 ID>/outputs/` 下的新文件（uuid hex + 按响应魔数定的后缀），原图与增强图都保留（count=1 时目录里最多 3 个文件）；`task.json` 的 `outputs` 只登记**最终交付**的那一个。响应字节**原样落盘**：插件不缩放、不裁剪、不转码，`2×` 是服务端语义。
-- **本地跳过的 `reason`**（不是失败、不花钱）：`format` / `too_large` / `pixels_too_large` / `edge_too_short` / `budget` / `read_failed` / `output_oversize`（**7 条，与增强的 9 条互不冒充**）。
-- **零副作用**：`enable=false` 时出图链路与 **v1.1.0** 逐字节等价——零网络、零新文件、零新增日志。
-- **日志口径**：每任务一条 `放大 成功=N 跳过=M 失败=K`（**独立成行**，紧跟 `增强 成功=…` 那一行之后；既有增强行的格式一个字节都没改）。判「有没有真的走放大」就抓这一行。
+- **端点**：增强 `…/rest/2.0/image-process/v1/image_definition_enhance`；放大 `…/rest/2.0/image-process/v1/image_quality_enhance`。都是 `access_token` 走查询参数、表单体 `image=<base64>`、不带图片头。鉴权 `oauth/2.0/token`，两级**各自**缓存 token（互不共享），失效重取 + 恰好重试一次。
+- **两级顺序不可交换**：先增强后放大，放大拿的是**增强产物**（增强没开/没成功时是原图）。每一级各判自己的限值，判据是「该级实际要上传的字节」。
+- **失败降级**：任一级失败、超时、超限、额度用尽、应用未勾选该能力（`error_code=6`）等情况**一律保留上一级结果**，任务仍判成功、额度结算不变，日志每类只留一条 WARNING（增强前缀 `增强 失败：`，放大前缀 `放大 失败：`）。
+- **熔断互不牵连**：某级连续遇到 token/permission/quota/transient 或单图超时，只熔断**本任务的那一级**，另一级继续。
+- **统计只写运行期**：`task.runtime["enhance"]` / `task.runtime["upscale"]`（含 `attempted/succeeded/skipped/failures/circuit_open/log_id`），**不落** `task.json`，也不进 `task.errors`。
+- **产物**：每一级各自在 `task_cache/<任务 ID>/outputs/` 下另存新文件（uuid hex + 按魔数定的后缀），原图与上一级产物都保留；`task.json` 的 `outputs` 只登记**最终交付**的那一个。
+- **零副作用**：两个开关都 `false` 时，出图链路与 v1.1.0 逐字节等价——零网络、零新文件、零新增日志。
+- **日志口径**：每任务各一行 `增强 成功=N 跳过=M 失败=K` 与 `放大 成功=N 跳过=M 失败=K`（后者只在本次任务真的碰过放大时才打）。
+- **本地跳过 reason（不是失败、不花钱）**：增强 `empty / format / too_large / edge_too_short / edge_too_long / aspect_too_wide / budget / read_failed / output_oversize`；放大 `format / too_large / pixels_too_large / edge_too_short / budget / read_failed / output_oversize`。
 
-> **上线前必须做**：登录百度智能云控制台 →「图像增强与特效」→ 找到 `upscale_config.api_key` 所属的那个应用 → **编辑应用** → 勾选 **「图像无损放大」**（可以和「图像清晰度增强」同时勾选，两项互不排斥）→ 保存 → 等 `access_token` 缓存自然过期（最长 30 天）或重载插件一次。**没勾选时每次调用都返回 `error_code=6`**，日志会出现 `放大 失败：控制台应用未勾选「图像无损放大」（error_code=6）…`——那是控制台没勾，**不是插件缺陷**（勾了增强 ≠ 勾了放大）。
+> **上线前必须做**：登录百度智能云控制台 →「图像增强与特效」→ 找到 `baidu_config.api_key` 所属的应用 → **分别**勾选「图像清晰度增强」与「图像无损放大」（两项互不排斥）→ 保存 → 等 `access_token` 缓存过期（最长 30 天）或重载插件一次。**没勾选时每次调用都返回 `error_code=6`**，插件会保留上一级产物——那是控制台没勾，**不是插件缺陷**。从 1.4.2 升级：旧的 `enhance_config` / `upscale_config` 两个组由迁移工具合并成 `baidu_config`，两把 key 只在**同一对**时搬运，否则写前阻断。
 
 ## 参考图关系声明注入开关（`task_config.inject_reference_note`，默认开启）
 
@@ -216,43 +219,42 @@ L1 到期**不会**再被结算成"任务超时"（1.4.0 曾出现"单节点 117
 
 配置每次现算，改完不必重启插件。
 
-## 参考图文字降级（`reference_fallback_config`，默认关闭）
+## 参考图文字降级（`reference_fallback_config`，默认关闭，6 键）
 
-当**某个节点**在带参考图的那次请求上被上游**明确以安全/内容合规原因拒绝**（结构化证据优先：响应体业务码、`finish_reason`、`block_reason`；HTTP 200 响应体内的业务拒绝同样算），插件可以在**该节点内**把这次被拒的参考图改写成一段中性文字说明，然后按用户原文 + 这段说明重试纯文字生成。它**不**放宽、也**不**绕过上游内容策略：原图不会再发，说明里也不许重建被拒内容。
-
-配置组 5 个键（`reference_fallback_config`）：
+当**某个节点**在带参考图的那次请求上失败，且失败**可以归因到我们发的图片本身**时，插件可以在**该节点内**改发一次纯文字请求（用用户原文重绘）。它**不**放宽、也**不**绕过上游内容策略：原图不会再发，文字里也不重建被拒内容。
 
 | 键 | 默认 | 范围 | 说明 |
 | --- | --- | --- | --- |
-| `enable` | `false` | bool | 总开关。**关闭时零额外调用、零新增文件、零新增日志、零费用**（连 `task.runtime["reference_fallback"]` 都不会建）。 |
-| `max_retries_per_node` | `1` | `0..3` | 语义是**该节点纯文字生成调用的总次数**（不是「额外次数」，所以 `1` = 只重试一次，不是两次）。`0` = 关闭。次数在发起前占用，失败也计一次。 |
-| `caption_max_chars` | `200` | `80..400` | 识图说明的长度上限，与「外观摘要」的 400 字上限相互独立。 |
-| `vision_timeout_seconds` | `20` | `5..60` | 单次识图调用的上限；同时受任务剩余预算约束（见下）。 |
-| `notify_user` | `true` | bool | 最终成品**来自纯文字重试**时，在结果消息末尾追加一句说明（只追加一次、只在干净成功时追加）。 |
+| `enable` | `false` | bool | 总开关。关闭时零额外调用、零新增文件、零新增日志、零费用。 |
+| `max_retries_per_node` | `1` | `0..3` | 该节点纯文字生成调用的**总次数**（不是额外次数，`1` = 只重试一次）；`0` = 关闭。次数在发起前占用，失败也计一次。 |
+| `caption_max_chars` | `200` | `80..400` | 识图说明的长度上限（与外观摘要的 400 字上限相互独立）。 |
+| `caption_prompt` | 留空 = 内置默认 | 文本 | **只**影响「A 识图」这一步的 system prompt。改它不会改变副脑/优化器提示；反过来改副脑提示也不会改变 A。留空或全空白时用插件内置的静态识图提示；内置提示里的安全规约**不可被自定义覆盖**。 |
+| `timeout_seconds` | `0` | `0..3600` | 整段降级共享的时长；`0` = 继承该节点的 `providers[].timeout`。始终受任务剩余时钟夹断。 |
+| `notify_user` | `true` | bool | 成品**来自纯文字重试**时，在结果消息末尾追加一句说明（只追加一次、只在干净成功时追加）。 |
 
-执行口径（都在 `services/scheduler.py` 内，逐节点）：
+### 什么时候会降级（1.4.3 口径）
 
-- **触发条件全部满足才算**：开关开、`max_retries_per_node >= 1`、被拒的那次请求确实带了参考图、判定结果是 `safety` 且带证据、识图 Provider 已配置且可用、参考图数量不超过识图上限（`CAPTION_MAX_IMAGES = 4`）、任务未取消、剩余预算够（`vision_timeout_seconds + 15 s 余量 + 20 s 收尾`）。
-- **不触发**：图片格式不支持、图片本身无效、纯提示词拒绝、未知原因、超时、429 限流、401/403 鉴权、5xx、网络错误、参数错误。这些一律按普通失败前进，**不产生任何识图或文字调用**。
-- **每节点至多识图一次**，说明只生成一次并在本节点内逐字节复用；**识图失败 → 该节点 0 次文字调用**（不伪造成功）。
-- **失败后的走向**：只有安全拒绝会进入文字阶段；文字阶段里的失败（含网络/超时）**不会**消耗剩余次数继续撞墙——按普通失败结束该节点，**下一个节点重新带原图正常尝试**（它有自己的参考图采样与关系声明）。
-- **预算与取消**：整条链路共用任务原有的 `generation_timeout`，**不延长**；取消或超时直接终止任务，按既有 `CANCELLED` / `TIMED_OUT` 结算。
-- **失败不写 `task.errors`**：降级只写 `task.runtime["reference_fallback"]` 与 `task.runtime["attempt_errors"]`，所以「A 节点文字重试失败、B 节点带图成功」仍是干净成功（不会变成「部分图片绘制失败」）。
-- **用户告知**：`notify_user=true` 且最终成品来自纯文字重试时，追加一句「（本次参考图未被使用：原图被内容安全策略拒绝，已改按文字描述重绘。）」；后续节点带图成功、或任务失败/部分失败时都不追加。
+- **可以归因到附件 → 降级**：`image_unsupported`（上游明确说这个模型/接口不收图）、`image_invalid`（上游明确说图片本身无效），**且**判定带证据。
+- **明确内容拒绝 → 绝不降级**：`safety`（含 HTTP 200 响应体里的 `block_reason=SAFETY` / `code=content_policy`）。
+- **其余一律不降级**：`text_rejected`、`unknown`、超时、429、401/403、5xx、网络错误、参数错误——按普通失败继续 fallback，**不产生任何识图或文字调用**。
+- **纯文字腿不带图**：`references` 为空，**不注入参考图关系声明**，也不带上一轮的图片指令；正常成功腿仍按 `task_config.inject_reference_note` 决定是否追加声明。
 
-### 从 v1.3.0 升级
+### 任务级成本边界（写死）
 
-v1.3.0 的 `reference_fallback_config.max_extra_attempts`（`0..1`）被 `max_retries_per_node`（`0..3`）取代，**实验性遮挡相关的配置组 `experimental_reference_config` 已整组删除**（功能本身也删干净了：运行分支、类型、API、UI、产物依赖都不再存在）。
+- **每任务最多一次真实识图调用**：名额在**真正发起**时占用，失败/超时**不退还**。
+- **同一批图可复用说明**：本任务里已经识过同一组图（字节摘要相同）时，换节点重试**零新增视觉调用**，直接复用那段说明——这是「可复用」与「额度」分开记账的那一半。
+- **换了图集也不再识图**：实发图集变了就没有可复用的说明，也不会为它再调一次视觉；此时只发一次**不带说明**的纯文字腿（如果这次拒绝本来就能归因到附件）。
+- **识图尝试过就允许一次纯文字腿**：识图失败或返回空，只要这次拒绝可归因到附件，仍可发**一次**不含图、不含说明的纯文字请求；反之，**没有可用输入**（缺显式图 / 缺字节 / 没配视觉 Provider）时**一次都不发**，也不占名额。
+- **A 腿只描述真正发出去的显式用户图**：只发了 Persona 图时不属于 A；Persona 图**绝不**送进视觉。
+- **时钟只有一套**：视觉调用与随后的所有文字尝试共享同一个「节点内降级截止」= min(任务剩余、节点可用时长、非零的 `timeout_seconds`)，**每次尝试不重置**；任务级预算真的走满时，连下一个节点的请求都不会再发。
+- **B 腿（纯文字）在两种情况下成立**：① 有可用的识图说明；② 识图**尝试过**但没拿到说明（此时按用户原文重绘，不追加任何图片描述）。只有「既没有说明、也没有身份文本、还没尝试过识图」才不降级。
+- **Persona 静态身份**：本轮**真的发了** Persona 图、且宿主给了已校验的身份文本时，B 腿可以用这段**静态文字**替代视觉描述；没发 Persona 图就不会拿它当降级来源。
 
-**必须先迁移配置、再换代码**：新版 schema 里已经没有 `experimental_reference_config`，核心的配置完整性检查会把 schema 之外的键当作 stale 删掉。插件启动时有一个幂等的防御迁移（`main.py::_migrate_reference_fallback_keys()`）：
+### 从 1.4.2 升级
 
-- 有旧键 `max_extra_attempts`、没有新键 → 取值按下表转换后写入 `max_retries_per_node`（`0`/`1` 一一对应，其它值 clamp 到 `0..3`）；
-- 新键已存在 → **新键优先**，旧键只删不改；
-- 两个都没有 → 不写键（交给 schema 默认值）；
-- `experimental_reference_config` 整组丢弃；
-- 文件用 `utf-8-sig` 读、`ensure_ascii=False` + 2 空格缩进写回，**BOM 与其余所有组的叶值逐字节保留**；没有变化时不重写文件；落盘失败只在日志里留一条 warning（本次运行仍按迁移后的内存值工作）。
+`reference_fallback_config` 的 6 个键由迁移工具从旧配置搬运：`max_extra_attempts`（`0..1`）→ `max_retries_per_node`（`0..3`，旧 `2/3/-1` 写前阻断），旧的 `vision_timeout_seconds` 只有等于默认值时才退役（改过的值会在预检里阻断，交给人决定），`experimental_reference_config` 整组退役。
 
-回滚要**成对**：只回滚代码或只回滚配置都会让两侧口径不一致（旧代码读不到 `max_retries_per_node`、新代码读不到 `max_extra_attempts`）。
+**运行时不再做任何旧键迁移**：1.4.3 的 `initialize()` 只保留现行节点模板标识兼容（`__template_key`），不会读旧键、也不会为了让旧键「看起来生效」而写配置。迁移只发生在 `tools/migrate_v143.py`（默认预检、显式 `--apply` 才写，备份 0600、失败保原件）。回滚要**成对**：只回滚代码或只回滚配置都会让两侧口径不一致。
 
 ## 命令
 
@@ -275,13 +277,13 @@ LLM 工具：`generate_fusion_image`（普通绘图）、`generate_fusion_person
 - **参考图与结果图的下载**统一经 `core/network.py`：手动逐跳重定向（≤5 跳）、逐跳私网校验、体积上限、魔数校验。`storage_config.block_private_networks` 只约束这里，**不**约束节点 `base_url`，所以本地反代仍然可用。
 - 日志与用户可见文案统一经 `core/security.py` 脱敏：`api_key=`、裸 `key=`、`?key=` / `?apiKey=` 查询参数、`data:image/...` 载荷、完整 URL、长数字标识都会被掩码或替换。
 - 原生适配器不下载 provider 返回的引用，因此不存在「把宿主任意文件提交给上游」的路径。
-- **`enhance_config.api_key` / `secret_key` 是明文存在插件配置里的**（与 `providers[].api_keys` 同等待遇，AstrBot 的 schema 没有 password 类型）：禁止贴群、贴日志或截图；插件侧日志与任务记录永不打印这两个值、`access_token`、base64 载荷与代理地址，`access_token` 的缓存键是 `sha256(api_key + NUL + secret_key)` 的前 16 位（不拿密钥当字典键）。
+- **`baidu_config.api_key` / `secret_key` 是明文存在插件配置里的**（与 `providers[].api_keys` 同等待遇，AstrBot 的 schema 没有 password 类型）：禁止贴群、贴日志或截图；插件侧日志与任务记录永不打印这两个值、`access_token`、base64 载荷与代理地址，`access_token` 的缓存键是 `sha256(api_key + NUL + secret_key)` 的前 16 位（不拿密钥当字典键）。
 - Agent 结果图的 `fileUri` 只在**与节点 `base_url` 同域**时才补 `key` 查询参数（上游 v1.3.0 的安全修复）：中转把结果图放到第三方对象存储时，补 key 等于把密钥交给对方日志。
 
 ## 已知边界（非目标）
 
 - 不移植大香蕉的直连 HTTP 栈、`@provider_type` 注册表、smart_retry、随机 key 打乱、图床/视频/白名单/冷却等绘图管线。
-- 不引入 Gemini 原生协议的 `system_prompt` / `responseModalities` 之外的参数面：原生路由走 OpenAI 兼容协议，这些字段不会被 AstrBot Provider 带出；需要时用提示词表达。**例外**：`gemini_official` HTTP 节点会把节点 `default_size`（或请求 `size`）约分成 `generationConfig.imageConfig.aspectRatio`，让尺寸配置真正生效（识别不出比例时不写该键，请求体与旧版一致）；`imageSize` 与 `custom_params` 不引入。
+- 不引入 Gemini 原生协议的 `system_prompt` / `responseModalities` 之外的参数面：原生路由走 OpenAI 兼容协议，这些字段不会被 AstrBot Provider 带出；需要时用提示词表达。**例外**：`gemini_official` HTTP 节点会把节点 `default_size`（或请求 `size`）约分成 `generationConfig.imageConfig.aspectRatio`，让尺寸配置真正生效（识别不出比例时不写该键，请求体与旧版一致）；`imageSize` 走**调用级参数**（`extra_params`），不再是节点级字段。**节点级 `custom_params` 已在 1.4.3 整体退役**：Schema 删除该键，插件页没有原始文本/结构化控件，后端保存与适配器合并通路都已移除；旧页面若仍提交非空值，保存会明确返回 400 `node_params_retired`，旧数据里的残留不会被读入运行期。
 - `enable_proxy` 只覆盖 HTTP 直连节点；为原生路由加代理需要在 AstrBot Provider 侧配置。
 
 ## 测试

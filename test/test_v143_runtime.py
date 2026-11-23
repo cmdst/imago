@@ -1026,7 +1026,7 @@ class _SequencedCaptioner(_Captioner):
 
 
 class CaptionCacheCostTests(_SchedulerCase):
-    """识图缓存只按**本腿实发图集**复用：同集零新增，换集必重识，失败不缓存。"""
+    """任务级识图名额：只按本腿实发图集复用；成功才可复用，失败也占名额，换组不再识图。"""
 
     @staticmethod
     def _partial_upstream(config, request, key, index):
@@ -1090,16 +1090,18 @@ class CaptionCacheCostTests(_SchedulerCase):
             await scheduler.close()
 
         self.assertTrue(results)
+        # v1.4.3（T8-F1）：任务级名额只有一次，**换组也不再识图**；第二个节点只发
+        # 一次不带图、不带描述的纯文字腿（`index` 2 的 503 由第 4 条腿承担）。
         self.assertEqual([call[2] for call in _Adapter.calls], [2, 0, 1, 0])
-        self.assertEqual(len(captioner.calls), 2)
-        self.assertEqual([len(call["images"]) for call in captioner.calls], [2, 1])
+        self.assertEqual(len(captioner.calls), 1)
         info = task.runtime["reference_fallback"]
-        self.assertEqual(info["vision_calls"], 2)
+        self.assertEqual(info["vision_calls"], 1)
+        self.assertEqual(info["a_reason"], "vision_exhausted")
         self.assertNotIn("caption_reused", info)
-        # 第二腿必须用新图集的描述，绝不能把第一组的旧描述套上去。
+        # 关键：第二组图绝不能套用第一组的旧说明。
         last_prompt = _Adapter.requests[-1].prompt
-        self.assertIn("第二集描述", last_prompt)
         self.assertNotIn("第一集描述", last_prompt)
+        self.assertNotIn("第二集描述", last_prompt)
 
     async def test_failed_vision_is_recorded_as_called_and_never_cached(self):
         _Adapter.behaviour = self._partial_upstream
@@ -1112,18 +1114,20 @@ class CaptionCacheCostTests(_SchedulerCase):
         task = self._task()
         try:
             with _convertible():
-                with self.assertRaises(ProviderError):
-                    await scheduler._generate(task)
+                results = await scheduler._generate(task)
         finally:
             await scheduler.close()
 
-        # 没有描述又没有身份文本 ⇒ 不降级（不发纯文字腿），最终按最后一个带图
-        # 节点的失败结算；两个节点各**真的**调用了一次识图（失败但不缓存）。
-        self.assertEqual(len(captioner.calls), 2)
-        self.assertEqual([call[2] for call in _Adapter.calls], [2, 2])
+        # 第二个节点靠纯文字腿成功收尾（失败已占名额、但不再识图）。
+        self.assertTrue(results)
+        # v1.4.3（T8-F1）：识图**尝试**过（失败也算已占名额），所以两个节点各自
+        # 还能发一次纯文字腿；但第二个节点绝不会再调一次识图（失败不缓存、也不
+        # 把第一个节点的旧说明套过来）。
+        self.assertEqual(len(captioner.calls), 1)
+        self.assertEqual([call[2] for call in _Adapter.calls], [2, 0, 2, 0])
         info = task.runtime["reference_fallback"]
-        self.assertEqual(info["vision_calls"], 2)
-        self.assertEqual(info["a_reason"], "vision_failed")
+        self.assertEqual(info["vision_calls"], 1)
+        self.assertEqual(info["a_reason"], "vision_exhausted")
         self.assertNotIn("caption_cache", info)
         self.assertNotIn("caption_reused", info)
 
