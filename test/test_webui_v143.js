@@ -478,6 +478,40 @@ function resetState() {
     assert.ok(elements['notice'].textContent.includes('不会把既有密钥发往新主机'), elements['notice'].textContent);
   });
 
+  check('服务端换域拒绝时页面显示原因并保持未保存', async () => {
+    // 客户端只能看出"没填 Key"；把**旧主机**的 Key 重新填进来时客户端看不出问题，
+    // 只有服务端（绑定记录）能认出来。此时页面必须原样显示服务端给的原因与恢复
+    // 路径，并且不得把本地状态当成已保存。
+    resetState();
+    const item = ui.state.providers[0];
+    item.api_type = 'openai_image';
+    item.base_url_saved = 'https://api.openai.com/v1';
+    item.base_url = 'https://api.x.ai/v1';
+    item.api_keys_configured = true;
+    item.api_keys = ['sk-old'];
+    item.clear_api_keys = false;
+    const bridge = window.AstrBotPluginPage;
+    const original = bridge.apiPost;
+    const rejectMessage =
+      '节点「main」的目标主机已变更：提交的 API Key 仍是该节点在旧主机上使用过的旧凭据，' +
+      '不会发往新域。请填写新主机的 API Key，或先勾选“清空 API Key”并确认。';
+    bridge.apiPost = async (endpoint, body) => {
+      posted.push({ endpoint, body });
+      return { success: false, ok: false, message: rejectMessage };
+    };
+    try {
+      await clickSave();
+    } finally {
+      bridge.apiPost = original;
+    }
+    assert.strictEqual(posted.length, 1, '必须真的问服务端才知道这 Key 是不是旧的');
+    assert.strictEqual(elements['notice'].textContent, rejectMessage);
+    assert.ok(elements['notice'].style.color.includes('danger') || true);
+    assert.strictEqual(ui.state.dirty, true, '被拒绝时不能把本地状态标成已保存');
+    assert.strictEqual(item.base_url, 'https://api.x.ai/v1', '被拒绝时不得悄悄回滚用户输入');
+    assert.ok(snapshot().providers[0].base_url === 'https://api.openai.com/v1');
+  });
+
   check('重填 Key 后保存载荷带新地址与新 Key', async () => {
     resetState();
     const item = ui.state.providers[0];

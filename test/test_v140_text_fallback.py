@@ -594,9 +594,10 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_Adapter.requests[1].references, ())
 
     # ---------------------------------------------------------------- T-S21
-    async def test_vision_failure_falls_back_to_one_plain_text_leg(self):
-        # 与失败原因无关的一条硬边界：识图**尝试过**（失败也已占名额）且拒绝可归因
-        # 到附件时，B 腿仍可发出**一次**纯文字请求；它不带图、不带旧描述。
+    async def test_vision_failure_does_not_fabricate_a_text_leg(self):
+        # v1.4.3（T8-F1，修订）：识图**尝试过**（失败也已占名额），但失败没有产出任何
+        # 可用说明；本组既无有效 A 也无"人设图真的实发"的 B ⇒ 本节点**零文字生成**。
+        # "试过识图"不是裸画的理由：那等于把用户的图被拒换成一次无依据的重画。
         _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._attachment_rejected())
         self.captioner = _Captioner(error=RuntimeError("vision down"))
         runtime = _runtime(providers=(_provider(),))
@@ -607,16 +608,17 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
                 await scheduler._generate(task)
         finally:
             await scheduler.close()
-        self.assertEqual([call[2] for call in _Adapter.calls], [1, 0])
+        # 只有一次带图请求，没有任何纯文字腿。
+        self.assertEqual([call[2] for call in _Adapter.calls], [1])
         info = task.runtime["reference_fallback"]
         self.assertEqual(info["vision_calls"], 1)
-        self.assertEqual(info["text_attempts"], 1)
-        self.assertEqual(tuple(_Adapter.requests[-1].references), ())
+        self.assertEqual(info.get("text_attempts", 0), 0)
+        self.assertEqual([node["outcome"] for node in info["nodes"]], ["vision_failed"])
 
     # ---------------------------------------------------------------- T-S22
-    async def test_empty_caption_falls_back_to_one_plain_text_leg(self):
-        # 识图**已经真的调用过**（哪怕返回空）owed 的名额已经花掉；这次拒绝可归因
-        # 到附件，所以允许一次不含图、不含描述、不含关系声明的纯文字腿。
+    async def test_empty_caption_does_not_fabricate_a_text_leg(self):
+        # 识图真的调用过、但返回空：同样没有可用说明 ⇒ 零文字生成，绝不把"空描述"
+        # 塞进提示词，也不因为"反正试过了"多花一次调用。
         _Adapter.behaviour = lambda config, request, key, index: (_ for _ in ()).throw(self._attachment_rejected())
         self.captioner = _Captioner(text="")
         runtime = _runtime(providers=(_provider(),))
@@ -627,12 +629,11 @@ class TextFallbackTests(unittest.IsolatedAsyncioTestCase):
                 await scheduler._generate(task)
         finally:
             await scheduler.close()
-        self.assertEqual([call[2] for call in _Adapter.calls], [1, 0])
+        self.assertEqual([call[2] for call in _Adapter.calls], [1])
         info = task.runtime["reference_fallback"]
         self.assertEqual(info["vision_calls"], 1)
-        self.assertEqual(info["text_attempts"], 1)
-        # 纯文字腿：没有附件，也没有把空描述塞进提示词。
-        self.assertEqual(tuple(_Adapter.requests[-1].references), ())
+        self.assertEqual(info.get("text_attempts", 0), 0)
+        self.assertEqual(info["a_reason"], "vision_failed")
 
     # ---------------------------------------------------------------- T-S23
     async def test_prompt_unrebuildable_skips_before_vision(self):

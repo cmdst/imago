@@ -299,8 +299,8 @@ def base_config() -> dict:
     }
 
 
-def build_app(raw):
-    api = PageAPI(Plugin(raw))
+def build_app(raw, plugin=None):
+    api = PageAPI(plugin if plugin is not None else Plugin(raw))
     app = Quart(__name__)
     app.add_url_rule("/imago_fusion/providers", "providers", api.providers, methods=["GET"])
     app.add_url_rule(
@@ -665,6 +665,51 @@ def test_untouched_default_follows_type_switch_only_with_new_keys(env):
     assert raw["providers"][0]["base_url"] == EXPECTED_DEFAULTS["gemini_official"]
     assert raw["providers"][0]["api_keys"] == ["sk-new"]
     assert warnings_of(body, "base_url_default_applied")
+
+
+def test_cross_host_save_with_reused_old_key_is_rejected(tmp_path):
+    """换域但提交的仍是旧主机用过的 Key：插件页拒绝，不能自己给自己"授权"。"""
+    from imago_fusion.core.credential_binding import CredentialBindings
+
+    raw = RawConfig(base_config())
+    plugin = Plugin(raw)
+    plugin.bindings = CredentialBindings(tmp_path)
+    plugin.bindings.bind_configured(
+        [ProviderConfig("main", "openai_image", "https://api.invalid/v1", ("sk-main",))]
+    )
+    app = build_app(raw, plugin)
+
+    # ① 多 Key 换序、仍是旧凭据：整单拒绝，配置一字未动。
+    status, body = save(
+        app,
+        {
+            "providers": [
+                node(base_url="https://api.invalid/v1", api_keys=["sk-main", "sk-extra"])
+            ]
+        },
+    )
+    assert status == 200  # 同主机加一把新 Key 不算换域
+
+    status, body = save(
+        app,
+        {
+            "providers": [
+                node(base_url="https://other.invalid/v1", api_keys=["sk-main", "sk-extra"])
+            ]
+        },
+    )
+    assert status == 400
+    assert body["error"]["code"] == "cross_host_requires_keys"
+    assert body["error"]["field"] == "api_keys"
+    assert plugin.bindings.entries["main"]["origin"] == "https://api.invalid:443"
+
+    # ② 真正的新凭据才放行，并重绑到新主机。
+    status, _body = save(
+        app,
+        {"providers": [node(base_url="https://other.invalid/v1", api_keys=["sk-brand-new"])]},
+    )
+    assert status == 200
+    assert plugin.bindings.entries["main"]["origin"] == "https://other.invalid:443"
 
 
 def test_untouched_default_address_follows_protocol_change(env):

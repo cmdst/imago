@@ -1063,8 +1063,10 @@ class CaptionCacheCostTests(_SchedulerCase):
         self.assertIn(CAPTION_TEXT, _Adapter.requests[-1].prompt)
 
     async def test_changed_subset_never_reuses_the_previous_caption(self):
-        # 下一节点实发子集变了（本例由压缩/去重后的发送副本变化模拟：首个带图腿
-        # 之后把 ``send_references`` 换成只剩 1 张）⇒ 摘要不同 ⇒ 必须重新识图。
+        # 任务级识图名额只有一次：下一节点的实发子集变了（本例 2 张 → 1 张）也不再
+        # 识图。第二组既没有本组有效 A，也没有"人设图真的实发"的 B ⇒ 本节点零文字
+        # 生成（F1：不因试过识图裸画），只能照常带图重试；因此第一组的旧说明没有
+        # 任何机会被搬到新的一组图上。
         runtime = _runtime(
             providers=(_provider("node_a", limit=3, models=("m1",)), _provider("node_b", limit=3, models=("m2",))),
             reference_fallback=ReferenceFallbackConfig(enable=True, max_retries_per_node=1),
@@ -1085,25 +1087,35 @@ class CaptionCacheCostTests(_SchedulerCase):
         _Adapter.behaviour = behaviour
         try:
             with _convertible():
-                results = await scheduler._generate(task)
+                with self.assertRaises(ProviderError):
+                    await scheduler._generate(task)
         finally:
             await scheduler.close()
 
-        self.assertTrue(results)
-        # v1.4.3（T8-F1）：任务级名额只有一次，**换组也不再识图**；第二个节点只发
-        # 一次不带图、不带描述的纯文字腿（`index` 2 的 503 由第 4 条腿承担）。
-        self.assertEqual([call[2] for call in _Adapter.calls], [2, 0, 1, 0])
+        # node1 带图(2) → 有效 A 后的纯文字(0) 被 503 拒；node2 只带图(1)，零文字。
+        self.assertEqual([call[2] for call in _Adapter.calls], [2, 0, 1])
         self.assertEqual(len(captioner.calls), 1)
         info = task.runtime["reference_fallback"]
         self.assertEqual(info["vision_calls"], 1)
         self.assertEqual(info["a_reason"], "vision_exhausted")
         self.assertNotIn("caption_reused", info)
-        # 关键：第二组图绝不能套用第一组的旧说明。
-        last_prompt = _Adapter.requests[-1].prompt
-        self.assertNotIn("第一集描述", last_prompt)
-        self.assertNotIn("第二集描述", last_prompt)
+        # 缓存里只会有**第一组**那次成功识图的结果；它没有被第二组复用。
+        self.assertEqual(info["caption_cache"]["text"], "第一集描述")
+        # 第二组图从未收到文字腿 ⇒ 旧的"第一集描述"不可能被套过去。
+        self.assertFalse([call for call in _Adapter.calls if call[0] == "node_b" and call[2] == 0])
+        # 两个节点的处置都能解释：第一个的文字腿被 503 拒到名额用完（exhausted），
+        # 第二个连文字腿都没有（vision_exhausted：本任务的名额已在上一节点用掉）。
+        self.assertEqual(
+            [node["outcome"] for node in info["nodes"]], ["exhausted", "vision_exhausted"],
+        )
+        self.assertEqual(
+            [node["text_attempts"] for node in info["nodes"]], [1, 0],
+        )
 
     async def test_failed_vision_is_recorded_as_called_and_never_cached(self):
+        # 识图真的发起过（失败也占名额），但失败**没有**产出任何可用说明：本组既无
+        # 有效 A 也无 B ⇒ 两个节点都零文字生成，只各自照常带图重试（F1）。失败既不
+        # 缓存、也不会让"试过识图"变成裸画的理由。
         _Adapter.behaviour = self._partial_upstream
         runtime = _runtime(
             providers=(_provider("node_a", limit=3, models=("m1",)), _provider("node_b", limit=3, models=("m2",))),
@@ -1114,22 +1126,24 @@ class CaptionCacheCostTests(_SchedulerCase):
         task = self._task()
         try:
             with _convertible():
-                results = await scheduler._generate(task)
+                with self.assertRaises(ProviderError):
+                    await scheduler._generate(task)
         finally:
             await scheduler.close()
 
-        # 第二个节点靠纯文字腿成功收尾（失败已占名额、但不再识图）。
-        self.assertTrue(results)
-        # v1.4.3（T8-F1）：识图**尝试**过（失败也算已占名额），所以两个节点各自
-        # 还能发一次纯文字腿；但第二个节点绝不会再调一次识图（失败不缓存、也不
-        # 把第一个节点的旧说明套过来）。
+        # 两个节点各一次带图请求，全程没有纯文字腿。
+        self.assertEqual([call[2] for call in _Adapter.calls], [2, 2])
         self.assertEqual(len(captioner.calls), 1)
-        self.assertEqual([call[2] for call in _Adapter.calls], [2, 0, 2, 0])
         info = task.runtime["reference_fallback"]
         self.assertEqual(info["vision_calls"], 1)
-        self.assertEqual(info["a_reason"], "vision_exhausted")
+        self.assertEqual(info.get("text_attempts", 0), 0)
         self.assertNotIn("caption_cache", info)
         self.assertNotIn("caption_reused", info)
+        # 两个节点的处置都能解释：第一个"试过但失败"，第二个"名额已用完"。
+        self.assertEqual(
+            [node["outcome"] for node in info["nodes"]],
+            ["vision_failed", "vision_exhausted"],
+        )
 
     async def test_missing_image_bytes_is_a_zero_call_not_a_failed_call(self):
         # 引用存在但没有字节（只有 URL）：这是"输入不可用"，不是"已调用失败"。

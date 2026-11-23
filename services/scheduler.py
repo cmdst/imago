@@ -1102,19 +1102,21 @@ class TaskScheduler:
                     info["a_reason"] = "vision_failed"
         caption_chars = len(caption)
         if not caption and not identity:
-            # 没有说明也可能是"识图名额已用尽"（同组失败过、或换组后不能再识）。
-            # 此时仍允许退到纯文字：用户图确实是被拒绝的那一侧，转换已被判定器
-            # 授权，至少要把用户原始要求重画一次。缺输入/没配视觉走不到这里。
-            floor = bool(explicit_sources) and bool(info.get("vision_attempted"))
-            if not floor:
-                # 没有任何可用证据：零文字生成（省流量也省错），交给下一个节点带图重试。
-                self._fallback_node(
-                    task, provider_id, model,
-                    outcome="vision_failed", reason="vision_failed",
-                    vision_calls=int(info.get("vision_calls", 0) or 0), text_attempts=0,
-                    caption_chars=0, kind=kind,
-                )
-                return _TextStageOutcome()
+            # v1.4.3（T8-F1）：本组没有有效 A（没识到 / 识过但失败 / 换组后名额已
+            # 用尽），也没有"人设图真的随本轮请求发出"的 B —— 就没有任何可归因证据。
+            # 此时**本节点零文字生成**，绝不"因为试过识图"就裸画一次：那等于把用户
+            # 图被拒当成多花一次调用的理由，也不是契约里的 A/B 任何一条腿。
+            reason = str(info.get("a_reason") or "vision_failed")
+            self._fallback_node(
+                task, provider_id, model,
+                # 同组识图失败 / 名额已被上一个节点用掉，要能分辨：前者是"试过但没
+                # 拿到说明"，后者是"本轮不允许再试"，两者都不是"可以裸画"的理由。
+                outcome="vision_exhausted" if reason == "vision_exhausted" else "vision_failed",
+                reason=reason,
+                vision_calls=int(info.get("vision_calls", 0) or 0), text_attempts=0,
+                caption_chars=0, kind=kind,
+            )
+            return _TextStageOutcome()
         # A/B 只用可用来源拼一次，本节点内逐字节复用；绝不虚构"已发送的图片"。
         text_prompt = fallback_text_prompt(base_prompt, caption=caption, identity=identity)
         per_node = max(1, min(3, int(text_quota)))

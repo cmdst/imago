@@ -176,6 +176,16 @@ class ImagoFusion(Star):
 
     async def initialize(self):
         self._migrate_provider_template_keys()
+        # v1.4.3（T8-F2）：**先固定、再使用**。在允许任何请求出站之前，把每个已配置
+        # 节点当前的主机与凭据指纹登记下来；登记只补空位、绝不覆盖已有绑定，因此
+        # "老节点从未画过图、宿主只把地址改走再重载"同样会在真正发送前被拦下。
+        try:
+            self.bindings.bind_configured(load_config(self.raw_config).providers)
+        except Exception as exc:  # 绑定登记失败只降级为运行时判定，不得拦住启动
+            logger.warning(
+                "[ImagoFusion] 节点凭据与主机绑定登记失败 type=%s（本次运行仍逐次判定）",
+                type(exc).__name__,
+            )
         # v1.4.3：**运行时不再改写**任何退役键。历史的
         # ``_migrate_reference_fallback_keys()``（``max_extra_attempts`` →
         # ``max_retries_per_node``、删除 ``experimental_reference_config`` 并落盘）

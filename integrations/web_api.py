@@ -1138,18 +1138,39 @@ class PageAPI:
                 # v1.4.3：换主机不得把既有密钥悄悄发往新域。只要节点里还存着 Key，
                 # 且本次提交的地址 origin（scheme/host/port）与已保存的不同（含从空地址
                 # 变成有地址），就必须在本次一并提交新 Key 或显式清空，否则整单拒绝。
-                if not native and stored_keys and base_url and not clear_keys and not submitted_keys:
+                if not native and stored_keys and base_url and not clear_keys:
                     new_origin = _origin(base_url)
                     stored_origin = _origin(str(old.get("base_url", "")).strip())
                     if new_origin is not None and new_origin != stored_origin:
-                        return _err(
-                            f"节点「{provider_id}」的目标主机已变更：已保存的 API Key 不会自动发往新域。"
-                            "请重新填写该主机的 API Key，或先勾选“清空 API Key”并确认。",
-                            400,
-                            code="cross_host_requires_keys",
-                            field="api_keys",
-                            index=index,
-                        )
+                        if not submitted_keys:
+                            return _err(
+                                f"节点「{provider_id}」的目标主机已变更：已保存的 API Key 不会自动发往新域。"
+                                "请重新填写该主机的 API Key，或先勾选“清空 API Key”并确认。",
+                                400,
+                                code="cross_host_requires_keys",
+                                field="api_keys",
+                                index=index,
+                            )
+                        # 提交了 Key 也不算"新凭据"：只要还是这个节点以前用过的 Key，
+                        # 换域就等于把旧凭据发往新主机（多 Key 换序/只改一把同样算）。
+                        bindings = getattr(self.plugin, "bindings", None)
+                        blocker = getattr(bindings, "origin_change_blocked", None)
+                        blocked = False
+                        if callable(blocker):
+                            try:
+                                blocked = bool(blocker(provider_id, base_url, submitted_keys))
+                            except Exception:
+                                blocked = False
+                        if blocked:
+                            return _err(
+                                f"节点「{provider_id}」的目标主机已变更：提交的 API Key 仍是该节点"
+                                "在旧主机上使用过的旧凭据，不会发往新域。请填写新主机的 API Key，"
+                                "或先勾选“清空 API Key”并确认。",
+                                400,
+                                code="cross_host_requires_keys",
+                                field="api_keys",
+                                index=index,
+                            )
 
                 # 未知键原样保留（升级/降级不吞字段），但已退役的节点级键绝不写回。
                 extra = {
