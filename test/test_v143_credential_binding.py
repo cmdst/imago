@@ -101,6 +101,28 @@ def write_legacy_v1(root: pathlib.Path, nodes: dict) -> str:
     return text
 
 
+def write_legacy_v2(root: pathlib.Path, nodes: dict) -> str:
+    """按 ``95668a4b``（format 2 writer）的真实结构生成 v2 状态。
+
+    v2 只写 ``{"version": 2, "nodes": {id: {"origin", "keys"}}}``：``keys`` 是逐把
+    短哈希（与 v3 同一算法），但**没有** ``seen`` —— 每条记录的归属只能由它自己
+    保存的 ``origin`` 推出。生成过程不经过被测模块。
+    """
+    state = {
+        "version": 2,
+        "nodes": {
+            node_id: {
+                "origin": origin_of(base_url),
+                "keys": list(key_digests(api_keys)),
+            }
+            for node_id, (base_url, api_keys) in nodes.items()
+        },
+    }
+    text = json.dumps(state, ensure_ascii=False, sort_keys=True)
+    (root / BINDING_FILE).write_text(text, encoding="utf-8")
+    return text
+
+
 def _runtime(providers=(), **kwargs) -> RuntimeConfig:
     return RuntimeConfig(providers=tuple(providers), **kwargs)
 
@@ -598,6 +620,92 @@ class BindingTests(unittest.TestCase):
                 {digest: origin_of(base_url) for digest in key_digests(api_keys)},
             )
 
+    def test_untouched_v2_siblings_keep_their_origin_after_a_healthy_write(self):
+        """R5-L1 回归：合法 v2 多节点状态，一个节点正常轮换写盘后兄弟节点仍可用。
+
+        失败形态（R5）：写入分支只重写被改动的那条、却把整文件标成 v3；未动的 v2
+        条目没有 ``seen``，重载时被严格读取判成 ``history`` 损坏 ⇒ 兄弟节点在各自
+        原归属也拿 ``credential_binding_unreadable``。
+        """
+        nodes = {
+            "node_a": (HOST_A, ("sk-v2-a1", "sk-v2-a2")),
+            "node_b": (HOST_B, ("sk-v2-b",)),
+            "node_c": (HOST_C, ("sk-v2-c",)),
+        }
+        write_legacy_v2(self.root, nodes)
+        before = (self.root / BINDING_FILE).read_text(encoding="utf-8")
+        # 无需写盘时：读取 + 同归属使用不改原字节（v2 语义仍被识别）。
+        for node_id, (base_url, api_keys) in nodes.items():
+            self.assertEqual(
+                CredentialBindings(self.root).check(
+                    _provider(node_id, base_url=base_url, api_keys=api_keys)
+                ),
+                (True, ""),
+            )
+        self.assertEqual((self.root / BINDING_FILE).read_text(encoding="utf-8"), before)
+        # A 在原址合法轮换（新增一把新 Key）：这是真正会写盘的一次使用。
+        rotated = _provider("node_a", base_url=HOST_A, api_keys=("sk-v2-a1", "sk-v2-a3"))
+        self.assertEqual(CredentialBindings(self.root).check(rotated), (True, ""))
+        state = self.state()
+        self.assertEqual(state["version"], BINDING_VERSION)
+        # 未动节点：序列化外形可以变，但在文件里保存的**归属**必须仍是它们自己的主机。
+        for node_id in ("node_b", "node_c"):
+            base_url, api_keys = nodes[node_id]
+            record = state["nodes"][node_id]
+            self.assertEqual(record["origin"], origin_of(base_url))
+            self.assertEqual(sorted(record["keys"]), sorted(key_digests(api_keys)))
+            self.assertEqual(record.get("seen"), {digest: origin_of(base_url) for digest in key_digests(api_keys)})
+        # 新实例从磁盘加载（真实重载语义）：B、C 各自在原归属仍各能用。
+        for node_id in ("node_b", "node_c"):
+            base_url, api_keys = nodes[node_id]
+            self.assertEqual(
+                CredentialBindings(self.root).check(
+                    _provider(node_id, base_url=base_url, api_keys=api_keys)
+                ),
+                (True, ""),
+            )
+        # A 轮换后仍在原址可用（新 Key + 旧 Key 都行）。
+        self.assertEqual(CredentialBindings(self.root).check(rotated), (True, ""))
+        # 旧归属没有被轮换抹掉：B 的旧 Key 到 C、A 的旧 Key 到 B 都必须拒。
+        self.assertEqual(
+            CredentialBindings(self.root).check(
+                _provider("node_b", base_url=HOST_C, api_keys=nodes["node_b"][1])
+            ),
+            (False, REASON_ORIGIN_CHANGED),
+        )
+        self.assertEqual(
+            CredentialBindings(self.root).check(
+                _provider("node_a", base_url=HOST_B, api_keys=("sk-v2-a1",))
+            ),
+            (False, REASON_ORIGIN_CHANGED),
+        )
+
+    def test_v2_siblings_survive_a_second_write_and_reload(self):
+        """再写一次、再重载：已升级的兄弟记录不丢已知旧归属。"""
+        nodes = {
+            "node_a": (HOST_A, ("sk-v2-a",)),
+            "node_b": (HOST_B, ("sk-v2-b",)),
+            "node_c": (HOST_C, ("sk-v2-c",)),
+        }
+        write_legacy_v2(self.root, nodes)
+        CredentialBindings(self.root).check(
+            _provider("node_a", base_url=HOST_A, api_keys=("sk-v2-a", "sk-v2-a2"))
+        )
+        # 第二次写盘来自另一个兄弟节点。
+        CredentialBindings(self.root).check(
+            _provider("node_b", base_url=HOST_B, api_keys=("sk-v2-b", "sk-v2-b2"))
+        )
+        reloaded = CredentialBindings(self.root)
+        self.assertEqual(reloaded.broken, {})
+        self.assertEqual(
+            reloaded.check(_provider("node_c", base_url=HOST_C, api_keys=("sk-v2-c",))),
+            (True, ""),
+        )
+        self.assertEqual(
+            reloaded.check(_provider("node_c", base_url=HOST_A, api_keys=("sk-v2-c",))),
+            (False, REASON_ORIGIN_CHANGED),
+        )
+
     def test_v1_sibling_survives_registration_of_a_new_node(self):
         """健康新节点登记（另一次写盘）同样不得改写未用的 v1 兄弟。"""
         write_legacy_v1(self.root, {"node_a": (HOST_A, KEYS_OLD)})
@@ -744,6 +852,42 @@ class SchedulerGateTests(unittest.IsolatedAsyncioTestCase):
         # 日志/错误串不带凭据。
         for item in task.errors:
             self.assertNotIn("sk-", item)
+
+    async def test_v2_siblings_still_generate_after_a_rotation_write(self):
+        """R5-L1 端到端：v2 三节点，A 轮换写盘重载后，B/C 各自在原归属仍能真正出图。
+
+        "可用"必须是本节点真的把请求发出去（``_Adapter.calls`` 记录到该节点），
+        不能靠后备节点替它成功。
+        """
+        nodes = {
+            "node_a": (HOST_A, ("sk-v2-a",)),
+            "node_b": (HOST_B, ("sk-v2-b",)),
+            "node_c": (HOST_C, ("sk-v2-c",)),
+        }
+        write_legacy_v2(self.root, nodes)
+        rotated = _provider("node_a", base_url=HOST_A, api_keys=("sk-v2-a", "sk-v2-a2"))
+        await self._scheduler(
+            _runtime([rotated]), CredentialBindings(self.root)
+        ).invoke(rotated, GenerationRequest("画面需求"))
+        self.assertEqual([call[0] for call in _Adapter.calls], ["node_a"])
+        # 真实重载：新实例、新调度器，逐个节点单独发请求。
+        for node_id in ("node_b", "node_c"):
+            base_url, api_keys = nodes[node_id]
+            provider = _provider(node_id, base_url=base_url, api_keys=api_keys)
+            _Adapter.calls = []
+            await self._scheduler(
+                _runtime([provider]), CredentialBindings(self.root)
+            ).invoke(provider, GenerationRequest("画面需求"))
+            self.assertEqual([call[0] for call in _Adapter.calls], [node_id])
+        # 旧凭据仍不能在别人的原归属出站。
+        old_b = _provider("node_b", base_url=HOST_C, api_keys=("sk-v2-b",))
+        _Adapter.calls = []
+        with self.assertRaises(ProviderError) as caught:
+            await self._scheduler(
+                _runtime([old_b]), CredentialBindings(self.root)
+            ).invoke(old_b, GenerationRequest("画面需求"))
+        self.assertEqual(caught.exception.code, REASON_ORIGIN_CHANGED)
+        self.assertEqual(_Adapter.calls, [])
 
     async def test_untouched_node_still_generates(self):
         bindings = CredentialBindings(self.root)

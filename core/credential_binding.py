@@ -140,9 +140,13 @@ class CredentialBindings:
         # 未归一化的原始条目，flush 时原样带回：损坏/未知字段不因我们写别的节点而丢失。
         self._raw_nodes: dict[str, object] = {}
         # 本次进程里**真正被改过**的节点。只有它们会被重新序列化：尚未使用的
-        # v1/v2 记录必须保持原形状，否则"用一个节点"就会把兄弟节点的旧格式
+        # v1 记录必须保持原形状，否则"用一个节点"就会把兄弟节点的旧格式
         # 改写成半成品新格式（R4-L1）。
         self._dirty: set[str] = set()
+        # 载入时**明确来自 format 2** 的条目：v2 只写 ``origin + 逐把指纹``，它自己
+        # 就完整表达了"这批 Key 属于这个主机"，因此可以在同一次原子写入里无损补成
+        # v3 的 ``seen``（R5-L1）。只在真有写入时随行升级，纯读取不改字节。
+        self._legacy_v2_upgrade: set[str] = set()
         self._load()
 
     # -- 持久化 ---------------------------------------------------------
@@ -219,6 +223,10 @@ class CredentialBindings:
                             seen[digest] = where
                 for item in keys:
                     seen.setdefault(item, origin)
+                if file_version == 2 and not opaque and keys:
+                    # 文件自述是 format 2：这些 ``keys`` 是逐把指纹，配上本行自己的
+                    # ``origin`` 就是完整归属（不是从当前配置或当前请求推的）。
+                    self._legacy_v2_upgrade.add(node_id)
             normalized: dict[str, object] = {
                 "origin": origin,
                 "keys": sorted(seen),
@@ -239,7 +247,7 @@ class CredentialBindings:
             # 没有改动就不写盘：避免无意义地重排/改写别人的记录。
             return
         nodes: dict[str, object] = dict(self._raw_nodes)
-        for node_id in self._dirty:
+        for node_id in sorted(self._dirty | self._legacy_v2_upgrade):
             entry = self.entries.get(node_id)
             if entry is None:
                 nodes.pop(node_id, None)
@@ -271,6 +279,7 @@ class CredentialBindings:
             # 落盘成功后，磁盘上的形状就是新基线：未改动的条目仍是原始对象。
             self._raw_nodes = nodes
             self._dirty.clear()
+            self._legacy_v2_upgrade.clear()
         except Exception:
             # 状态文件写不进去只影响"跨重载记忆"，本次进程内的判定仍然有效。
             return
