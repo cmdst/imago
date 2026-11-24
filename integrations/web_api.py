@@ -1089,6 +1089,9 @@ class PageAPI:
                     else:
                         keys_shape_ok = False
                         warn("param_invalid_value", "api_keys", f"节点「{provider_id}」的 API Key 必须是文本或文本列表，已保留原值。")
+                # 回显占位符不是 Key：页面把已保存的密钥显示成固定占位符，客户端若原样回传，
+                # 既不能当成"用户重填了 Key"（会换来一把假凭据），也不能当成换域授权。
+                submitted_keys = [value for value in submitted_keys if value != MASKED_SECRET]
                 if clear_keys:
                     api_keys = []
                 elif not keys_shape_ok:

@@ -772,6 +772,32 @@ def test_unchanged_node_rows_never_register_or_activate_anything(tmp_path):
     ) == (True, "")
 
 
+def test_masked_key_placeholder_is_not_a_submission(tmp_path):
+    """页面回显的是固定占位符：原样回传既不算重填 Key，也不能用来授权换域。"""
+    from imago_fusion.core.credential_binding import BINDING_FILE, CredentialBindings
+
+    raw = RawConfig(base_config())
+    plugin = Plugin(raw)
+    plugin.bindings = CredentialBindings(tmp_path)
+    app = build_app(raw, plugin)
+
+    # 同主机回传占位符：保留已保存的 Key，不登记假凭据。
+    status, _body = save(
+        app, {"providers": [node(base_url="https://api.invalid/v1", api_keys=[MASKED_SECRET])]}
+    )
+    assert status == 200
+    assert raw["providers"][0]["api_keys"] == ["sk-main"]
+    assert not (tmp_path / BINDING_FILE).exists()
+
+    # 换域 + 只有占位符：必须按"没提交 Key"拒绝。
+    status, body = save(
+        app, {"providers": [node(base_url="https://other.invalid/v1", api_keys=[MASKED_SECRET])]}
+    )
+    assert status == 400
+    assert body["error"]["code"] == "cross_host_requires_keys"
+    assert raw["providers"][0]["base_url"] == "https://api.invalid/v1"
+
+
 def test_failed_registration_is_reported_and_later_reload_cannot_authorize(tmp_path):
     """R7-F1a：首绑没写成 ⇒ 之后普通重载也不能把当前地址当成授权。"""
     from imago_fusion.core import credential_binding as binding_module
