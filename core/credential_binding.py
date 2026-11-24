@@ -109,6 +109,24 @@ def _entry(origin: str, digests) -> dict:
     }
 
 
+def _read_history(value) -> dict[str, str] | None:
+    """解析 ``seen``：每把指纹到首次归属主机的映射。
+
+    返回 ``None`` 表示这份历史不可判定（类型、键或值损坏）——调用方必须隔离该节点，
+    不能用当前主机或 ``keys`` 把它补全。
+    """
+    if not isinstance(value, dict) or not value:
+        return None
+    history: dict[str, str] = {}
+    for digest, where in value.items():
+        if not isinstance(digest, str) or not digest:
+            return None
+        if not isinstance(where, str) or not where:
+            return None
+        history[digest] = where
+    return history
+
+
 class CredentialBindings:
     """``plugin_data/imago_fusion/node_credentials.json`` 的读写与判定。"""
 
@@ -142,6 +160,8 @@ class CredentialBindings:
             self.load_error = "shape"
             return
         self._raw_nodes = entries
+        version = raw.get("version")
+        file_version = version if isinstance(version, int) and not isinstance(version, bool) else 0
         for node_id, entry in entries.items():
             if not isinstance(node_id, str) or not node_id:
                 continue
@@ -151,26 +171,41 @@ class CredentialBindings:
             origin = str(entry.get("origin") or "").strip()
             keys_raw = entry.get("keys")
             opaque = bool(entry.get("key_fingerprint")) and not keys_raw
-            if not isinstance(keys_raw, (list, tuple)):
-                if opaque:
-                    keys_raw = ()
-                else:
+            if opaque:
+                keys_raw = ()
+            elif not isinstance(keys_raw, (list, tuple)):
+                if "keys" in entry:
                     # 有记录但 keys 不是列表：结构损坏，不能当"没有记录"。
                     self.broken[node_id] = "keys"
                     continue
+                keys_raw = ()
+            keys = [item for item in keys_raw if isinstance(item, str) and item]
+            if len(keys) != len(keys_raw):
+                # 混入非字符串摘要：这份记录无法逐把核对，不能猜。
+                self.broken[node_id] = "keys"
+                continue
             if not origin:
                 # 有记录却没有可用的 origin：无法判定归属 ⇒ 保守阻断，不重写。
                 self.broken[node_id] = "origin"
                 continue
-            seen: dict[str, str] = {}
-            raw_seen = entry.get("seen")
-            if isinstance(raw_seen, dict):
-                for digest, where in raw_seen.items():
-                    if isinstance(digest, str) and digest and isinstance(where, str) and where:
-                        seen[digest] = where
-            for item in keys_raw:
-                if isinstance(item, str) and item:
-                    # 旧版本只记了"这批 Key 属于这个 origin"：按此补齐历史归属。
+            # 本版本自己写出的记录带 ``seen``（逐把 Key 的首次归属）。带 ``seen`` 的
+            # 记录、以及版本号 >= 3 的文件，历史必须能自证；缺一把或值不可用就说明
+            # 这份记录已被破坏，不能按老格式用「当前 origin」补出来。
+            if "seen" in entry or file_version >= 3:
+                seen = _read_history(entry.get("seen"))
+                if seen is None or any(digest not in seen for digest in keys):
+                    self.broken[node_id] = "history"
+                    continue
+            else:
+                # 明确识别的旧格式（v1 ``key_fingerprint`` / v2 ``origin + keys``）：
+                # 它只记了「这批 Key 属于这个 origin」，按此补齐是当时唯一的语义。
+                seen = {}
+                raw_seen = entry.get("seen")
+                if isinstance(raw_seen, dict):
+                    for digest, where in raw_seen.items():
+                        if isinstance(digest, str) and digest and isinstance(where, str) and where:
+                            seen[digest] = where
+                for item in keys:
                     seen.setdefault(item, origin)
             normalized: dict[str, object] = {
                 "origin": origin,

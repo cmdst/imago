@@ -130,6 +130,19 @@ class BindingTests(unittest.TestCase):
     def state(self) -> dict:
         return json.loads((self.root / BINDING_FILE).read_text(encoding="utf-8"))
 
+    def real_v3_state(self, *providers) -> dict:
+        """让**被测模块自己**写一次，拿到格式真实的 v3 记录（含完整 ``seen``）。
+
+        手写"健康 v3"很容易漏掉历史字段，那样测的就不是"健康"而是同一种损坏。
+        """
+        CredentialBindings(self.root).bind_configured(list(providers) or [_provider()])
+        return self.state()
+
+    def write_state(self, state: dict) -> str:
+        text = json.dumps(state)
+        (self.root / BINDING_FILE).write_text(text, encoding="utf-8")
+        return text
+
     def test_first_use_records_and_allows(self):
         bindings = self.bindings()
         self.assertEqual(bindings.check(_provider()), (True, ""))
@@ -225,16 +238,9 @@ class BindingTests(unittest.TestCase):
     def test_entry_without_usable_origin_is_not_treated_as_first_use(self):
         """已有节点记录缺 origin：保守阻断该节点、原记录原样保留（t20 F2b）。"""
         path = self.root / BINDING_FILE
-        healthy = {
-            "origin": origin_of(HOST_A),
-            "keys": list(key_digests(("sk-healthy",))),
-        }
-        broken = {"origin": "", "keys": list(key_digests(KEYS_OLD))}
-        path.write_text(
-            json.dumps({"version": BINDING_VERSION, "nodes": {"node_a": broken, "node_b": healthy}}),
-            encoding="utf-8",
-        )
-        before = path.read_text(encoding="utf-8")
+        state = self.real_v3_state(_provider("node_b", api_keys=("sk-healthy",)))
+        state["nodes"]["node_a"] = {"origin": "", "keys": list(key_digests(KEYS_OLD))}
+        before = self.write_state(state)
         bindings = self.bindings()
         self.assertEqual(bindings.broken.get("node_a"), "origin")
         self.assertEqual(bindings.check(_provider()), (False, REASON_UNREADABLE))
@@ -360,6 +366,114 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(bindings.check(_provider(base_url=HOST_B)), (True, ""))
 
 
+    def test_module_written_v3_round_trips_without_being_flagged(self):
+        """对照：模块自己写出的 v3 重载后健康，不被新规则误判成损坏。"""
+        self.real_v3_state(_provider())
+        bindings = self.bindings()
+        self.assertEqual(bindings.broken, {})
+        self.assertEqual(bindings.check(_provider()), (True, ""))
+        self.assertEqual(
+            self.state()["nodes"]["node_a"]["seen"],
+            {digest: origin_of(HOST_A) for digest in key_digests(KEYS_OLD)},
+        )
+
+    def test_v3_record_with_damaged_history_type_is_isolated(self):
+        """R3 F2b 之一：``seen`` 类型坏 ⇒ 历史不可判定，只隔离该节点（不当首次登记）。"""
+        state = self.real_v3_state(_provider(), _provider("node_b", api_keys=("sk-healthy",)))
+        broken_raw = {
+            "origin": state["nodes"]["node_a"]["origin"],
+            "keys": list(state["nodes"]["node_a"]["keys"]),
+            "seen": "not-a-mapping",
+        }
+        state["nodes"]["node_a"] = broken_raw
+        before = self.write_state(state)
+        bindings = self.bindings()
+        self.assertEqual(bindings.broken.get("node_a"), "history")
+        self.assertEqual(bindings.check(_provider()), (False, REASON_UNREADABLE))
+        # 健康节点与原生照常。
+        self.assertEqual(bindings.check(_provider("node_b", api_keys=("sk-healthy",))), (True, ""))
+        self.assertEqual(bindings.check(_provider(api_type="astrbot_native")), (True, ""))
+        # 首次登记与保存都不许把它当新节点、不许落盘改它。
+        bindings.bind_configured([_provider(base_url=HOST_B)])
+        bindings.remember("node_a", HOST_B, KEYS_OLD)
+        self.assertEqual((self.root / BINDING_FILE).read_text(encoding="utf-8"), before)
+        # 健康节点的合法更新会重写文件，但坏条目必须**原对象**保留，供人恢复。
+        self.assertEqual(
+            self.bindings().check(_provider("node_b", base_url=HOST_B, api_keys=KEYS_NEW)),
+            (True, ""),
+        )
+        self.assertEqual(self.state()["nodes"]["node_a"], broken_raw)
+
+    def test_v3_record_with_unusable_history_value_is_isolated(self):
+        """R3 F2b 之二：一条历史归属为空串 ⇒ 同样不可判定，隔离而非补齐。"""
+        state = self.real_v3_state(_provider(), _provider("node_b", api_keys=("sk-healthy",)))
+        broken_raw = json.loads(json.dumps(state["nodes"]["node_a"]))
+        victim = sorted(broken_raw["seen"])[0]
+        broken_raw["seen"][victim] = ""
+        state["nodes"]["node_a"] = broken_raw
+        self.write_state(state)
+        bindings = self.bindings()
+        self.assertEqual(bindings.broken.get("node_a"), "history")
+        self.assertEqual(bindings.check(_provider()), (False, REASON_UNREADABLE))
+        self.assertEqual(bindings.check(_provider("node_b", api_keys=("sk-healthy",))), (True, ""))
+        self.assertEqual(
+            self.bindings().check(_provider("node_b", base_url=HOST_B, api_keys=KEYS_NEW)),
+            (True, ""),
+        )
+        self.assertEqual(self.state()["nodes"]["node_a"], broken_raw)
+
+    def test_v3_record_missing_a_history_entry_is_isolated(self):
+        """现行 keys 里有一把在 ``seen`` 中查不到归属 ⇒ 不能用当前域推出来。"""
+        state = self.real_v3_state(_provider(), _provider("node_b", api_keys=("sk-healthy",)))
+        broken_raw = json.loads(json.dumps(state["nodes"]["node_a"]))
+        broken_raw["seen"].pop(sorted(broken_raw["seen"])[0])
+        state["nodes"]["node_a"] = broken_raw
+        self.write_state(state)
+        self.assertEqual(self.bindings().broken.get("node_a"), "history")
+
+    def test_v3_record_without_history_is_not_rebuilt_from_keys(self):
+        """v3 里没有 ``seen`` 的记录不能按 v2 语义用当前 origin 补全。"""
+        text = json.dumps({
+            "version": 3,
+            "nodes": {
+                "node_a": {
+                    "origin": origin_of(HOST_A),
+                    "keys": list(key_digests(KEYS_OLD)),
+                },
+            },
+        })
+        (self.root / BINDING_FILE).write_text(text, encoding="utf-8")
+        bindings = self.bindings()
+        self.assertEqual(bindings.broken.get("node_a"), "history")
+        self.assertEqual(bindings.check(_provider()), (False, REASON_UNREADABLE))
+        # 不补写、不登记。
+        self.assertEqual(bindings.entries, {})
+        bindings.bind_configured([_provider()])
+        self.assertEqual((self.root / BINDING_FILE).read_text(encoding="utf-8"), text)
+
+    def test_v2_state_file_still_loads_conservatively(self):
+        """明确识别的旧格式（v2：origin + keys）仍按既有保守规则兼容。"""
+        (self.root / BINDING_FILE).write_text(
+            json.dumps({
+                "version": 2,
+                "nodes": {
+                    "node_a": {
+                        "origin": origin_of(HOST_A),
+                        "keys": list(key_digests(KEYS_OLD)),
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        bindings = self.bindings()
+        self.assertEqual(bindings.broken, {})
+        self.assertEqual(bindings.check(_provider()), (True, ""))
+        # 旧格式只知道"这些 Key 属于这个 origin"：换域一律按旧凭据拒。
+        self.assertEqual(
+            self.bindings().check(_provider(base_url=HOST_B)), (False, REASON_ORIGIN_CHANGED),
+        )
+
+
 class SchedulerGateTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -450,6 +564,37 @@ class SchedulerGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.code, REASON_UNREADABLE)
         self.assertEqual(_Adapter.calls, [])
         self.assertEqual(path.read_text(encoding="utf-8"), before)
+
+    async def test_damaged_history_node_gets_no_request_and_healthy_node_still_draws(self):
+        """R3 F2b 端到端：历史不可判定的节点发送前被拦（0 次），健康节点照常出图。"""
+        healthy = _provider("node_b", api_keys=("sk-healthy",))
+        CredentialBindings(self.root).bind_configured([healthy])
+        state = json.loads((self.root / BINDING_FILE).read_text(encoding="utf-8"))
+        broken_raw = {
+            "origin": origin_of(HOST_A),
+            "keys": list(key_digests(KEYS_OLD)),
+            "seen": ["not", "a", "mapping"],
+        }
+        state["nodes"]["node_a"] = broken_raw
+        path = self.root / BINDING_FILE
+        path.write_text(json.dumps(state), encoding="utf-8")
+        providers = [_provider(), healthy]
+        scheduler = self._scheduler(_runtime(providers), CredentialBindings(self.root))
+        task = _task()
+        allowed = scheduler._credential_scoped(task, providers)
+        self.assertEqual([item.id for item in allowed], ["node_b"])
+        self.assertEqual(task.errors, [f"credential:node_a:{REASON_UNREADABLE}"])
+        # 运维探针路径同样被拒，且一次都没有出站。
+        with self.assertRaises(ProviderError) as caught:
+            await scheduler.invoke(providers[0], GenerationRequest("QA synthetic endpoint check"))
+        self.assertEqual(caught.exception.code, REASON_UNREADABLE)
+        self.assertEqual(_Adapter.calls, [])
+        # 健康 HTTP 后备照常可用。
+        await scheduler.invoke(healthy, GenerationRequest("画面需求"))
+        self.assertEqual([call[0] for call in _Adapter.calls], ["node_b"])
+        # 日志/错误串不带凭据。
+        for item in task.errors:
+            self.assertNotIn("sk-", item)
 
     async def test_untouched_node_still_generates(self):
         bindings = CredentialBindings(self.root)
