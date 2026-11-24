@@ -26,6 +26,10 @@
 * 状态文件里已有该节点、但记录本身不可判定（缺 ``origin``、``keys`` 结构损坏）时，
   **不当作首次登记**：只保守阻断这一条节点（``credential_binding_unreadable``），
   原记录按字节保留以便人工修复；其他健康节点与原生节点不受牵连。
+* **历史整组的证明不随轮换消失**（v1.4.3 / R9）：v1 记录证明过的「精确整组 +
+  原 origin」会作为 ``groups`` 长期保留，之后同一节点在原址合法轮换、或任何一次
+  正常写盘/重载，都不会丢掉它；这组旧 Key 以后再出现在别的主机，保存与发送都拒绝。
+  只证明**整组**关系，不据此推断组里单把 Key 的归属。
 * 旧格式（v1 的整组 ``key_fingerprint``，v2 的 ``origin + 逐把指纹``）按**自己的
   记录**判定：v1 用旧写入方的整组指纹逐字节证明"同一原址 + 精确原组"，
   可证即放行且不强制升级；v2 的每行本来就完整表达归属。两类旧记录都**不会**
@@ -56,15 +60,23 @@ REASON_UNREADABLE = "credential_binding_unreadable"
 REASON_UNPERSISTED = "credential_binding_unpersisted"
 REASON_UNREGISTERED = "credential_binding_unregistered"
 
+# ``forget()`` 的结果：删除是第三份持久化，调用方必须能区分「真的删掉了」、
+# 「原本就没有这条记录」、「删失败、记录仍在」与「整个文件/该条记录不可判定」。
+FORGET_DELETED = "deleted"
+FORGET_ABSENT = "absent"
+FORGET_UNPERSISTED = "unpersisted"
+FORGET_UNREADABLE = "unreadable"
+
 
 RECOVERY_HINTS = {
     REASON_ORIGIN_CHANGED: (
         "地址变更后必须重新填写该主机的 API Key（或先清空再填）才会继续发送"
     ),
     REASON_UNREADABLE: (
-        "节点凭据的绑定状态文件读不出来，无法确认这把 Key 的归属；"
-        "请恢复 plugin_data/imago_fusion/node_credentials.json 的备份，"
-        "或在确认配置无误后删除该文件让插件重新登记"
+        "节点凭据的绑定状态文件读不出来，无法确认这把 Key 的归属。请保留该文件、"
+        "把它当作需要修复的现场：从可信备份还原"
+        " plugin_data/imago_fusion/node_credentials.json（原字节、权限 0600）后再重载；"
+        "不要用删除状态文件当默认恢复手段——删掉等于丢失历史归属"
     ),
     REASON_UNPERSISTED: (
         "节点凭据的归属写不进 plugin_data/imago_fusion/node_credentials.json，"
@@ -72,9 +84,10 @@ RECOVERY_HINTS = {
         "只读挂载）后重试。恢复之前不会用该节点的凭据发送请求"
     ),
     REASON_UNREGISTERED: (
-        "这个节点的地址与 API Key 还没有可信登记（新安装、首次绘图，或上次登记"
-        "没写成功）。请到插件管理台打开「节点配置」，确认该节点的地址与 Key 后"
-        "保存一次；只有保存成功写下归属，才会用它出站"
+        "这个节点的地址与 API Key 还没有可信登记（新安装、首次绘图，或上次登记没写成功）。"
+        "请先核实该节点原本要用的地址是否正确，再到插件管理台的「节点配置」里"
+        "实际重新输入可信的 API Key、明确保存，并确认保存结果里没有绑定写入失败；"
+        "空白或掩码原样提交不会登记任何凭据"
     ),
 }
 
@@ -162,6 +175,24 @@ def _read_history(value) -> dict[str, str] | None:
             return None
         history[digest] = where
     return history
+
+
+def _read_groups(value) -> dict[str, str] | None:
+    """解析 ``groups``：整组指纹 → 首次被证明时的主机。
+
+    ``None`` 表示这份证明不可判定（不是 dict、为空、键值任一不是非空字符串）——调用方
+    必须隔离该节点，不能把它当成"没有历史"继续用。
+    """
+    if not isinstance(value, dict) or not value:
+        return None
+    groups: dict[str, str] = {}
+    for fingerprint, origin in value.items():
+        if not isinstance(fingerprint, str) or not fingerprint:
+            return None
+        if not isinstance(origin, str) or not origin:
+            return None
+        groups[fingerprint] = origin
+    return groups
 
 
 class CredentialBindings:
@@ -264,6 +295,14 @@ class CredentialBindings:
                     # 文件自述是 format 2：这些 ``keys`` 是逐把指纹，配上本行自己的
                     # ``origin`` 就是完整归属（不是从当前配置或当前请求推的）。
                     self._legacy_v2_upgrade.add(node_id)
+            groups: dict[str, str] = {}
+            if "groups" in entry:
+                loaded_groups = _read_groups(entry.get("groups"))
+                if loaded_groups is None:
+                    # 有这条证明但读不懂：不能当成"没有历史"继续放行。
+                    self.broken[node_id] = "groups"
+                    continue
+                groups.update(loaded_groups)
             normalized: dict[str, object] = {
                 "origin": origin,
                 "keys": sorted(seen),
@@ -273,7 +312,14 @@ class CredentialBindings:
                 # v1 状态文件只存了"整组指纹"：保留它，用旧写入方的同一算法复核
                 # "同一原址 + 精确原组"；换主机一律按旧凭据处理（保守）。
                 normalized["opaque"] = True
-                normalized["group"] = str(entry.get("key_fingerprint") or "")
+                group = str(entry.get("key_fingerprint") or "")
+                normalized["group"] = group
+                if group:
+                    # 旧写入方的整组指纹本身就证明了「这组 Key 属于这个 origin」：
+                    # 把它记进 groups，好让后续合法轮换/写盘/重载都保留这条证据。
+                    groups.setdefault(group, origin)
+            if groups:
+                normalized["groups"] = groups
             self.entries[node_id] = normalized
 
     def _flush(self) -> bool:
@@ -302,6 +348,9 @@ class CredentialBindings:
             seen = entry.get("seen")
             if isinstance(seen, dict) and seen:
                 payload["seen"] = dict(seen)
+            groups = entry.get("groups")
+            if isinstance(groups, dict) and groups:
+                payload["groups"] = dict(groups)
             if entry.get("opaque"):
                 payload["opaque"] = True
                 group = str(entry.get("group") or "")
@@ -391,6 +440,14 @@ class CredentialBindings:
             # 没有可信记录：新安装、首次绘图、上次登记没写成、宿主面板直接改过地址
             # …… 都无从证明这把 Key 属于当前主机 ⇒ 拒绝，等显式保存登记。
             return False, REASON_UNREGISTERED
+        group = group_fingerprint(getattr(provider, "api_keys", ()))
+        groups = entry.get("groups") or {}
+        if group and group in groups:
+            # 这组 Key 曾被证明属于某个主机：只有原主机能用它，与"当前记录指向哪"
+            # 无关，也不因为后来在原址合法轮换过就失效（R8-F3）。
+            if groups.get(group) == origin:
+                return True, ""
+            return False, REASON_ORIGIN_CHANGED
         if entry.get("opaque"):
             if entry.get("origin") != origin:
                 return False, REASON_ORIGIN_CHANGED
@@ -422,6 +479,10 @@ class CredentialBindings:
         entry = self.entries.get(node_id)
         if entry is None:
             return False
+        group = group_fingerprint(api_keys)
+        groups = entry.get("groups") or {}
+        if group and group in groups:
+            return groups.get(group) != origin
         if entry.get("opaque"):
             return entry.get("origin") != origin
         seen = entry.get("seen") or {}
@@ -445,6 +506,13 @@ class CredentialBindings:
         entry = self.entries.get(node_id)
         if entry is None:
             return self._register_new(node_id, origin, digests)
+        group = group_fingerprint(api_keys)
+        groups = entry.get("groups") or {}
+        if group and group in groups:
+            if groups.get(group) == origin:
+                # 已能证明的原组：原址上本来就是可信的，不需要任何写入。
+                return True, ""
+            return False, REASON_ORIGIN_CHANGED
         if entry.get("opaque"):
             group = str(entry.get("group") or "")
             if group and group == group_fingerprint(api_keys):
@@ -453,7 +521,7 @@ class CredentialBindings:
                     return True, ""
                 # 同一组旧凭据被搬到别的主机：不构成"换了新凭据"，保持原绑定不动。
                 return False, REASON_ORIGIN_CHANGED
-            return self._adopt_keys(node_id, entry, origin, digests)
+            return self._adopt_keys(node_id, entry, origin, digests, api_keys)
         seen = entry.get("seen") or {}
         if any(seen.get(digest, origin) != origin for digest in digests):
             # 提交的 Key 里有以前绑定在别的主机上的：换域沿用旧凭据，不重新授权。
@@ -461,7 +529,7 @@ class CredentialBindings:
         if entry.get("origin") == origin and all(digest in seen for digest in digests):
             # 这次保存没有改变归属：一个字节都不写。
             return True, ""
-        return self._adopt_keys(node_id, entry, origin, digests)
+        return self._adopt_keys(node_id, entry, origin, digests, api_keys)
 
     def _register_new(self, node_id: str, origin: str, digests) -> tuple[bool, str]:
         """首次登记：写成功才算数（先落盘、再放行）。"""
@@ -473,12 +541,13 @@ class CredentialBindings:
         return False, REASON_UNPERSISTED
 
     def _adopt_keys(
-        self, node_id: str, entry: dict, origin: str, digests,
+        self, node_id: str, entry: dict, origin: str, digests, submitted_keys=(),
     ) -> tuple[bool, str]:
         """把这次保存的归属并入记录（新 Key / 新主机 / 旧组换新），要求写成功。"""
         previous = copy.deepcopy(entry)
         was_dirty = node_id in self._dirty
         seen = dict(entry.get("seen") or {})
+        groups = dict(entry.get("groups") or {})
         entry.pop("opaque", None)
         entry.pop("group", None)
         for digest in digests:
@@ -486,18 +555,40 @@ class CredentialBindings:
         entry["origin"] = origin
         entry["seen"] = seen
         entry["keys"] = sorted(seen)
+        submitted_group = group_fingerprint(submitted_keys)
+        if submitted_group:
+            # 用户在实际保存里明确提交过这一组：连同它落盘的 origin 一起记住。
+            groups[submitted_group] = origin
+        if groups:
+            entry["groups"] = groups
         self._dirty.add(node_id)
         if self._commit(node_id, previous, was_dirty=was_dirty):
             return True, ""
         return False, REASON_UNPERSISTED
 
-    def forget(self, node_id: str) -> None:
+    def forget(self, node_id: str) -> tuple[str, str]:
+        """删除一条节点绑定，返回 ``(状态, 原因码)``。
+
+        状态只有四种，调用方不得把「没抛异常」当成删除成功：
+
+        * ``FORGET_DELETED``：记录原本存在，且删除已落盘；
+        * ``FORGET_ABSENT``：记录原本就不存在，磁盘未发生删除；
+        * ``FORGET_UNPERSISTED``：删除写盘失败，内存记录已恢复，磁盘仍有该条；
+        * ``FORGET_UNREADABLE``：整个状态文件或该条记录不可判定，不尝试删除。
+
+        与 ``remember()`` 一样，只有 ``_commit`` 返回真才算数；删除失败必须让调用方
+        知道记录还在，不能用「没有异常」冒充已清除。
+        """
         node_id = str(node_id)
+        if self.load_error or node_id in self.broken:
+            return FORGET_UNREADABLE, REASON_UNREADABLE
         entry = self.entries.get(node_id)
         if entry is None:
-            return
+            return FORGET_ABSENT, ""
         was_dirty = node_id in self._dirty
         self.entries.pop(node_id, None)
         self._dirty.add(node_id)
         # 删除失败就恢复内存里的记录：磁盘上还有这条，内存不该假装它已经没了。
-        self._commit(node_id, copy.deepcopy(entry), was_dirty=was_dirty)
+        if self._commit(node_id, copy.deepcopy(entry), was_dirty=was_dirty):
+            return FORGET_DELETED, ""
+        return FORGET_UNPERSISTED, REASON_UNPERSISTED

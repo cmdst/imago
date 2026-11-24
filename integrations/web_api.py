@@ -876,6 +876,10 @@ class PageAPI:
 
         warnings: list[dict[str, Any]] = []
         saved: list[dict[str, Any]] | None = None
+        # v1.4.3（R8-F1）：登记意图必须对「只提交组设置」也可用。此前它定义在节点
+        # 分支内部，组单独保存时后续事务读不到这个局部名字，直接 500 而组值已落盘。
+        # 没有节点提交（或只有删除）时它就是空集合 ⇒ 不登记、不动绑定。
+        explicit_nodes: set[str] = set()
         known_types = _api_type_set()
         thinking_values = (
             {str(value) for value in getattr(core_params, "THINKING_VALUES", ())}
@@ -887,10 +891,9 @@ class PageAPI:
             saved = None
         else:
             updates: dict[str, dict[str, Any]] = {}
-            # v1.4.3（R7-F1b）：本次保存里**用户确实改过**的节点。只有它们才触发
-            # 归属登记；WebUI 每次都会带全部行（既有 Key 不回填），所以"未重填 Key、
-            # 地址没变"的行既不是新建也不是改动，不能拿它去登记或重新授权。
-            explicit_nodes: set[str] = set()
+            # v1.4.3（R7-F1b）：本次保存里**用户确实改过**的节点（见上方 explicit_nodes）。
+            # WebUI 每次都会带全部行（既有 Key 不回填），所以"未重填 Key、地址没变"
+            # 的行既不是新建也不是改动，不能拿它去登记或重新授权。
             new_ids: list[str] = []
             seen: set[str] = set()
             for index, item in enumerate(incoming if incoming is not _MISSING else []):
@@ -1424,6 +1427,18 @@ class PageAPI:
                 else:
                     self.plugin.raw_config[key] = value
 
+        def untouched_bindings() -> dict[str, Any]:
+            """前置事务失败时如实回报：归属登记一步都没执行。"""
+            return {
+                "state": "untouched",
+                "registered": [],
+                "forgotten": [],
+                "absent": [],
+                "unreadable": [],
+                "unpersisted": [],
+                "unforgotten": [],
+            }
+
         try:
             if saved is not None:
                 self.plugin.raw_config["providers"] = saved
@@ -1448,54 +1463,8 @@ class PageAPI:
                 rollback="ok" if rollback_ok else "failed",
                 detail=str(exc) or exc.__class__.__name__,
                 rollback_error=rollback_error or None,
+                bindings=untouched_bindings(),
             )
-
-        # v1.4.3（R7-F1b）：只有本次**显式改动过**的节点才登记归属，并且如实回报
-        # 登记是否落盘。普通保存（只改提示/其他组、整表原样提交）不再"顺带"把失败
-        # 提案或别人家的记录写进状态文件；写失败也不报告成保存成功。
-        bindings = getattr(self.plugin, "bindings", None)
-        if bindings is not None:
-            deleted_ids = {str(item) for item in declared_deleted}
-            saved_by_id = {
-                str(entry.get("id") or ""): entry
-                for entry in (saved if saved is not None else [])
-            }
-            remember = getattr(bindings, "remember", None)
-            for node_id in sorted(explicit_nodes - deleted_ids):
-                entry = saved_by_id.get(node_id)
-                if entry is None or not callable(remember):
-                    continue
-                if str(entry.get("api_type") or "") == "astrbot_native":
-                    # 原生节点的凭据由 AstrBot Provider 托管，插件不登记、也不拦。
-                    continue
-                try:
-                    outcome = remember(node_id, entry.get("base_url") or "", entry.get("api_keys") or ())
-                except Exception as exc:  # 绑定失败只影响该节点出站，配置已经落盘
-                    persisted, reason = False, type(exc).__name__
-                else:
-                    persisted, reason = (
-                        outcome if isinstance(outcome, tuple) and len(outcome) == 2 else (True, "")
-                    )
-                if not persisted:
-                    warnings.append(
-                        {
-                            "code": str(reason or "credential_binding_unpersisted"),
-                            "key": "api_keys",
-                            "node": node_id,
-                            "message": (
-                                f"节点「{node_id}」的凭据归属没能写入状态文件（{reason}）。"
-                                "在该问题解决前，插件不会用这个节点的凭据发送请求；"
-                                f"{_BINDING_FAILURE_HINTS.get(str(reason), _BINDING_FAILURE_HINTS_DEFAULT)}"
-                            ),
-                        }
-                    )
-            for node_id in deleted_ids:
-                forget = getattr(bindings, "forget", None)
-                if callable(forget):
-                    try:
-                        forget(node_id)
-                    except Exception:
-                        pass
 
         store_changed = (primary_present or clear_stored_primary) and primary != stored_before
         if store_changed:
@@ -1527,10 +1496,130 @@ class PageAPI:
                     store_restored=store_restored,
                     detail=str(exc) or exc.__class__.__name__,
                     rollback_error=(config_error or store_error) or None,
+                    bindings=untouched_bindings(),
                 )
 
+        # v1.4.3（R8-F2）：凭据归属是第三份持久化，必须排在配置与主节点**都成功**之后。
+        # 此前先写归属、再写主节点：主节点失败回滚配置后，归属却已经落盘，既让
+        # rollback=ok 与事实不符，也给本来没被确认的节点发了新的可信授权。现在任何
+        # 前置失败都在到达这里之前返回，归属一步未动（响应里 bindings.state=untouched）；
+        # 登记本身写失败只影响该节点出站（如实提示），不回滚已成功的配置，也不撤销
+        # 其它健康节点已经落盘的权利。
+        # v1.4.3（R7-F1b）：只有本次**显式改动过**的节点才登记归属（新建 / 重填 Key /
+        # 勾选清空 / 地址变化）；整表原样提交、只改其它组都不登记。
+        binding_report: dict[str, Any] = {
+            "state": "applied",
+            "registered": [],
+            "forgotten": [],
+            "absent": [],
+            "unreadable": [],
+            "unpersisted": [],
+            "unforgotten": [],
+        }
+        bindings = getattr(self.plugin, "bindings", None)
+        if bindings is not None:
+            deleted_ids = {str(item) for item in declared_deleted}
+            saved_by_id = {
+                str(entry.get("id") or ""): entry
+                for entry in (saved if saved is not None else [])
+            }
+            remember = getattr(bindings, "remember", None)
+            for node_id in sorted(explicit_nodes - deleted_ids):
+                entry = saved_by_id.get(node_id)
+                if entry is None or not callable(remember):
+                    continue
+                if str(entry.get("api_type") or "") == "astrbot_native":
+                    # 原生节点的凭据由 AstrBot Provider 托管，插件不登记、也不拦。
+                    continue
+                try:
+                    outcome = remember(
+                        node_id, entry.get("base_url") or "", entry.get("api_keys") or ()
+                    )
+                except Exception as exc:  # 绑定失败只影响该节点出站，配置已经落盘
+                    persisted, reason = False, type(exc).__name__
+                else:
+                    persisted, reason = (
+                        outcome if isinstance(outcome, tuple) and len(outcome) == 2 else (True, "")
+                    )
+                if persisted:
+                    binding_report["registered"].append(node_id)
+                    continue
+                binding_report["unpersisted"].append(node_id)
+                warnings.append(
+                    {
+                        "code": str(reason or "credential_binding_unpersisted"),
+                        "key": "api_keys",
+                        "node": node_id,
+                        "message": (
+                            f"节点「{node_id}」的凭据归属没能写入状态文件（{reason}）。"
+                            "在该问题解决前，插件不会用这个节点的凭据发送请求；"
+                            f"{_BINDING_FAILURE_HINTS.get(str(reason), _BINDING_FAILURE_HINTS_DEFAULT)}"
+                        ),
+                    }
+                )
+            forget = getattr(bindings, "forget", None)
+            if callable(forget):
+                for node_id in sorted(deleted_ids):
+                    try:
+                        outcome = forget(node_id)
+                    except Exception as exc:
+                        forget_status, forget_reason = "unpersisted", type(exc).__name__
+                    else:
+                        if isinstance(outcome, tuple) and len(outcome) == 2:
+                            forget_status = str(outcome[0] or "")
+                            forget_reason = str(outcome[1] or "")
+                        elif outcome is True:
+                            # 兼容旧实现：明确返回 True 才算删除成功。
+                            forget_status, forget_reason = "deleted", ""
+                        else:
+                            # None / False / 形状不对：不能把「没抛异常」当成删除成功。
+                            forget_status = "unpersisted"
+                            forget_reason = "credential_binding_unpersisted"
+                    if forget_status == "deleted":
+                        binding_report["forgotten"].append(node_id)
+                        continue
+                    if forget_status == "absent":
+                        # 本来就没有这条绑定，配置删除不需要清除任何东西。
+                        binding_report["absent"].append(node_id)
+                        continue
+                    if forget_status == "unreadable":
+                        binding_report["unreadable"].append(node_id)
+                        binding_report["unforgotten"].append(node_id)
+                        warnings.append(
+                            {
+                                "code": "credential_binding_unreadable",
+                                "key": "api_keys",
+                                "node": node_id,
+                                "message": (
+                                    f"节点「{node_id}」已从配置删除，但凭据绑定状态文件不可判定，"
+                                    "无法确认它的历史绑定是否已清除；记录按原字节保留，请按"
+                                    "「整个文件读不出来」的恢复路径处理，不要删文件当解封。"
+                                ),
+                            }
+                        )
+                        continue
+                    binding_report["unforgotten"].append(node_id)
+                    warnings.append(
+                        {
+                            "code": str(forget_reason or "credential_binding_unpersisted"),
+                            "key": "api_keys",
+                            "node": node_id,
+                            "message": (
+                                f"节点「{node_id}」已从配置删除，但凭据绑定记录没能从状态文件"
+                                "删除；记录仍保留，插件不会把它当成已清除。"
+                                f"{_BINDING_FAILURE_HINTS.get(str(forget_reason), _BINDING_FAILURE_HINTS_DEFAULT)}"
+                            ),
+                        }
+                    )
+
         snapshot = self._snapshot()
-        return _ok("节点配置已保存", data=snapshot, warnings=warnings, **snapshot)
+        return _ok(
+            "节点配置已保存",
+            data=snapshot,
+            warnings=warnings,
+            bindings=binding_report,
+            **snapshot,
+        )
 
     # ------------------------------------------------------------------ 额度
     async def quotas(self):

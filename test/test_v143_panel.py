@@ -184,9 +184,14 @@ class RawConfig(dict):
         super().__init__(copy.deepcopy(data))
         self.saved = 0
         self.fail = False
+        # R9：按次数注入失败，用来区分「只失败一次（补偿可成）」与「补偿也失败」。
+        self.fail_times = 0
 
     def save_config(self):
         if self.fail:
+            raise RuntimeError("disk full")
+        if self.fail_times > 0:
+            self.fail_times -= 1
             raise RuntimeError("disk full")
         self.saved += 1
 
@@ -1343,3 +1348,483 @@ def test_host_panel_save_requires_template_key_and_never_backfills_address():
     # 都是插件管理台（本仓库 pages/webui + integrations/web_api.py）的能力。
     assert switched.saved["providers"][0]["base_url"] == "https://api.openai.com/v1"
     assert switched.saved["providers"][0]["api_type"] == "gemini_official"
+
+
+# ------------------------------------ R9：保存事务与凭据归属的成功边界（R8-F1/F2）
+class RecordingBindings:
+    """只记录登记/清除意图的假绑定；可注入返回值或异常。"""
+
+    def __init__(
+        self, outcome=(True, ""), *, forget_error: bool = False,
+        forget_outcome=("deleted", ""),
+    ):
+        self.calls: list[tuple] = []
+        self.outcome = outcome
+        self.forget_error = forget_error
+        self.forget_outcome = forget_outcome
+
+    def remember(self, node_id, base_url, api_keys):
+        self.calls.append(("remember", node_id, base_url, tuple(api_keys)))
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+    def forget(self, node_id):
+        self.calls.append(("forget", node_id))
+        if self.forget_error:
+            raise RuntimeError("state dir read-only")
+        return self.forget_outcome
+
+    def origin_change_blocked(self, node_id, base_url, api_keys):  # noqa: ARG002
+        return False
+
+    def check(self, provider):  # noqa: ARG002
+        return True, ""
+
+
+class FlakyStore(Store):
+    """主节点存储：前 ``fail_times`` 次写入失败，用来区分失败与补偿失败。"""
+
+    def __init__(self, primary="main", *, fail_times: int = 0):
+        super().__init__(primary)
+        self.fail_times = fail_times
+        self.attempts = 0
+
+    def set_primary_provider_id(self, value):
+        self.attempts += 1
+        if self.fail_times > 0:
+            self.fail_times -= 1
+            raise RuntimeError("primary store unavailable")
+        super().set_primary_provider_id(value)
+
+
+def _plugin(raw, bindings=None, *, primary="main", store=None):
+    plugin = Plugin(raw, primary)
+    if bindings is not None:
+        plugin.bindings = bindings
+    if store is not None:
+        plugin.store = store
+    return plugin
+
+
+def _two_nodes() -> dict:
+    data = base_config()
+    data["providers"] = [
+        node(),
+        node(id="alt", base_url="https://alt.invalid/v1", api_keys=["sk-alt"]),
+    ]
+    return data
+
+
+def test_group_only_save_succeeds_and_never_touches_bindings():
+    """R8-F1：只提交降级组（不带节点行）必须 200 且落地，不能 500 却已写盘。"""
+    raw = RawConfig(base_config())
+    bindings = RecordingBindings()
+    app = build_app(raw, _plugin(raw, bindings))
+
+    status, body = save(app, {"reference_fallback": {"enable": True, "max_retries_per_node": 2}})
+
+    assert status == 200
+    assert body["ok"] is True
+    assert "explicit_nodes" not in json.dumps(body, ensure_ascii=False)
+    assert raw["reference_fallback_config"]["enable"] is True
+    assert raw["reference_fallback_config"]["max_retries_per_node"] == 2
+    assert raw.saved == 1
+    assert bindings.calls == []
+    assert body["bindings"]["state"] == "applied"
+    assert body["bindings"]["registered"] == []
+    assert body["bindings"]["forgotten"] == []
+    # 组值确实读得回来（不是「报错但写了」也不是「报成功但没写」）。
+    assert snapshot(app)["reference_fallback"]["enable"] is True
+
+
+def test_group_only_save_with_every_group_keeps_nodes_untouched():
+    """三组各自单独提交都成功；节点行与绑定一律不参与。"""
+    raw = RawConfig(base_config())
+    bindings = RecordingBindings()
+    app = build_app(raw, _plugin(raw, bindings))
+
+    for payload in (
+        {"reference_fallback": {"enable": False, "caption_prompt": "只描述画面"}},
+        {"reference_compress": {"target_mb": 0.0625}},
+        {"baidu": {"enable_enhance": False, "max_image_mb": 7}},
+    ):
+        status, body = save(app, payload)
+        assert status == 200, body
+        assert body["ok"] is True
+    assert raw.saved == 3
+    assert bindings.calls == []
+
+
+def test_unchanged_full_table_registers_and_forgets_nothing():
+    raw = RawConfig(base_config())
+    bindings = RecordingBindings()
+    app = build_app(raw, _plugin(raw, bindings))
+
+    status, body = save(app, {"providers": [node_keep_keys()]})
+
+    assert status == 200
+    assert bindings.calls == []
+    assert body["bindings"]["registered"] == []
+    assert body["bindings"]["unpersisted"] == []
+
+
+def test_masked_placeholder_row_is_not_a_registration_intent():
+    raw = RawConfig(base_config())
+    bindings = RecordingBindings()
+    app = build_app(raw, _plugin(raw, bindings))
+
+    status, body = save(app, {"providers": [node(api_keys=[MASKED_SECRET])]})
+
+    assert status == 200
+    assert raw["providers"][0]["api_keys"] == ["sk-main"]
+    assert bindings.calls == []
+    assert body["bindings"]["registered"] == []
+
+
+def test_explicit_reentry_registers_after_config_persist():
+    raw = RawConfig(base_config())
+    bindings = RecordingBindings()
+    app = build_app(raw, _plugin(raw, bindings))
+
+    status, body = save(
+        app,
+        {"providers": [node(api_keys=["sk-new"])], "primary_provider_id": "main"},
+    )
+
+    assert status == 200
+    assert bindings.calls == [("remember", "main", "https://api.invalid/v1", ("sk-new",))]
+    assert body["bindings"]["registered"] == ["main"]
+    assert body["bindings"]["unpersisted"] == []
+    assert raw["providers"][0]["api_keys"] == ["sk-new"]
+    assert raw.saved == 1  # 登记不额外触发一次配置写
+
+
+def test_primary_store_failure_runs_no_binding_side_effect_and_reports_rollback():
+    """R8-F2：主节点存储失败时归属一步未动，rollback=ok 与事实一致。"""
+    raw = RawConfig(_two_nodes())
+    bindings = RecordingBindings()
+    store = FlakyStore("main", fail_times=1)
+    app = build_app(raw, _plugin(raw, bindings, store=store))
+
+    status, body = save(
+        app,
+        {
+            "providers": [
+                node(api_keys=["sk-new"]),
+                node(id="alt", base_url="https://alt.invalid/v1"),
+            ],
+            "primary_provider_id": "alt",
+        },
+    )
+
+    assert status == 500
+    error = body["error"]
+    assert error["code"] == "primary_store_failed"
+    assert error["rollback"] == "ok"
+    assert error["config_restored"] is True
+    assert error["store_restored"] is True
+    assert error["bindings"]["state"] == "untouched"
+    assert error["bindings"]["registered"] == []
+    assert bindings.calls == []  # 关键：没有「先写归属，再回滚配置」
+    assert store.primary == "main"
+    assert raw["providers"][0]["api_keys"] == ["sk-main"]  # 内存回到保存前
+    assert raw.saved == 2  # 首次写 + 补偿写
+
+
+def test_primary_store_compensation_failure_is_reported_honestly():
+    raw = RawConfig(_two_nodes())
+    bindings = RecordingBindings()
+    store = FlakyStore("main", fail_times=2)
+    app = build_app(raw, _plugin(raw, bindings, store=store))
+
+    status, body = save(
+        app,
+        {
+            "providers": [
+                node(api_keys=["sk-new"]),
+                node(id="alt", base_url="https://alt.invalid/v1"),
+            ],
+            "primary_provider_id": "alt",
+        },
+    )
+
+    assert status == 500
+    error = body["error"]
+    assert error["code"] == "primary_store_failed"
+    assert error["rollback"] == "failed"
+    assert error["config_restored"] is True
+    assert error["store_restored"] is False
+    assert error["rollback_error"]
+    assert error["bindings"]["state"] == "untouched"
+    assert bindings.calls == []
+    assert raw["providers"][0]["api_keys"] == ["sk-main"]
+
+
+def test_config_write_failure_registers_nothing_and_rolls_back():
+    raw = RawConfig(base_config())
+    raw.fail_times = 1  # 首次失败、补偿成功
+    bindings = RecordingBindings()
+    app = build_app(raw, _plugin(raw, bindings))
+
+    status, body = save(app, {"providers": [node(api_keys=["sk-new"])]})
+
+    assert status == 500
+    error = body["error"]
+    assert error["code"] == "config_write_failed"
+    assert error["rollback"] == "ok"
+    assert error["bindings"]["state"] == "untouched"
+    assert bindings.calls == []
+    assert raw["providers"][0]["api_keys"] == ["sk-main"]
+    assert raw.saved == 1  # 只有补偿那次真的写成功
+
+
+def test_config_write_failure_with_failed_compensation_reports_failed():
+    raw = RawConfig(base_config())
+    raw.fail_times = 2
+    bindings = RecordingBindings()
+    app = build_app(raw, _plugin(raw, bindings))
+
+    status, body = save(app, {"providers": [node(api_keys=["sk-new"])]})
+
+    assert status == 500
+    error = body["error"]
+    assert error["code"] == "config_write_failed"
+    assert error["rollback"] == "failed"
+    assert error["rollback_error"]
+    assert error["bindings"]["state"] == "untouched"
+    assert bindings.calls == []
+    assert raw.saved == 0
+
+
+def test_binding_failure_after_successful_save_is_reported_without_rollback():
+    raw = RawConfig(base_config())
+    bindings = RecordingBindings(outcome=(False, "credential_binding_unpersisted"))
+    app = build_app(raw, _plugin(raw, bindings))
+
+    status, body = save(app, {"providers": [node(api_keys=["sk-new"])]})
+
+    assert status == 200  # 配置本身已成功，不因归属写失败而回滚
+    assert raw["providers"][0]["api_keys"] == ["sk-new"]
+    assert body["bindings"]["registered"] == []
+    assert body["bindings"]["unpersisted"] == ["main"]
+    # 只尝试登记，绝不因为一个节点写不进就把别的节点清除（也没撤销既有健康节点）
+    assert [call[0] for call in bindings.calls] == ["remember"]
+    assert body["bindings"]["forgotten"] == []
+    assert body["bindings"]["unforgotten"] == []
+    warning = warnings_of(body, "credential_binding_unpersisted")
+    assert warning and warning[0]["node"] == "main"
+    assert "不会用这个节点的凭据发送请求" in warning[0]["message"]
+    assert raw.saved == 1
+
+
+def test_binding_exception_after_successful_save_is_reported_without_rollback():
+    raw = RawConfig(base_config())
+    bindings = RecordingBindings(outcome=RuntimeError("state dir read-only"))
+    app = build_app(raw, _plugin(raw, bindings))
+
+    status, body = save(app, {"providers": [node(api_keys=["sk-new"])]})
+
+    assert status == 200
+    assert body["bindings"]["unpersisted"] == ["main"]
+    assert body["bindings"]["registered"] == []
+    warning = warnings_of(body, "RuntimeError")
+    assert warning and warning[0]["node"] == "main"
+    assert raw["providers"][0]["api_keys"] == ["sk-new"]
+
+
+def test_deleted_node_is_forgotten_only_after_success():
+    raw = RawConfig(base_config())
+    bindings = RecordingBindings()
+    app = build_app(raw, _plugin(raw, bindings))
+
+    status, body = save(
+        app, {"providers": [], "deleted_provider_ids": ["main"], "primary_provider_id": ""}
+    )
+
+    assert status == 200
+    assert bindings.calls == [("forget", "main")]
+    assert body["bindings"]["forgotten"] == ["main"]
+    assert raw["providers"] == []
+    assert raw.saved == 1
+
+
+def test_delete_node_without_binding_record_reports_absent():
+    """删除节点时本来就没有绑定记录：不能报成 forgotten，也不能报失败。"""
+    raw = RawConfig(base_config())
+    bindings = RecordingBindings(forget_outcome=("absent", ""))
+    app = build_app(raw, _plugin(raw, bindings))
+
+    status, body = save(
+        app, {"providers": [], "deleted_provider_ids": ["main"], "primary_provider_id": ""}
+    )
+
+    assert status == 200
+    assert body["bindings"]["forgotten"] == []
+    assert body["bindings"]["absent"] == ["main"]
+    assert body["bindings"]["unforgotten"] == []
+    assert body["bindings"]["unreadable"] == []
+    assert body["bindings"].get("state") == "applied"
+
+
+def test_unreadable_binding_delete_is_reported_and_record_is_kept():
+    """状态不可判定时不能声称已删除；必须单列 unreadable，并保留恢复路径。"""
+    raw = RawConfig(base_config())
+    bindings = RecordingBindings(
+        forget_outcome=("unreadable", "credential_binding_unreadable")
+    )
+    app = build_app(raw, _plugin(raw, bindings))
+
+    status, body = save(
+        app, {"providers": [], "deleted_provider_ids": ["main"], "primary_provider_id": ""}
+    )
+
+    assert status == 200
+    assert body["bindings"]["forgotten"] == []
+    assert body["bindings"]["unreadable"] == ["main"]
+    assert body["bindings"]["unforgotten"] == ["main"]
+    warning = warnings_of(body, "credential_binding_unreadable")
+    assert warning and warning[0]["node"] == "main"
+    assert "不要删文件当解封" in warning[0]["message"]
+
+
+def test_forget_without_a_truthy_result_is_not_reported_as_deleted():
+    """旧实现返回 None 时也必须按未清除处理，不能靠「没抛异常」冒充成功。"""
+    raw = RawConfig(base_config())
+
+    class NoneForget(RecordingBindings):
+        def forget(self, node_id):
+            self.calls.append(("forget", node_id))
+            return None
+
+    bindings = NoneForget()
+    app = build_app(raw, _plugin(raw, bindings))
+
+    status, body = save(
+        app, {"providers": [], "deleted_provider_ids": ["main"], "primary_provider_id": ""}
+    )
+
+    assert status == 200
+    assert body["bindings"]["forgotten"] == []
+    assert body["bindings"]["unforgotten"] == ["main"]
+    assert warnings_of(body, "credential_binding_unpersisted")
+
+
+def test_delete_with_failing_primary_store_keeps_the_binding_record():
+    raw = RawConfig(base_config())
+    bindings = RecordingBindings()
+    store = FlakyStore("main", fail_times=1)
+    app = build_app(raw, _plugin(raw, bindings, store=store))
+
+    status, body = save(
+        app, {"providers": [], "deleted_provider_ids": ["main"], "primary_provider_id": ""}
+    )
+
+    assert status == 500
+    assert body["error"]["code"] == "primary_store_failed"
+    assert body["error"]["rollback"] == "ok"
+    assert body["error"]["bindings"]["state"] == "untouched"
+    assert bindings.calls == []  # 清除同样受成功边界保护
+    assert store.primary == "main"
+    assert [item["id"] for item in raw["providers"]] == ["main"]
+
+
+def test_forget_failure_is_reported_but_config_is_kept():
+    raw = RawConfig(base_config())
+    bindings = RecordingBindings(forget_error=True)
+    app = build_app(raw, _plugin(raw, bindings))
+
+    status, body = save(
+        app, {"providers": [], "deleted_provider_ids": ["main"], "primary_provider_id": ""}
+    )
+
+    assert status == 200
+    assert bindings.calls == [("forget", "main")]
+    assert body["bindings"]["forgotten"] == []
+    assert body["bindings"]["unforgotten"] == ["main"]
+    assert raw["providers"] == []
+
+
+# ---------------- R9：用真实绑定实现证明「前置失败不留下任何归属」
+def _provider_stub(node_id: str, base_url: str, keys) -> object:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id=node_id,
+        api_type="openai_image",
+        base_url=base_url,
+        api_keys=tuple(keys),
+        astrbot_provider_id="",
+    )
+
+
+def test_failed_primary_store_leaves_no_state_file_and_no_authorization(tmp_path):
+    """R8-F2：主节点失败回滚后，绑定文件连「不存在」这件事都不能变。"""
+    from imago_fusion.core.credential_binding import (
+        REASON_UNREGISTERED,
+        CredentialBindings,
+    )
+
+    data_dir = tmp_path / "imago_fusion"
+    data_dir.mkdir(parents=True)
+    bindings = CredentialBindings(data_dir)
+    state_file = data_dir / "node_credentials.json"
+    assert not state_file.exists()
+
+    raw = RawConfig(_two_nodes())
+    store = FlakyStore("main", fail_times=1)
+    app = build_app(raw, _plugin(raw, bindings, store=store))
+
+    status, body = save(
+        app,
+        {
+            "providers": [
+                node(api_keys=["sk-new"]),
+                node(id="alt", base_url="https://alt.invalid/v1"),
+            ],
+            "primary_provider_id": "alt",
+        },
+    )
+
+    assert status == 500
+    assert body["error"]["code"] == "primary_store_failed"
+    assert body["error"]["rollback"] == "ok"
+    assert body["error"]["bindings"]["state"] == "untouched"
+    # 文件的不存在性不变（没有新建、没有临时文件残留）
+    assert not state_file.exists()
+    assert list(data_dir.iterdir()) == []
+    # 内存里也没有新增授权：新 Key 与旧 Key 都还是「未登记」
+    assert bindings.entries == {}
+    allowed, reason = bindings.check(_provider_stub("main", "https://api.invalid/v1", ["sk-new"]))
+    assert allowed is False
+    assert reason == REASON_UNREGISTERED
+
+
+def test_failed_delete_keeps_the_existing_state_file_byte_identical(tmp_path):
+    """R8-F2：删除节点的前置失败不能让已有绑定记录被清掉或改写。"""
+    from imago_fusion.core.credential_binding import CredentialBindings
+
+    data_dir = tmp_path / "imago_fusion"
+    data_dir.mkdir(parents=True)
+    bindings = CredentialBindings(data_dir)
+    # 先做一次成功登记（模拟历史里已经确认过的节点）
+    assert bindings.remember("main", "https://api.invalid/v1", ["sk-main"])[0] is True
+    state_file = data_dir / "node_credentials.json"
+    before = state_file.read_bytes()
+    assert before
+
+    raw = RawConfig(base_config())
+    store = FlakyStore("main", fail_times=1)
+    app = build_app(raw, _plugin(raw, bindings, store=store))
+
+    status, body = save(
+        app, {"providers": [], "deleted_provider_ids": ["main"], "primary_provider_id": ""}
+    )
+
+    assert status == 500
+    assert body["error"]["code"] == "primary_store_failed"
+    assert body["error"]["bindings"]["state"] == "untouched"
+    # 记录原样保留：既没被 forget 掉，也没被重新序列化
+    assert state_file.read_bytes() == before
+    assert "main" in bindings.entries
+    assert [item["id"] for item in raw["providers"]] == ["main"]

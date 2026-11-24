@@ -30,6 +30,10 @@ from imago_fusion.core import credential_binding as credential_binding_module
 from imago_fusion.core.credential_binding import (
     BINDING_FILE,
     BINDING_VERSION,
+    FORGET_ABSENT,
+    FORGET_DELETED,
+    FORGET_UNPERSISTED,
+    FORGET_UNREADABLE,
     REASON_ORIGIN_CHANGED,
     REASON_UNPERSISTED,
     REASON_UNREADABLE,
@@ -378,6 +382,74 @@ class LegacyStateTests(unittest.TestCase):
         )
 
 
+    # -- R9（R8-F3）：v1 整组证明不能因合法轮换/正常写盘而丢失 ------------------
+    def test_v1_group_stays_pinned_after_a_same_origin_rotation(self):
+        """一次成功的同址明示轮换：新组可用，历史精确整组仍绑在它自己的原归属。"""
+        write_legacy_v1(self.root, {"node_a": (HOST_A, KEYS_OLD)})
+        fingerprint = legacy_v1_fingerprint(KEYS_OLD)
+        bindings = CredentialBindings(self.root)
+        self.assertEqual(bindings.remember("node_a", HOST_A, KEYS_NEW), (True, ""))
+        state = self.state()
+        self.assertEqual(state["version"], BINDING_VERSION)
+        # 原组与原归属的关系被留在文件里，而不是随往后的正常写盘消失。
+        self.assertEqual(state["nodes"]["node_a"]["groups"][fingerprint], origin_of(HOST_A))
+        # 重新实例化（真实重载）后：新组可用，旧精确整组仍只在原归属可用。
+        self.assertEqual(bindings_check(self.root, api_keys=KEYS_NEW), (True, ""))
+        self.assertEqual(bindings_check(self.root, api_keys=KEYS_OLD), (True, ""))
+        self.assertEqual(
+            bindings_check(self.root, base_url=HOST_B, api_keys=KEYS_OLD),
+            (False, REASON_ORIGIN_CHANGED),
+        )
+        # 保存镜像与显式登记都按同一保守判据：旧组去别的主机不产生新许可。
+        self.assertTrue(
+            CredentialBindings(self.root).origin_change_blocked("node_a", HOST_C, KEYS_OLD),
+        )
+        before = self.raw()
+        self.assertEqual(
+            CredentialBindings(self.root).remember("node_a", HOST_B, KEYS_OLD),
+            (False, REASON_ORIGIN_CHANGED),
+        )
+        self.assertEqual(self.raw(), before)
+
+    def test_historical_group_survives_reload_and_second_rotation(self):
+        write_legacy_v1(self.root, {"node_a": (HOST_A, KEYS_OLD)})
+        fingerprint = legacy_v1_fingerprint(KEYS_OLD)
+        self.assertEqual(
+            CredentialBindings(self.root).remember("node_a", HOST_A, KEYS_NEW), (True, ""),
+        )
+        # 第二次同址轮换（另一次正常写盘）：历史证明仍在，且逐把归属不被改写。
+        self.assertEqual(
+            CredentialBindings(self.root).remember("node_a", HOST_A, KEYS_OTHER), (True, ""),
+        )
+        entry = self.state()["nodes"]["node_a"]
+        self.assertEqual(entry["groups"][fingerprint], origin_of(HOST_A))
+        self.assertEqual(
+            bindings_check(self.root, api_keys=KEYS_OTHER), (True, ""),
+        )
+        self.assertEqual(bindings_check(self.root, api_keys=KEYS_OLD), (True, ""))
+        self.assertEqual(
+            bindings_check(self.root, base_url=HOST_B, api_keys=KEYS_OLD),
+            (False, REASON_ORIGIN_CHANGED),
+        )
+
+    def test_group_proof_is_not_lost_by_unrelated_writes(self):
+        """别的节点登记/轮换写盘，不许把这条历史证明顺手丢掉。"""
+        write_legacy_v1(self.root, {"node_a": (HOST_A, KEYS_OLD)})
+        fingerprint = legacy_v1_fingerprint(KEYS_OLD)
+        bindings = CredentialBindings(self.root)
+        self.assertEqual(bindings.remember("node_b", HOST_B, KEYS_OTHER), (True, ""))
+        # node_a 仍是尚未使用的 v1 原对象（原样保留），可证的原组照旧可用。
+        self.assertEqual(self.state()["nodes"]["node_a"]["key_fingerprint"], fingerprint)
+        self.assertEqual(bindings_check(self.root), (True, ""))
+        # 之后真正轮换 node_a，历史证明照样落盘。
+        self.assertEqual(
+            CredentialBindings(self.root).remember("node_a", HOST_A, KEYS_NEW), (True, ""),
+        )
+        self.assertEqual(
+            self.state()["nodes"]["node_a"]["groups"][fingerprint], origin_of(HOST_A),
+        )
+
+
 class BrokenStateTests(unittest.TestCase):
     """已存在但不可判定的记录：只停这一条，按字节保留，绝不重写。"""
 
@@ -465,6 +537,60 @@ class BrokenStateTests(unittest.TestCase):
         self.assertEqual(bindings.check(_provider()), (False, REASON_UNREGISTERED))
         self.assertEqual(bindings.remember("node_a", HOST_A, KEYS_OLD), (True, ""))
         self.assertEqual(bindings_check(self.root), (True, ""))
+
+
+class ForgetTests(unittest.TestCase):
+    """删除回执：删掉了、本来没有、删失败、不可判定必须分开。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_deleted_record_is_really_removed_from_disk(self):
+        bindings = CredentialBindings(self.root)
+        self.assertEqual(bindings.remember("node_a", HOST_A, KEYS_OLD), (True, ""))
+        self.assertEqual(bindings.forget("node_a"), (FORGET_DELETED, ""))
+        reloaded = CredentialBindings(self.root)
+        self.assertNotIn("node_a", reloaded.entries)
+        self.assertEqual(reloaded.check(_provider()), (False, REASON_UNREGISTERED))
+        # 删除也是持久化：文件里不能还留着能出站的记录。
+        state = json.loads((self.root / BINDING_FILE).read_text(encoding="utf-8"))
+        self.assertNotIn("node_a", state.get("nodes", {}))
+
+    def test_absent_record_is_not_reported_as_deleted_or_failed(self):
+        bindings = CredentialBindings(self.root)
+        self.assertEqual(bindings.forget("never_registered"), (FORGET_ABSENT, ""))
+        self.assertFalse((self.root / BINDING_FILE).exists())
+
+    def test_failed_delete_keeps_the_record_usable(self):
+        bindings = CredentialBindings(self.root)
+        self.assertEqual(bindings.remember("node_a", HOST_A, KEYS_OLD), (True, ""))
+        with write_failure():
+            self.assertEqual(
+                bindings.forget("node_a"), (FORGET_UNPERSISTED, REASON_UNPERSISTED),
+            )
+        # 内存恢复，磁盘上的记录也还在：下一次出站仍能通过原绑定。
+        self.assertIn("node_a", bindings.entries)
+        self.assertEqual(bindings_check(self.root), (True, ""))
+
+    def test_unreadable_state_cannot_claim_a_delete(self):
+        (self.root / BINDING_FILE).write_text("{not json", encoding="utf-8")
+        before = (self.root / BINDING_FILE).read_bytes()
+        bindings = CredentialBindings(self.root)
+        self.assertEqual(bindings.forget("node_a"), (FORGET_UNREADABLE, REASON_UNREADABLE))
+        self.assertEqual((self.root / BINDING_FILE).read_bytes(), before)
+
+    def test_broken_entry_is_isolated_as_unreadable(self):
+        state = {
+            "version": 3,
+            "nodes": {"node_a": {"origin": "", "keys": list(key_digests(KEYS_OLD))}},
+        }
+        (self.root / BINDING_FILE).write_text(json.dumps(state), encoding="utf-8")
+        before = (self.root / BINDING_FILE).read_bytes()
+        bindings = CredentialBindings(self.root)
+        self.assertEqual(bindings.forget("node_a"), (FORGET_UNREADABLE, REASON_UNREADABLE))
+        self.assertEqual((self.root / BINDING_FILE).read_bytes(), before)
 
 
 class RegistrationTests(unittest.TestCase):
@@ -684,6 +810,24 @@ class SchedulerGateTests(unittest.IsolatedAsyncioTestCase):
         scheduler = self._scheduler(_runtime([provider]), CredentialBindings(self.root))
         await scheduler.invoke(provider, GenerationRequest("画面需求"))
         self.assertEqual(len(_Adapter.calls), 1)
+
+    async def test_rotated_v1_group_cannot_reach_another_origin(self):
+        """轮换过之后，旧整组在别的主机仍然出站 0 次（调度与探针两条路径）。"""
+        write_legacy_v1(self.root, {"node_a": (HOST_A, KEYS_OLD)})
+        bindings = CredentialBindings(self.root)
+        self.assertEqual(bindings.remember("node_a", HOST_A, KEYS_NEW), (True, ""))
+        rotated = _provider(api_keys=KEYS_NEW)
+        scheduler = self._scheduler(_runtime([rotated]), bindings)
+        await scheduler.invoke(rotated, GenerationRequest("画面需求"))
+        self.assertEqual(len(_Adapter.calls), 1)
+        moved_old = _provider(base_url=HOST_B, api_keys=KEYS_OLD)
+        with self.assertRaises(ProviderError) as caught:
+            await scheduler.invoke(moved_old, GenerationRequest("画面需求"))
+        self.assertEqual(caught.exception.code, REASON_ORIGIN_CHANGED)
+        self.assertEqual(len(_Adapter.calls), 1)
+        # 原址上的旧整组仍可用（历史证明未被轮换抹掉）。
+        await scheduler.invoke(_provider(api_keys=KEYS_OLD), GenerationRequest("画面需求"))
+        self.assertEqual(len(_Adapter.calls), 2)
 
     async def test_v1_new_group_after_failed_write_blocks_both_paths(self):
         write_legacy_v1(self.root, {"node_a": (HOST_A, KEYS_OLD)})
