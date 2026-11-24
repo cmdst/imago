@@ -14,6 +14,22 @@ from ..core.errors import DuplicateImage
 from ..core.models import DEFAULT_FALLBACK_CAPTION_PROMPT
 from ..core.provider_defaults import PROVIDER_TYPE_DEFAULTS, provider_type_defaults
 
+# v1.4.3（R7-F1b）：保存响应要如实说明"归属没落盘"的恢复路径（不含任何 Key 信息）。
+_BINDING_FAILURE_HINTS_DEFAULT = (
+    "请到插件管理台重新保存该节点；若仍失败，检查 plugin_data/imago_fusion 是否可写。"
+)
+_BINDING_FAILURE_HINTS = {
+    "credential_binding_unpersisted": (
+        "多数是插件数据目录不可写（磁盘满、权限、只读挂载）；恢复后重新保存该节点即可。"
+    ),
+    "credential_binding_unreadable": (
+        "插件读不出既有的绑定状态文件；请恢复 node_credentials.json 的备份，或人工核对后重新保存。"
+    ),
+    "credential_origin_changed": (
+        "这次提交仍带着该节点在旧主机上用过的旧凭据；换主机必须填写新主机的 Key，或先勾选清空密钥。"
+    ),
+}
+
 try:  # 共享形状源（后端独占实现）；旧库上导入失败时降级为只读空目录。
     from ..core import params as core_params
 except ImportError:  # pragma: no cover - 仅在未同步 v1.4.3 core 时触发
@@ -871,6 +887,10 @@ class PageAPI:
             saved = None
         else:
             updates: dict[str, dict[str, Any]] = {}
+            # v1.4.3（R7-F1b）：本次保存里**用户确实改过**的节点。只有它们才触发
+            # 归属登记；WebUI 每次都会带全部行（既有 Key 不回填），所以"未重填 Key、
+            # 地址没变"的行既不是新建也不是改动，不能拿它去登记或重新授权。
+            explicit_nodes: set[str] = set()
             new_ids: list[str] = []
             seen: set[str] = set()
             for index, item in enumerate(incoming if incoming is not _MISSING else []):
@@ -1243,6 +1263,16 @@ class PageAPI:
                         f"节点「{provider_id}」的思考档位会保存但不会发送（{api_type} 没有思考字段）；切换接口后仍保留。",
                     )
 
+                # v1.4.3（R7-F1b）：显式登记意图 = 新建 / 重填了 Key / 勾了清空 /
+                # 地址变了。只保存无关组、只改模型或提示，都不算。
+                if (
+                    is_new
+                    or clear_keys
+                    or bool(submitted_keys)
+                    or _origin(str(old.get("base_url", "")).strip()) != _origin(base_url)
+                ):
+                    explicit_nodes.add(provider_id)
+
                 updates[provider_id] = entry
                 seen.add(provider_id)
                 if is_new and provider_id not in new_ids:
@@ -1417,22 +1447,45 @@ class PageAPI:
                 rollback_error=rollback_error or None,
             )
 
-        # v1.4.3（T8-F2）：插件页保存成功后，把"节点 → 目标主机 + Key 指纹"重新
-        # 登记一次。这样即使之后宿主管理页只改地址（绕过本接口），运行时也能在
-        # 真正发请求前发现"主机变了、Key 没换"。只登记不存在的键，绝不回显 Key。
+        # v1.4.3（R7-F1b）：只有本次**显式改动过**的节点才登记归属，并且如实回报
+        # 登记是否落盘。普通保存（只改提示/其他组、整表原样提交）不再"顺带"把失败
+        # 提案或别人家的记录写进状态文件；写失败也不报告成保存成功。
         bindings = getattr(self.plugin, "bindings", None)
         if bindings is not None:
             deleted_ids = {str(item) for item in declared_deleted}
-            for entry in (saved if saved is not None else list(old_by_id.values())):
-                node_id = str(entry.get("id") or "")
-                if not node_id or node_id in deleted_ids:
+            saved_by_id = {
+                str(entry.get("id") or ""): entry
+                for entry in (saved if saved is not None else [])
+            }
+            remember = getattr(bindings, "remember", None)
+            for node_id in sorted(explicit_nodes - deleted_ids):
+                entry = saved_by_id.get(node_id)
+                if entry is None or not callable(remember):
                     continue
-                remember = getattr(bindings, "remember", None)
-                if callable(remember):
-                    try:
-                        remember(node_id, entry.get("base_url") or "", entry.get("api_keys") or ())
-                    except Exception:
-                        pass
+                if str(entry.get("api_type") or "") == "astrbot_native":
+                    # 原生节点的凭据由 AstrBot Provider 托管，插件不登记、也不拦。
+                    continue
+                try:
+                    outcome = remember(node_id, entry.get("base_url") or "", entry.get("api_keys") or ())
+                except Exception as exc:  # 绑定失败只影响该节点出站，配置已经落盘
+                    persisted, reason = False, type(exc).__name__
+                else:
+                    persisted, reason = (
+                        outcome if isinstance(outcome, tuple) and len(outcome) == 2 else (True, "")
+                    )
+                if not persisted:
+                    warnings.append(
+                        {
+                            "code": str(reason or "credential_binding_unpersisted"),
+                            "key": "api_keys",
+                            "node": node_id,
+                            "message": (
+                                f"节点「{node_id}」的凭据归属没能写入状态文件（{reason}）。"
+                                "在该问题解决前，插件不会用这个节点的凭据发送请求；"
+                                f"{_BINDING_FAILURE_HINTS.get(str(reason), _BINDING_FAILURE_HINTS_DEFAULT)}"
+                            ),
+                        }
+                    )
             for node_id in deleted_ids:
                 forget = getattr(bindings, "forget", None)
                 if callable(forget):

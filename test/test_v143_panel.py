@@ -26,6 +26,7 @@ import base64
 import copy
 import json
 from pathlib import Path
+from unittest import mock
 
 import pytest
 from quart import Quart
@@ -674,9 +675,7 @@ def test_cross_host_save_with_reused_old_key_is_rejected(tmp_path):
     raw = RawConfig(base_config())
     plugin = Plugin(raw)
     plugin.bindings = CredentialBindings(tmp_path)
-    plugin.bindings.bind_configured(
-        [ProviderConfig("main", "openai_image", "https://api.invalid/v1", ("sk-main",))]
-    )
+    assert plugin.bindings.remember("main", "https://api.invalid/v1", ("sk-main",)) == (True, "")
     app = build_app(raw, plugin)
 
     # ① 多 Key 换序、仍是旧凭据：整单拒绝，配置一字未动。
@@ -710,6 +709,98 @@ def test_cross_host_save_with_reused_old_key_is_rejected(tmp_path):
     )
     assert status == 200
     assert plugin.bindings.entries["main"]["origin"] == "https://other.invalid:443"
+
+
+def test_unchanged_node_rows_never_register_or_activate_anything(tmp_path):
+    """R7-F1b：页面上只改了别的东西（节点行逐字段未变）不得登记、也不得激活旧提案。"""
+    from imago_fusion.core import credential_binding as binding_module
+    from imago_fusion.core.credential_binding import (
+        BINDING_FILE,
+        REASON_ORIGIN_CHANGED,
+        REASON_UNPERSISTED,
+        REASON_UNREGISTERED,
+        CredentialBindings,
+    )
+
+    raw = RawConfig(base_config())
+    plugin = Plugin(raw)
+    plugin.bindings = CredentialBindings(tmp_path)
+    app = build_app(raw, plugin)
+
+    # ① 未登记的节点：整表原样保存一次也不会被当成"首次登记"。
+    status, body = save(app, {"providers": [node_keep_keys()]})
+    assert status == 200
+    assert not warnings_of(body, REASON_UNREGISTERED)
+    assert not (tmp_path / BINDING_FILE).exists()
+
+    # ② 已有可信绑定后，提交新址+新 Key 但写盘失败：如实报告，不静默吞掉。
+    assert plugin.bindings.remember("main", "https://api.invalid/v1", ("sk-main",)) == (True, "")
+    before = (tmp_path / BINDING_FILE).read_bytes()
+    with mock.patch.object(
+        binding_module.tempfile, "mkstemp", side_effect=PermissionError("read-only file system")
+    ):
+        status, body = save(
+            app,
+            {"providers": [node(base_url="https://other.invalid/v1", api_keys=["sk-brand-new"])]},
+        )
+    assert status == 200
+    assert warnings_of(body, REASON_UNPERSISTED)
+    assert (tmp_path / BINDING_FILE).read_bytes() == before
+
+    # ③ 再保存一次"什么都没改"的整表（节点行未提交 Key、地址仍是已保存的那个）：
+    #    不得把失败提案补写进去。
+    status, _body = save(
+        app, {"providers": [node_keep_keys(base_url="https://other.invalid/v1")]}
+    )
+    assert status == 200
+    assert (tmp_path / BINDING_FILE).read_bytes() == before
+    probe = CredentialBindings(tmp_path)
+    assert probe.check(
+        ProviderConfig("main", "openai_image", "https://other.invalid/v1", ("sk-brand-new",))
+    ) == (False, REASON_ORIGIN_CHANGED)
+    assert probe.check(
+        ProviderConfig("main", "openai_image", "https://api.invalid/v1", ("sk-main",))
+    ) == (True, "")
+
+    # ④ 写能力恢复后，只有显式提交该节点才真正登记。
+    status, _body = save(
+        app, {"providers": [node(base_url="https://other.invalid/v1", api_keys=["sk-brand-new"])]}
+    )
+    assert status == 200
+    assert CredentialBindings(tmp_path).check(
+        ProviderConfig("main", "openai_image", "https://other.invalid/v1", ("sk-brand-new",))
+    ) == (True, "")
+
+
+def test_failed_registration_is_reported_and_later_reload_cannot_authorize(tmp_path):
+    """R7-F1a：首绑没写成 ⇒ 之后普通重载也不能把当前地址当成授权。"""
+    from imago_fusion.core import credential_binding as binding_module
+    from imago_fusion.core.credential_binding import (
+        BINDING_FILE,
+        REASON_UNPERSISTED,
+        REASON_UNREGISTERED,
+        CredentialBindings,
+    )
+
+    raw = RawConfig(base_config())
+    plugin = Plugin(raw)
+    plugin.bindings = CredentialBindings(tmp_path)
+    app = build_app(raw, plugin)
+
+    with mock.patch.object(
+        binding_module.tempfile, "mkstemp", side_effect=PermissionError("read-only file system")
+    ):
+        status, body = save(app, {"providers": [node()]})
+    assert status == 200
+    assert warnings_of(body, REASON_UNPERSISTED)
+    assert not (tmp_path / BINDING_FILE).exists()
+
+    # 恢复可写 + 宿主把地址改走 + 普通重载：只读复核，不自动固定。
+    raw["providers"][0]["base_url"] = "https://other.invalid/v1"
+    assert CredentialBindings(tmp_path).check(
+        ProviderConfig("main", "openai_image", "https://other.invalid/v1", ("sk-main",))
+    ) == (False, REASON_UNREGISTERED)
+    assert not (tmp_path / BINDING_FILE).exists()
 
 
 def test_untouched_default_address_follows_protocol_change(env):

@@ -7,9 +7,14 @@
 
 * 记录的是 ``(节点 id, 目标主机, 每把 Key 的指纹集合)``，**从不**记录、回显或打
   日志任何 Key 明文；指纹只用于判断"这把 Key 以前是不是在这个节点上用过"。
-* **先固定、再使用**：``bind_configured()`` 在 ``initialize()`` 里为所有已配置节点
-  登记当前主机，因此"老节点从未画过图、宿主只改地址再重载"同样会被发现，不需要
-  等第一次真正发请求。
+* **读与写分开**（v1.4.3 / R7-F1）：``check()`` 是**只读复核**——普通加载、重载、
+  任务调度都只用既有记录判断，绝不新增、改写或"确认"任何归属；真正新增归属的
+  只有 ``remember()``，由插件管理台里**显式保存该节点**（新建、重填 Key、改地址）
+  触发。这样"启动时还没写成功的登记"不会被一次普通重载或第一次任务当成授权。
+* **无从证明就说不清**：一个带 Key 的节点如果在状态文件里没有可信记录（新装、
+  首次绘图、上次登记写盘失败、宿主面板直接改过地址），一律按
+  ``credential_binding_unregistered`` 拒绝并给出"去插件管理台保存该节点"的恢复
+  路径。不靠地址、时间戳、进程内记忆或"现在能写了"去猜它原来属于谁。
 * 判定只看**这一把 Key 是否见过**，不看"整串指纹是否变化"：多 Key 调换顺序、
   只改其中一把、临时加一把，都不会被当成"用户换了一把新 Key"。
 * 每把 Key **记住它第一次被看到的主机**；目标主机变了而提交的 Key 里有**任何
@@ -21,12 +26,13 @@
 * 状态文件里已有该节点、但记录本身不可判定（缺 ``origin``、``keys`` 结构损坏）时，
   **不当作首次登记**：只保守阻断这一条节点（``credential_binding_unreadable``），
   原记录按字节保留以便人工修复；其他健康节点与原生节点不受牵连。
-* **先落盘、再放行**（v1.4.3 / R6-F1）：新增的归属（第一次见到节点、第一次见到
-  某把 Key、用户知情换域后的新绑定）必须在状态文件里真的写成功，才允许拿这把
-  Key 出站。写不进去时内存回滚到调用前的可信状态，并按
-  ``credential_binding_unpersisted`` 阻断该节点——本进程、随后的再次检查、以及
-  重新加载后的新实例都不会把这条没落盘的归属当成已授权。已经落盘的可信归属不受
-  影响（健康节点与原生节点照常），也不会因为随后一次无关保存而"顺手"放行。
+* 旧格式（v1 的整组 ``key_fingerprint``，v2 的 ``origin + 逐把指纹``）按**自己的
+  记录**判定：v1 用旧写入方的整组指纹逐字节证明"同一原址 + 精确原组"，
+  可证即放行且不强制升级；v2 的每行本来就完整表达归属。两类旧记录都**不会**
+  被别的节点写盘牵连，也不靠当前配置补历史。
+* **先落盘、再放行**（v1.4.3 / R6-F1）：``remember()`` 新增的归属必须在状态文件里
+  真的写成功，才算登记完成；写不进去就回滚内存并如实回报失败，本进程、随后
+  重新加载的新实例都不会把这条没落盘的归属当成已授权。
 
 状态文件位于插件数据目录（``plugin_data/imago_fusion/node_credentials.json``），属
 运行时状态，不进安装包、不进配置 Schema；它可随插件数据一起备份/恢复。写失败只
@@ -48,6 +54,7 @@ BINDING_VERSION = 3
 REASON_ORIGIN_CHANGED = "credential_origin_changed"
 REASON_UNREADABLE = "credential_binding_unreadable"
 REASON_UNPERSISTED = "credential_binding_unpersisted"
+REASON_UNREGISTERED = "credential_binding_unregistered"
 
 
 RECOVERY_HINTS = {
@@ -63,6 +70,11 @@ RECOVERY_HINTS = {
         "节点凭据的归属写不进 plugin_data/imago_fusion/node_credentials.json，"
         "无法把这次登记固定下来；请检查插件数据目录是否可写（磁盘、权限、"
         "只读挂载）后重试。恢复之前不会用该节点的凭据发送请求"
+    ),
+    REASON_UNREGISTERED: (
+        "这个节点的地址与 API Key 还没有可信登记（新安装、首次绘图，或上次登记"
+        "没写成功）。请到插件管理台打开「节点配置」，确认该节点的地址与 Key 后"
+        "保存一次；只有保存成功写下归属，才会用它出站"
     ),
 }
 
@@ -110,6 +122,18 @@ def key_digests(api_keys) -> tuple[str, ...]:
         if str(item).strip()
     }
     return tuple(sorted(digests))
+
+
+def group_fingerprint(api_keys) -> str:
+    """旧格式（v1）写入方用的**整组**指纹：``sha256("\\x00".join(keys))[:16]``。
+
+    只用于复核已经存在的 v1 记录：它证明"同一原址 + 精确原组"，既不扬弃旧证据，
+    也不把"同址换了一组新 Key"误判成可证的原组（R7-F1c）。
+    """
+    keys = [str(item) for item in (api_keys or ()) if str(item).strip()]
+    if not keys:
+        return ""
+    return hashlib.sha256("\x00".join(keys).encode("utf-8")).hexdigest()[:16]
 
 
 def _entry(origin: str, digests) -> dict:
@@ -246,9 +270,10 @@ class CredentialBindings:
                 "seen": seen,
             }
             if opaque:
-                # v1 状态文件只存了"整串指纹"，无法逐把比对：同主机照常允许并升级
-                # 成逐把指纹；换主机一律按旧凭据处理（保守）。
+                # v1 状态文件只存了"整组指纹"：保留它，用旧写入方的同一算法复核
+                # "同一原址 + 精确原组"；换主机一律按旧凭据处理（保守）。
                 normalized["opaque"] = True
+                normalized["group"] = str(entry.get("key_fingerprint") or "")
             self.entries[node_id] = normalized
 
     def _flush(self) -> bool:
@@ -279,6 +304,11 @@ class CredentialBindings:
                 payload["seen"] = dict(seen)
             if entry.get("opaque"):
                 payload["opaque"] = True
+                group = str(entry.get("group") or "")
+                if group:
+                    # 保持旧写入方读得懂的形状：整组指纹必须留在 ``key_fingerprint``，
+                    # 否则下一次加载就再也证不出"同一原组"。
+                    payload["key_fingerprint"] = group
             nodes[node_id] = payload
         payload_doc = {"version": BINDING_VERSION, "nodes": nodes}
         tmp_name = ""
@@ -340,39 +370,13 @@ class CredentialBindings:
             return node_id, "", ()
         return node_id, origin, key_digests(getattr(provider, "api_keys", ()))
 
-    def bind_configured(self, providers) -> None:
-        """在 ``initialize()`` 里为已配置节点固定"首次见到的主机 + 凭据指纹"。
-
-        只补登记、绝不覆盖已有绑定：正因为不覆盖，"宿主把地址改走再重载"才会在
-        ``check()`` 里被判成换域，而不是被这次初始化顺手登记成新主机。已经在状态
-        文件里但记录不可判定的节点**不重新登记**（那等于静默修写原记录）。
-        """
-        if self.load_error:
-            # 读不出既有绑定就无法"固定原址"，此时不登记、不落盘：这一轮所有
-            # 带 Key 的节点都会在 check() 里被判成不可判定（保守拒绝）。
-            return
-        added: list[str] = []
-        for provider in providers or ():
-            node_id, origin, digests = self._facts(provider)
-            if not node_id or not origin or not digests:
-                continue
-            if node_id in self.broken or node_id in self.entries:
-                continue
-            self.entries[node_id] = _entry(origin, digests)
-            self._dirty.add(node_id)
-            added.append(node_id)
-        if not added:
-            return
-        if self._flush():
-            return
-        # 写不进去 ⇒ 这一轮"固定原址"没有证据：全部回滚，留给 check() 按
-        # ``credential_binding_unpersisted`` 挡住，而不是拿内存里的登记当授权。
-        for node_id in added:
-            self.entries.pop(node_id, None)
-            self._dirty.discard(node_id)
-
     def check(self, provider) -> tuple[bool, str]:
-        """判定该节点现在能否使用已保存的凭据：``(allowed, reason)``。"""
+        """只读复核：该节点现在能不能拿已保存的凭据出站。
+
+        这个方法**不写状态文件**。普通加载、重载与任务调度只复核既有记录，绝不新增
+        或"确认"任何归属：启动时没写成功的登记不会被一次普通重载或第一次任务当成
+        授权（R7-F1a），一次无关保存也不会让失败的提案被激活（R7-F1b）。
+        """
         node_id, origin, digests = self._facts(provider)
         if not node_id or not digests or not origin:
             # 原生节点（宿主托管凭据）、无 Key 节点、相对/非 http 地址：不属于本
@@ -384,55 +388,28 @@ class CredentialBindings:
             return False, REASON_UNREADABLE
         entry = self.entries.get(node_id)
         if entry is None:
-            # 首次见到：按当前主机登记，但**先落盘、再放行**——只有写成功才算
-            # "这把 Key 属于这个主机"。写不进去就当作没有证明过：当前实例、再
-            # 次检查与重新加载后的新实例都会继续拒绝，直到文件能写为止。
-            was_dirty = node_id in self._dirty
-            self.entries[node_id] = _entry(origin, digests)
-            self._dirty.add(node_id)
-            if not self._commit(node_id, None, was_dirty=was_dirty):
-                return False, REASON_UNPERSISTED
-            return True, ""
+            # 没有可信记录：新安装、首次绘图、上次登记没写成、宿主面板直接改过地址
+            # …… 都无从证明这把 Key 属于当前主机 ⇒ 拒绝，等显式保存登记。
+            return False, REASON_UNREGISTERED
         if entry.get("opaque"):
             if entry.get("origin") != origin:
                 return False, REASON_ORIGIN_CHANGED
-            # 逐条无损升级：只有这条记录被改写成 v3，兄弟节点的旧格式保持原样。
-            # 这条记录本来就有"同一主机"的可信归属，升级写不进去只意味着下次再
-            # 升级一次，不该连带停掉一个健康节点。
-            previous = copy.deepcopy(entry)
-            was_dirty = node_id in self._dirty
-            entry.pop("opaque", None)
-            entry["keys"] = sorted(set(entry.get("keys") or ()) | set(digests))
-            seen = entry.setdefault("seen", {})
-            for digest in digests:
-                seen.setdefault(digest, origin)
-            self._dirty.add(node_id)
-            self._commit(node_id, previous, was_dirty=was_dirty)
-            return True, ""
-        previous = copy.deepcopy(entry)
-        was_dirty = node_id in self._dirty
-        seen = entry.setdefault("seen", {})
-        if any(seen.get(digest, origin) != origin for digest in digests):
-            # 主机变了，而提交的凭据里有以前绑定在别的主机上的：这正是"悄悄把旧
-            # 凭据发往新域"。历史归属不会被合法轮换抹掉。
-            return False, REASON_ORIGIN_CHANGED
-        changed = False
-        for digest in digests:
-            if digest not in seen:
-                seen[digest] = origin
-                changed = True
+            group = str(entry.get("group") or "")
+            if group and group == group_fingerprint(getattr(provider, "api_keys", ())):
+                # 旧写入方自己的整组指纹证明：同一原址 + 精确原组。可证就放行，
+                # 不强制升级（升级可选，失败也不该停掉一个可证的节点）。
+                return True, ""
+            # 同址但换了新的一组 Key：没有可信持久化之前按未登记处理（R7-F1c）。
+            return False, REASON_UNREGISTERED
+        seen = entry.get("seen") or {}
         if entry.get("origin") != origin:
-            # 全部是新凭据 ⇒ 用户知情换域：更新当前主机，但 seen 里旧 Key 的归属原样
-            # 保留，它们仍然不能在别的主机出站。
-            entry["origin"] = origin
-            changed = True
-        if not changed:
-            return True, ""
-        entry["keys"] = sorted(seen)
-        self._dirty.add(node_id)
-        if not self._commit(node_id, previous, was_dirty=was_dirty):
-            # 新 Key / 新主机的归属没写进文件 ⇒ 没有证据，按未持久化拒绝。
-            return False, REASON_UNPERSISTED
+            # 目标主机变了：历史归属不会被合法轮换抹掉，也不接受"当前配置即授权"。
+            return False, REASON_ORIGIN_CHANGED
+        if any(digest not in seen for digest in digests):
+            # 同址出现没登记过的 Key（宿主面板直接换 Key）：需要显式保存。
+            return False, REASON_UNREGISTERED
+        if any(seen.get(digest) != origin for digest in digests):
+            return False, REASON_ORIGIN_CHANGED
         return True, ""
 
     def origin_change_blocked(self, node_id: str, base_url: str, api_keys) -> bool:
@@ -450,61 +427,69 @@ class CredentialBindings:
         seen = entry.get("seen") or {}
         return any(seen.get(digest, origin) != origin for digest in digests)
 
-    def remember(self, node_id: str, base_url: str, api_keys) -> None:
-        """插件页保存成功后的登记（语义与 ``check`` 相同，绝不静默换域）。
+    def remember(self, node_id: str, base_url: str, api_keys) -> tuple[bool, str]:
+        """显式登记/轮换：只由插件管理台里**保存该节点**触发。
 
-        保存其他设置（地址与凭据都没变）不会移动已有绑定；换域但沿用旧 Key 也不会
-        被这次登记"重新授权"——只有全部 Key 都是新凭据时才重新绑定，而且旧 Key 的
-        历史归属仍然保留。记录不可判定的节点不在这里被修写。
+        返回 ``(persisted, reason)``。``persisted`` 为假表示这条归属**没有**写进状态
+        文件；调用方必须如实告诉用户（不能把失败报告成成功），运行时也会按
+        ``credential_binding_unpersisted`` 拒绝该节点，直到能写为止。
         """
+        node_id = str(node_id or "")
         origin = origin_of(base_url)
-        digests = sorted(set(key_digests(api_keys)))
+        digests = key_digests(api_keys)
         if not node_id or not origin or not digests:
-            return
-        node_id = str(node_id)
+            return True, ""
         if self.load_error or node_id in self.broken:
-            # 读不出/读不懂既有绑定时不登记：否则保存动作本身就成了"重新授权"。
-            return
+            # 读不出/读不懂既有绑定：不登记、不改写，交给人工恢复。
+            return False, REASON_UNREADABLE
         entry = self.entries.get(node_id)
         if entry is None:
-            # 保存动作只是"登记"，绝不因为保存就放行：写不进去一样回滚。
-            was_dirty = node_id in self._dirty
-            self.entries[node_id] = _entry(origin, digests)
-            self._dirty.add(node_id)
-            self._commit(node_id, None, was_dirty=was_dirty)
-            return
+            return self._register_new(node_id, origin, digests)
         if entry.get("opaque"):
-            if entry.get("origin") != origin:
-                return
-            previous = copy.deepcopy(entry)
-            was_dirty = node_id in self._dirty
-            entry.pop("opaque", None)
-            entry["keys"] = sorted(set(entry.get("keys") or ()) | set(digests))
-            seen = entry.setdefault("seen", {})
-            for digest in digests:
-                seen.setdefault(digest, origin)
-            self._dirty.add(node_id)
-            self._commit(node_id, previous, was_dirty=was_dirty)
-            return
+            group = str(entry.get("group") or "")
+            if group and group == group_fingerprint(api_keys):
+                if entry.get("origin") == origin:
+                    # 已可证明的原组：不需要任何写入。
+                    return True, ""
+                # 同一组旧凭据被搬到别的主机：不构成"换了新凭据"，保持原绑定不动。
+                return False, REASON_ORIGIN_CHANGED
+            return self._adopt_keys(node_id, entry, origin, digests)
+        seen = entry.get("seen") or {}
+        if any(seen.get(digest, origin) != origin for digest in digests):
+            # 提交的 Key 里有以前绑定在别的主机上的：换域沿用旧凭据，不重新授权。
+            return False, REASON_ORIGIN_CHANGED
+        if entry.get("origin") == origin and all(digest in seen for digest in digests):
+            # 这次保存没有改变归属：一个字节都不写。
+            return True, ""
+        return self._adopt_keys(node_id, entry, origin, digests)
+
+    def _register_new(self, node_id: str, origin: str, digests) -> tuple[bool, str]:
+        """首次登记：写成功才算数（先落盘、再放行）。"""
+        was_dirty = node_id in self._dirty
+        self.entries[node_id] = _entry(origin, digests)
+        self._dirty.add(node_id)
+        if self._commit(node_id, None, was_dirty=was_dirty):
+            return True, ""
+        return False, REASON_UNPERSISTED
+
+    def _adopt_keys(
+        self, node_id: str, entry: dict, origin: str, digests,
+    ) -> tuple[bool, str]:
+        """把这次保存的归属并入记录（新 Key / 新主机 / 旧组换新），要求写成功。"""
         previous = copy.deepcopy(entry)
         was_dirty = node_id in self._dirty
-        seen = entry.setdefault("seen", {})
-        if any(seen.get(digest, origin) != origin for digest in digests):
-            # 换域但仍是旧凭据：保持原绑定不动，交给运行时 ``check`` 拒绝。
-            return
-        changed = False
+        seen = dict(entry.get("seen") or {})
+        entry.pop("opaque", None)
+        entry.pop("group", None)
         for digest in digests:
-            if digest not in seen:
-                seen[digest] = origin
-                changed = True
-        if entry.get("origin") != origin:
-            entry["origin"] = origin
-            changed = True
-        if not changed:
-            return
+            seen[digest] = origin
+        entry["origin"] = origin
+        entry["seen"] = seen
         entry["keys"] = sorted(seen)
         self._dirty.add(node_id)
-        self._commit(node_id, previous, was_dirty=was_dirty)
+        if self._commit(node_id, previous, was_dirty=was_dirty):
+            return True, ""
+        return False, REASON_UNPERSISTED
 
     def forget(self, node_id: str) -> None:
         node_id = str(node_id)
