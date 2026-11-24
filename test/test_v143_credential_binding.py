@@ -18,6 +18,7 @@
 所有 Key 都是合成值，状态文件只写指纹，断言里检查文件**不含明文**。
 """
 
+import hashlib
 import json
 import pathlib
 import tempfile
@@ -69,6 +70,35 @@ def _provider(
 def bindings_check(root: pathlib.Path) -> tuple[bool, str]:
     """每次都用**新实例**检查，等价于"重新加载插件后再用一次凭据"。"""
     return CredentialBindings(root).check(_provider())
+
+
+def legacy_v1_fingerprint(api_keys) -> str:
+    """``55613e84790b``（R4 之前的历史 writer）写出的整组指纹：短哈希，不含明文。"""
+    keys = [str(item) for item in (api_keys or ()) if str(item).strip()]
+    if not keys:
+        return ""
+    return hashlib.sha256("\x00".join(keys).encode("utf-8")).hexdigest()[:16]
+
+
+def write_legacy_v1(root: pathlib.Path, nodes: dict) -> str:
+    """按历史 writer 的真实结构生成 v1 状态：``{"version": 1, "nodes": {id: {origin, key_fingerprint}}}``。
+
+    这里刻意照抄旧实现的字段名与指纹算法（而不是手写猜测），否则测的就不是"历史
+    形状相符的旧绑定"。生成过程不经过被测模块。
+    """
+    state = {
+        "version": 1,
+        "nodes": {
+            node_id: {
+                "origin": origin_of(base_url),
+                "key_fingerprint": legacy_v1_fingerprint(api_keys),
+            }
+            for node_id, (base_url, api_keys) in nodes.items()
+        },
+    }
+    text = json.dumps(state, ensure_ascii=False, sort_keys=True)
+    (root / BINDING_FILE).write_text(text, encoding="utf-8")
+    return text
 
 
 def _runtime(providers=(), **kwargs) -> RuntimeConfig:
@@ -472,6 +502,125 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(
             self.bindings().check(_provider(base_url=HOST_B)), (False, REASON_ORIGIN_CHANGED),
         )
+
+    # -- R4-L1：一份多节点 v1 状态，一个节点正常使用并写盘 -----------------
+    def test_untouched_v1_siblings_keep_their_origin_after_a_healthy_write(self):
+        """R4-L1 回归：一个 v1 节点正常使用并写盘，其他未用的 v1 节点不得变成损坏。
+
+        R4 的症状是持久化把尚未使用的 v1 条目重序列化（丢掉 ``key_fingerprint``、
+        留空 ``keys``、无 ``seen``）却又把整文件标成 v3，重载后被严格读取判成
+        ``history`` 损坏。这里用历史 writer 的三节点形状先红后绿。
+        """
+        nodes = {
+            "node_a": (HOST_A, ("sk-legacy-a",)),
+            "node_b": (HOST_B, ("sk-legacy-b1", "sk-legacy-b2")),
+            "node_c": (HOST_C, ("sk-legacy-c",)),
+        }
+        write_legacy_v1(self.root, nodes)
+        used = self.bindings()
+        self.assertEqual(
+            used.check(_provider("node_a", base_url=HOST_A, api_keys=("sk-legacy-a",))),
+            (True, ""),
+        )
+        state = self.state()
+        self.assertEqual(state["version"], BINDING_VERSION)
+        # 未动节点的原始 v1 记录必须逐字段保留（可继续按旧语义识别）。
+        for node_id in ("node_b", "node_c"):
+            base_url, api_keys = nodes[node_id]
+            self.assertEqual(
+                state["nodes"][node_id],
+                {
+                    "origin": origin_of(base_url),
+                    "key_fingerprint": legacy_v1_fingerprint(api_keys),
+                },
+            )
+        # 新实例从磁盘加载（不是复用内存）：未动节点在各自原归属仍各能使用。
+        for node_id in ("node_b", "node_c"):
+            base_url, api_keys = nodes[node_id]
+            self.assertEqual(
+                CredentialBindings(self.root).check(
+                    _provider(node_id, base_url=base_url, api_keys=api_keys)
+                ),
+                (True, ""),
+            )
+        # 同一把旧凭据在非原归属仍拒。
+        self.assertEqual(
+            CredentialBindings(self.root).check(
+                _provider("node_b", base_url=HOST_C, api_keys=nodes["node_b"][1])
+            ),
+            (False, REASON_ORIGIN_CHANGED),
+        )
+        self.assertEqual(
+            CredentialBindings(self.root).check(
+                _provider("node_c", base_url=HOST_A, api_keys=nodes["node_c"][1])
+            ),
+            (False, REASON_ORIGIN_CHANGED),
+        )
+
+    def test_sequential_v1_upgrades_do_not_break_the_remaining_siblings(self):
+        """先后升级也不破坏其他记录：每写一次盘，剩余 v1 兄弟仍是可识别的旧绑定。"""
+        nodes = {
+            "node_a": (HOST_A, ("sk-legacy-a",)),
+            "node_b": (HOST_B, ("sk-legacy-b",)),
+            "node_c": (HOST_C, ("sk-legacy-c",)),
+        }
+        write_legacy_v1(self.root, nodes)
+        order = ("node_c", "node_a", "node_b")
+        for index, node_id in enumerate(order):
+            base_url, api_keys = nodes[node_id]
+            self.assertEqual(
+                CredentialBindings(self.root).check(
+                    _provider(node_id, base_url=base_url, api_keys=api_keys)
+                ),
+                (True, ""),
+            )
+            fresh = CredentialBindings(self.root)
+            self.assertEqual(fresh.broken, {})
+            for later in order[index + 1:]:
+                # 还没用过的兄弟：仍是"可识别的 v1 记录"，不是损坏记录。
+                self.assertIn(later, fresh.entries)
+                self.assertTrue(fresh.entries[later].get("opaque"))
+            # 已升级的节点不允许被同一把 Key 带去别的域。
+            elsewhere = HOST_A if base_url != HOST_A else HOST_B
+            self.assertEqual(
+                CredentialBindings(self.root).check(
+                    _provider(node_id, base_url=elsewhere, api_keys=api_keys)
+                ),
+                (False, REASON_ORIGIN_CHANGED),
+            )
+        state = self.state()
+        self.assertEqual(state["version"], BINDING_VERSION)
+        for node_id, (base_url, api_keys) in nodes.items():
+            record = state["nodes"][node_id]
+            self.assertEqual(record["origin"], origin_of(base_url))
+            self.assertEqual(
+                record["seen"],
+                {digest: origin_of(base_url) for digest in key_digests(api_keys)},
+            )
+
+    def test_v1_sibling_survives_registration_of_a_new_node(self):
+        """健康新节点登记（另一次写盘）同样不得改写未用的 v1 兄弟。"""
+        write_legacy_v1(self.root, {"node_a": (HOST_A, KEYS_OLD)})
+        self.bindings().bind_configured(
+            [_provider("node_b", base_url=HOST_B, api_keys=("sk-fresh-b",))]
+        )
+        state = self.state()
+        self.assertEqual(
+            state["nodes"]["node_a"],
+            {
+                "origin": origin_of(HOST_A),
+                "key_fingerprint": legacy_v1_fingerprint(KEYS_OLD),
+            },
+        )
+        self.assertIn("seen", state["nodes"]["node_b"])
+        reloaded = CredentialBindings(self.root)
+        self.assertEqual(reloaded.broken, {})
+        self.assertEqual(reloaded.check(_provider()), (True, ""))
+        self.assertEqual(
+            CredentialBindings(self.root).check(_provider(base_url=HOST_B, api_keys=KEYS_OLD)),
+            (False, REASON_ORIGIN_CHANGED),
+        )
+
 
 
 class SchedulerGateTests(unittest.IsolatedAsyncioTestCase):

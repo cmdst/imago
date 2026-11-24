@@ -139,6 +139,10 @@ class CredentialBindings:
         self.load_error = ""
         # 未归一化的原始条目，flush 时原样带回：损坏/未知字段不因我们写别的节点而丢失。
         self._raw_nodes: dict[str, object] = {}
+        # 本次进程里**真正被改过**的节点。只有它们会被重新序列化：尚未使用的
+        # v1/v2 记录必须保持原形状，否则"用一个节点"就会把兄弟节点的旧格式
+        # 改写成半成品新格式（R4-L1）。
+        self._dirty: set[str] = set()
         self._load()
 
     # -- 持久化 ---------------------------------------------------------
@@ -188,10 +192,18 @@ class CredentialBindings:
                 # 有记录却没有可用的 origin：无法判定归属 ⇒ 保守阻断，不重写。
                 self.broken[node_id] = "origin"
                 continue
-            # 本版本自己写出的记录带 ``seen``（逐把 Key 的首次归属）。带 ``seen`` 的
-            # 记录、以及版本号 >= 3 的文件，历史必须能自证；缺一把或值不可用就说明
+            # 文件里可能同时存在新记录与**尚未升级**的旧记录：本版本只重写真正被
+            # 改动的那几条，所以整文件版本号升到 v3 后，兄弟节点仍可能保持 v1 形状
+            # （只有 ``key_fingerprint``，没有 ``keys``/``seen``）。那是明确可辨识的
+            # 历史记录，继续按旧语义处理；v3 writer 从不写出这种形状，因此它不可能
+            # 是"损坏的新记录"。其余情况下历史必须能自证，缺一把或值不可用就说明
             # 这份记录已被破坏，不能按老格式用「当前 origin」补出来。
-            if "seen" in entry or file_version >= 3:
+            legacy_v1_record = (
+                bool(entry.get("key_fingerprint"))
+                and "keys" not in entry
+                and "seen" not in entry
+            )
+            if "seen" in entry or (file_version >= 3 and not legacy_v1_record):
                 seen = _read_history(entry.get("seen"))
                 if seen is None or any(digest not in seen for digest in keys):
                     self.broken[node_id] = "history"
@@ -223,8 +235,15 @@ class CredentialBindings:
             # 状态文件读不出来时**不覆盖**它：覆盖等于把"当前配置里的地址"当成
             # 权威，正好放行"宿主改址 + 重载"这一条。留给人恢复或显式删除。
             return
+        if not self._dirty:
+            # 没有改动就不写盘：避免无意义地重排/改写别人的记录。
+            return
         nodes: dict[str, object] = dict(self._raw_nodes)
-        for node_id, entry in self.entries.items():
+        for node_id in self._dirty:
+            entry = self.entries.get(node_id)
+            if entry is None:
+                nodes.pop(node_id, None)
+                continue
             payload: dict[str, object] = {
                 "origin": str(entry.get("origin") or ""),
                 "keys": list(entry.get("keys") or ()),
@@ -249,6 +268,9 @@ class CredentialBindings:
             os.chmod(tmp_name, 0o600)
             os.replace(tmp_name, self.path)
             tmp_name = ""
+            # 落盘成功后，磁盘上的形状就是新基线：未改动的条目仍是原始对象。
+            self._raw_nodes = nodes
+            self._dirty.clear()
         except Exception:
             # 状态文件写不进去只影响"跨重载记忆"，本次进程内的判定仍然有效。
             return
@@ -289,6 +311,7 @@ class CredentialBindings:
             if node_id in self.broken or node_id in self.entries:
                 continue
             self.entries[node_id] = _entry(origin, digests)
+            self._dirty.add(node_id)
             changed = True
         if changed:
             self._flush()
@@ -308,6 +331,7 @@ class CredentialBindings:
         if entry is None:
             # 首次见到：按当前主机登记（老配置升级不会因此被拦）。
             self.entries[node_id] = _entry(origin, digests)
+            self._dirty.add(node_id)
             self._flush()
             return True, ""
         if entry.get("opaque"):
@@ -318,6 +342,8 @@ class CredentialBindings:
             seen = entry.setdefault("seen", {})
             for digest in digests:
                 seen.setdefault(digest, origin)
+            # 逐条无损升级：只有这条记录被改写成 v3，兄弟节点的旧格式保持原样。
+            self._dirty.add(node_id)
             self._flush()
             return True, ""
         seen = entry.setdefault("seen", {})
@@ -337,6 +363,7 @@ class CredentialBindings:
             changed = True
         if changed:
             entry["keys"] = sorted(seen)
+            self._dirty.add(node_id)
             self._flush()
         return True, ""
 
@@ -373,6 +400,7 @@ class CredentialBindings:
         entry = self.entries.get(node_id)
         if entry is None:
             self.entries[node_id] = _entry(origin, digests)
+            self._dirty.add(node_id)
             self._flush()
             return
         if entry.get("opaque"):
@@ -383,6 +411,7 @@ class CredentialBindings:
             seen = entry.setdefault("seen", {})
             for digest in digests:
                 seen.setdefault(digest, origin)
+            self._dirty.add(node_id)
             self._flush()
             return
         seen = entry.setdefault("seen", {})
@@ -399,9 +428,12 @@ class CredentialBindings:
             changed = True
         if changed:
             entry["keys"] = sorted(seen)
+            self._dirty.add(node_id)
             self._flush()
 
     def forget(self, node_id: str) -> None:
-        if str(node_id) in self.entries:
-            self.entries.pop(str(node_id), None)
+        node_id = str(node_id)
+        if node_id in self.entries:
+            self.entries.pop(node_id, None)
+            self._dirty.add(node_id)
             self._flush()
