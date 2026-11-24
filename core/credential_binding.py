@@ -21,14 +21,21 @@
 * 状态文件里已有该节点、但记录本身不可判定（缺 ``origin``、``keys`` 结构损坏）时，
   **不当作首次登记**：只保守阻断这一条节点（``credential_binding_unreadable``），
   原记录按字节保留以便人工修复；其他健康节点与原生节点不受牵连。
+* **先落盘、再放行**（v1.4.3 / R6-F1）：新增的归属（第一次见到节点、第一次见到
+  某把 Key、用户知情换域后的新绑定）必须在状态文件里真的写成功，才允许拿这把
+  Key 出站。写不进去时内存回滚到调用前的可信状态，并按
+  ``credential_binding_unpersisted`` 阻断该节点——本进程、随后的再次检查、以及
+  重新加载后的新实例都不会把这条没落盘的归属当成已授权。已经落盘的可信归属不受
+  影响（健康节点与原生节点照常），也不会因为随后一次无关保存而"顺手"放行。
 
 状态文件位于插件数据目录（``plugin_data/imago_fusion/node_credentials.json``），属
 运行时状态，不进安装包、不进配置 Schema；它可随插件数据一起备份/恢复。写失败只
-降级为"本次运行内有效"，绝不让任务失败。
+影响"这一次能不能用新归属出站"，绝不影响任务本身的重试与其它节点。
 """
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -40,6 +47,7 @@ BINDING_FILE = "node_credentials.json"
 BINDING_VERSION = 3
 REASON_ORIGIN_CHANGED = "credential_origin_changed"
 REASON_UNREADABLE = "credential_binding_unreadable"
+REASON_UNPERSISTED = "credential_binding_unpersisted"
 
 
 RECOVERY_HINTS = {
@@ -50,6 +58,11 @@ RECOVERY_HINTS = {
         "节点凭据的绑定状态文件读不出来，无法确认这把 Key 的归属；"
         "请恢复 plugin_data/imago_fusion/node_credentials.json 的备份，"
         "或在确认配置无误后删除该文件让插件重新登记"
+    ),
+    REASON_UNPERSISTED: (
+        "节点凭据的归属写不进 plugin_data/imago_fusion/node_credentials.json，"
+        "无法把这次登记固定下来；请检查插件数据目录是否可写（磁盘、权限、"
+        "只读挂载）后重试。恢复之前不会用该节点的凭据发送请求"
     ),
 }
 
@@ -238,14 +251,19 @@ class CredentialBindings:
                 normalized["opaque"] = True
             self.entries[node_id] = normalized
 
-    def _flush(self) -> None:
+    def _flush(self) -> bool:
+        """把待写节点落到状态文件；返回"磁盘现在是否与内存一致"。
+
+        ``False`` 表示这次改动**没有**持久化（读不出既有文件、目录不可写、写盘
+        中途失败……）。调用方必须据此决定还能不能拿这条归属出站——见 ``_commit``。
+        """
         if self.load_error:
             # 状态文件读不出来时**不覆盖**它：覆盖等于把"当前配置里的地址"当成
             # 权威，正好放行"宿主改址 + 重载"这一条。留给人恢复或显式删除。
-            return
+            return False
         if not self._dirty:
             # 没有改动就不写盘：避免无意义地重排/改写别人的记录。
-            return
+            return True
         nodes: dict[str, object] = dict(self._raw_nodes)
         for node_id in sorted(self._dirty | self._legacy_v2_upgrade):
             entry = self.entries.get(node_id)
@@ -281,14 +299,35 @@ class CredentialBindings:
             self._dirty.clear()
             self._legacy_v2_upgrade.clear()
         except Exception:
-            # 状态文件写不进去只影响"跨重载记忆"，本次进程内的判定仍然有效。
-            return
+            # 状态文件写不进去 ⇒ 这条归属没有证据：内存由 ``_commit`` 回滚，
+            # 运行时按"未持久化"拒绝，绝不靠"当前进程里还记着"放行。
+            return False
         finally:
             if tmp_name:
                 try:
                     os.unlink(tmp_name)
                 except OSError:
                     pass
+        return True
+
+    def _commit(
+        self, node_id: str, previous: dict | None, *, was_dirty: bool,
+    ) -> bool:
+        """把本节点的改动落盘；写失败就回滚内存，返回是否已持久化。
+
+        ``previous`` 是调用方在改动**之前**拍的深拷贝（``None`` 表示这条记录是
+        本次新建的）。回滚同时清掉 dirty 标记：否则随后一次与它无关的保存会把
+        这条没能落盘的归属顺手写进文件，等于绕开本次拒绝。
+        """
+        if self._flush():
+            return True
+        if previous is None:
+            self.entries.pop(node_id, None)
+        else:
+            self.entries[node_id] = previous
+        if not was_dirty:
+            self._dirty.discard(node_id)
+        return False
 
     # -- 判定 -----------------------------------------------------------
     @staticmethod
@@ -312,7 +351,7 @@ class CredentialBindings:
             # 读不出既有绑定就无法"固定原址"，此时不登记、不落盘：这一轮所有
             # 带 Key 的节点都会在 check() 里被判成不可判定（保守拒绝）。
             return
-        changed = False
+        added: list[str] = []
         for provider in providers or ():
             node_id, origin, digests = self._facts(provider)
             if not node_id or not origin or not digests:
@@ -321,9 +360,16 @@ class CredentialBindings:
                 continue
             self.entries[node_id] = _entry(origin, digests)
             self._dirty.add(node_id)
-            changed = True
-        if changed:
-            self._flush()
+            added.append(node_id)
+        if not added:
+            return
+        if self._flush():
+            return
+        # 写不进去 ⇒ 这一轮"固定原址"没有证据：全部回滚，留给 check() 按
+        # ``credential_binding_unpersisted`` 挡住，而不是拿内存里的登记当授权。
+        for node_id in added:
+            self.entries.pop(node_id, None)
+            self._dirty.discard(node_id)
 
     def check(self, provider) -> tuple[bool, str]:
         """判定该节点现在能否使用已保存的凭据：``(allowed, reason)``。"""
@@ -338,23 +384,33 @@ class CredentialBindings:
             return False, REASON_UNREADABLE
         entry = self.entries.get(node_id)
         if entry is None:
-            # 首次见到：按当前主机登记（老配置升级不会因此被拦）。
+            # 首次见到：按当前主机登记，但**先落盘、再放行**——只有写成功才算
+            # "这把 Key 属于这个主机"。写不进去就当作没有证明过：当前实例、再
+            # 次检查与重新加载后的新实例都会继续拒绝，直到文件能写为止。
+            was_dirty = node_id in self._dirty
             self.entries[node_id] = _entry(origin, digests)
             self._dirty.add(node_id)
-            self._flush()
+            if not self._commit(node_id, None, was_dirty=was_dirty):
+                return False, REASON_UNPERSISTED
             return True, ""
         if entry.get("opaque"):
             if entry.get("origin") != origin:
                 return False, REASON_ORIGIN_CHANGED
+            # 逐条无损升级：只有这条记录被改写成 v3，兄弟节点的旧格式保持原样。
+            # 这条记录本来就有"同一主机"的可信归属，升级写不进去只意味着下次再
+            # 升级一次，不该连带停掉一个健康节点。
+            previous = copy.deepcopy(entry)
+            was_dirty = node_id in self._dirty
             entry.pop("opaque", None)
             entry["keys"] = sorted(set(entry.get("keys") or ()) | set(digests))
             seen = entry.setdefault("seen", {})
             for digest in digests:
                 seen.setdefault(digest, origin)
-            # 逐条无损升级：只有这条记录被改写成 v3，兄弟节点的旧格式保持原样。
             self._dirty.add(node_id)
-            self._flush()
+            self._commit(node_id, previous, was_dirty=was_dirty)
             return True, ""
+        previous = copy.deepcopy(entry)
+        was_dirty = node_id in self._dirty
         seen = entry.setdefault("seen", {})
         if any(seen.get(digest, origin) != origin for digest in digests):
             # 主机变了，而提交的凭据里有以前绑定在别的主机上的：这正是"悄悄把旧
@@ -370,10 +426,13 @@ class CredentialBindings:
             # 保留，它们仍然不能在别的主机出站。
             entry["origin"] = origin
             changed = True
-        if changed:
-            entry["keys"] = sorted(seen)
-            self._dirty.add(node_id)
-            self._flush()
+        if not changed:
+            return True, ""
+        entry["keys"] = sorted(seen)
+        self._dirty.add(node_id)
+        if not self._commit(node_id, previous, was_dirty=was_dirty):
+            # 新 Key / 新主机的归属没写进文件 ⇒ 没有证据，按未持久化拒绝。
+            return False, REASON_UNPERSISTED
         return True, ""
 
     def origin_change_blocked(self, node_id: str, base_url: str, api_keys) -> bool:
@@ -408,21 +467,27 @@ class CredentialBindings:
             return
         entry = self.entries.get(node_id)
         if entry is None:
+            # 保存动作只是"登记"，绝不因为保存就放行：写不进去一样回滚。
+            was_dirty = node_id in self._dirty
             self.entries[node_id] = _entry(origin, digests)
             self._dirty.add(node_id)
-            self._flush()
+            self._commit(node_id, None, was_dirty=was_dirty)
             return
         if entry.get("opaque"):
             if entry.get("origin") != origin:
                 return
+            previous = copy.deepcopy(entry)
+            was_dirty = node_id in self._dirty
             entry.pop("opaque", None)
             entry["keys"] = sorted(set(entry.get("keys") or ()) | set(digests))
             seen = entry.setdefault("seen", {})
             for digest in digests:
                 seen.setdefault(digest, origin)
             self._dirty.add(node_id)
-            self._flush()
+            self._commit(node_id, previous, was_dirty=was_dirty)
             return
+        previous = copy.deepcopy(entry)
+        was_dirty = node_id in self._dirty
         seen = entry.setdefault("seen", {})
         if any(seen.get(digest, origin) != origin for digest in digests):
             # 换域但仍是旧凭据：保持原绑定不动，交给运行时 ``check`` 拒绝。
@@ -435,14 +500,19 @@ class CredentialBindings:
         if entry.get("origin") != origin:
             entry["origin"] = origin
             changed = True
-        if changed:
-            entry["keys"] = sorted(seen)
-            self._dirty.add(node_id)
-            self._flush()
+        if not changed:
+            return
+        entry["keys"] = sorted(seen)
+        self._dirty.add(node_id)
+        self._commit(node_id, previous, was_dirty=was_dirty)
 
     def forget(self, node_id: str) -> None:
         node_id = str(node_id)
-        if node_id in self.entries:
-            self.entries.pop(node_id, None)
-            self._dirty.add(node_id)
-            self._flush()
+        entry = self.entries.get(node_id)
+        if entry is None:
+            return
+        was_dirty = node_id in self._dirty
+        self.entries.pop(node_id, None)
+        self._dirty.add(node_id)
+        # 删除失败就恢复内存里的记录：磁盘上还有这条，内存不该假装它已经没了。
+        self._commit(node_id, copy.deepcopy(entry), was_dirty=was_dirty)

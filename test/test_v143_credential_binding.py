@@ -23,15 +23,19 @@ import json
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
+from imago_fusion.core import credential_binding as credential_binding_module
 from imago_fusion.core.credential_binding import (
     BINDING_FILE,
     BINDING_VERSION,
     REASON_ORIGIN_CHANGED,
+    REASON_UNPERSISTED,
     REASON_UNREADABLE,
     CredentialBindings,
     key_digests,
     origin_of,
+    recovery_hint,
 )
 from imago_fusion.core.errors import ConfigurationError, ProviderError
 from imago_fusion.core.models import (
@@ -900,3 +904,259 @@ class SchedulerGateTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _WriteBlocker:
+    """包装真实 ``os``，只让 ``os.replace`` 失败：模拟"状态文件写不进去"。
+
+    只替换模块命名空间里的 ``os`` 引用，不动全局 ``os``，也不碰其它模块。
+    """
+
+    def __init__(self, real, *, failures: int | None = None):
+        self._real = real
+        self._failures = failures
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def replace(self, *args, **kwargs):
+        if self._failures is None or self._failures > 0:
+            if self._failures is not None:
+                self._failures -= 1
+            raise OSError(28, "No space left on device")
+        return self._real.replace(*args, **kwargs)
+
+
+class PersistenceGateTests(unittest.TestCase):
+    """v1.4.3 / R6-F1：新归属必须**先落盘**才产生出站许可。
+
+    基线（t9 复核时）：``_flush()`` 吞掉异常且返回 ``None``，``check()`` /
+    ``remember()`` / ``bind_configured()`` 都把"写失败"当成功 ⇒ 内存里的新增归属
+    可以让当前实例出站，重新加载后的实例也可能被旧文件误判。下列用例锁住修后语义：
+    写失败 ⇒ 内存回滚 + ``credential_binding_unpersisted``，当前实例 / 再次检查 /
+    新实例都不授权，且不因为随后一次无关保存而"顺手"写进文件。
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    # -- 故障注入 -------------------------------------------------------
+    def _block_writes(self, *, failures: int | None = None):
+        blocker = _WriteBlocker(credential_binding_module.os, failures=failures)
+        patcher = mock.patch.object(credential_binding_module, "os", blocker)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return blocker
+
+    def _state_text(self) -> str:
+        path = self.root / BINDING_FILE
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+
+    def _new_instance(self) -> CredentialBindings:
+        return CredentialBindings(self.root)
+
+    # -- 第一次使用 -----------------------------------------------------
+    def test_first_use_write_failure_blocks_and_rolls_back_memory(self):
+        self._block_writes()
+        bindings = CredentialBindings(self.root)
+        allowed, reason = bindings.check(_provider())
+        self.assertFalse(allowed)
+        self.assertEqual(reason, REASON_UNPERSISTED)
+        self.assertEqual(bindings.entries, {})
+        self.assertEqual(bindings._dirty, set())
+        self.assertFalse((self.root / BINDING_FILE).exists())
+        # 同一条记录再检查一次仍是拒绝（不会因为"刚才登记过"而放行）。
+        self.assertEqual(bindings.check(_provider()), (False, REASON_UNPERSISTED))
+
+    def test_first_use_write_failure_blocks_a_fresh_instance_too(self):
+        self._block_writes()
+        CredentialBindings(self.root).check(_provider())
+        self.assertEqual(self._new_instance().check(_provider()), (False, REASON_UNPERSISTED))
+        self.assertFalse((self.root / BINDING_FILE).exists())
+
+    def test_reason_and_hint_are_stable_and_keyless(self):
+        self.assertEqual(REASON_UNPERSISTED, "credential_binding_unpersisted")
+        hint = recovery_hint(REASON_UNPERSISTED)
+        self.assertIn("node_credentials.json", hint)
+        self.assertIn("可写", hint)
+        for secret in KEYS_OLD:
+            self.assertNotIn(secret, hint)
+
+    # -- 预绑定与保存登记 -----------------------------------------------
+    def test_bind_configured_write_failure_registers_nothing(self):
+        self._block_writes()
+        bindings = CredentialBindings(self.root)
+        bindings.bind_configured([_provider()])
+        self.assertEqual(bindings.entries, {})
+        self.assertEqual(bindings._dirty, set())
+        self.assertFalse((self.root / BINDING_FILE).exists())
+        self.assertEqual(bindings.check(_provider()), (False, REASON_UNPERSISTED))
+        self.assertEqual(self._new_instance().check(_provider()), (False, REASON_UNPERSISTED))
+
+    def test_remember_write_failure_does_not_authorize(self):
+        self._block_writes()
+        bindings = CredentialBindings(self.root)
+        bindings.remember("node_a", HOST_A, KEYS_OLD)
+        self.assertEqual(bindings.entries, {})
+        self.assertEqual(self._new_instance().check(_provider()), (False, REASON_UNPERSISTED))
+
+    # -- 轮换 / 换域 ----------------------------------------------------
+    def test_rotation_write_failure_keeps_the_old_trusted_state(self):
+        healthy = CredentialBindings(self.root)
+        healthy.bind_configured([_provider()])
+        before = self._state_text()
+        with mock.patch.object(
+            credential_binding_module,
+            "os",
+            _WriteBlocker(credential_binding_module.os),
+        ):
+            allowed, reason = healthy.check(_provider(base_url=HOST_B, api_keys=KEYS_NEW))
+            self.assertFalse(allowed)
+            self.assertEqual(reason, REASON_UNPERSISTED)
+            # 内存仍是被证明过的那份：主机 A + 旧 Key 的历史。
+            entry = healthy.entries["node_a"]
+            self.assertEqual(entry["origin"], origin_of(HOST_A))
+            self.assertEqual(set(entry["seen"]), set(key_digests(KEYS_OLD)))
+            self.assertEqual(self._state_text(), before)
+        # 恢复可写后：旧主机照常可用，旧 Key 仍然不能去新域。
+        self.assertEqual(healthy.check(_provider()), (True, ""))
+        self.assertEqual(
+            healthy.check(_provider(base_url=HOST_B, api_keys=KEYS_OLD)),
+            (False, REASON_ORIGIN_CHANGED),
+        )
+
+    def test_old_key_to_new_domain_still_reports_origin_change_when_writes_fail(self):
+        CredentialBindings(self.root).bind_configured([_provider()])
+        self._block_writes()
+        self.assertEqual(
+            self._new_instance().check(_provider(base_url=HOST_B, api_keys=KEYS_OLD)),
+            (False, REASON_ORIGIN_CHANGED),
+        )
+
+    # -- 不污染健康节点 / 不被无关保存放行 ------------------------------
+    def test_healthy_node_keeps_working_while_unrelated_node_cannot_persist(self):
+        CredentialBindings(self.root).bind_configured([_provider()])
+        self._block_writes()
+        bindings = CredentialBindings(self.root)
+        # 已证明过、这次没有改动 ⇒ 不需要写盘，照常放行。
+        self.assertEqual(bindings.check(_provider()), (True, ""))
+        other = _provider("node_b", api_keys=KEYS_NEW)
+        self.assertEqual(bindings.check(other), (False, REASON_UNPERSISTED))
+
+    def test_native_and_keyless_nodes_are_never_affected(self):
+        self._block_writes()
+        bindings = CredentialBindings(self.root)
+        self.assertEqual(
+            bindings.check(_provider(api_type="astrbot_native", api_keys=())), (True, ""),
+        )
+        self.assertEqual(bindings.check(_provider(api_keys=())), (True, ""))
+        self.assertEqual(bindings.entries, {})
+
+    def test_later_unrelated_save_does_not_persist_the_blocked_attribution(self):
+        # 前两次写盘失败：一次给当前实例、一次给新实例（证明不是"本进程记着"就算数），
+        # 之后 node_b 的登记能写成功——文件里**必须**只有 node_b，node_a 的那次归属
+        # 不能被这次无关保存顺手写盘。
+        blocker = self._block_writes(failures=2)
+        bindings = CredentialBindings(self.root)
+        self.assertEqual(bindings.check(_provider("node_a")), (False, REASON_UNPERSISTED))
+        # 故障仍在窗口内时，换一个实例也一样拒绝（不是"本进程记着"就算数）。
+        self.assertEqual(
+            self._new_instance().check(_provider("node_a")), (False, REASON_UNPERSISTED),
+        )
+        bindings.remember("node_b", HOST_A, KEYS_NEW)
+        self.assertEqual(blocker._failures, 0)
+        on_disk = json.loads(self._state_text())
+        self.assertEqual(set(on_disk["nodes"]), {"node_b"})
+        fresh = self._new_instance()
+        self.assertEqual(fresh.check(_provider("node_b", api_keys=KEYS_NEW)), (True, ""))
+        # 写盘恢复之后重来一次才允许登记：这次是**新的**、成功的落盘，不是继承。
+        self.assertEqual(fresh.check(_provider("node_a")), (True, ""))
+        self.assertEqual(set(json.loads(self._state_text())["nodes"]), {"node_a", "node_b"})
+
+    def test_failed_write_leaves_no_temp_files_and_no_plaintext(self):
+        self._block_writes()
+        CredentialBindings(self.root).check(_provider())
+        self.assertEqual(list(self.root.glob(".node_credentials-*")), [])
+        self.assertFalse((self.root / BINDING_FILE).exists())
+
+    def test_writable_control_persists_and_allows(self):
+        bindings = CredentialBindings(self.root)
+        self.assertEqual(bindings.check(_provider()), (True, ""))
+        self.assertTrue((self.root / BINDING_FILE).exists())
+        self.assertEqual(self._new_instance().check(_provider()), (True, ""))
+        text = self._state_text()
+        for secret in KEYS_OLD:
+            self.assertNotIn(secret, text)
+
+
+class PersistenceSchedulerGateTests(unittest.IsolatedAsyncioTestCase):
+    """端到端：状态写不进去时，真实调度路径在适配器之前就停住。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        _Adapter.calls = []
+        self._saved = scheduler_module.ADAPTERS.get("custom_endpoint")
+        scheduler_module.ADAPTERS["custom_endpoint"] = _Adapter
+
+    def tearDown(self):
+        if self._saved is not None:
+            scheduler_module.ADAPTERS["custom_endpoint"] = self._saved
+
+    def _scheduler(self, runtime: RuntimeConfig, bindings):
+        self.runtime = runtime
+        self.scheduler = scheduler_module.TaskScheduler(
+            lambda: self.runtime,
+            DummySession(),
+            lambda *_: True,
+            lambda *_: None,
+            bindings=bindings,
+        )
+        self.addAsyncCleanup(self.scheduler.close)
+        return self.scheduler
+
+    def _block_writes(self, *, failures: int | None = None):
+        patcher = mock.patch.object(
+            credential_binding_module, "os", _WriteBlocker(credential_binding_module.os, failures=failures),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def test_generate_skips_node_and_calls_no_adapter(self):
+        self._block_writes()
+        provider = _provider()
+        scheduler = self._scheduler(_runtime([provider]), CredentialBindings(self.root))
+        task = _task()
+        with self.assertRaises(ConfigurationError):
+            await scheduler._generate(task)
+        self.assertEqual(_Adapter.calls, [])
+        self.assertEqual(task.errors, [f"credential:node_a:{REASON_UNPERSISTED}"])
+
+    async def test_invoke_blocks_before_the_adapter_is_built(self):
+        self._block_writes()
+        provider = _provider()
+        scheduler = self._scheduler(_runtime([provider]), CredentialBindings(self.root))
+        with self.assertRaises(ProviderError) as caught:
+            await scheduler.invoke(provider, GenerationRequest("画面需求"))
+        self.assertEqual(caught.exception.code, REASON_UNPERSISTED)
+        self.assertEqual(_Adapter.calls, [])
+
+    async def test_writable_control_draws_once(self):
+        provider = _provider()
+        scheduler = self._scheduler(_runtime([provider]), CredentialBindings(self.root))
+        await scheduler.invoke(provider, GenerationRequest("画面需求"))
+        self.assertEqual([call[0] for call in _Adapter.calls], ["node_a"])
+
+    async def test_one_transient_write_failure_then_recovery(self):
+        self._block_writes(failures=1)
+        provider = _provider()
+        scheduler = self._scheduler(_runtime([provider]), CredentialBindings(self.root))
+        with self.assertRaises(ProviderError):
+            await scheduler.invoke(provider, GenerationRequest("画面需求"))
+        self.assertEqual(_Adapter.calls, [])
+        # 第二次写盘成功 ⇒ 归属被证明，正常出站；只发一次。
+        await scheduler.invoke(provider, GenerationRequest("画面需求"))
+        self.assertEqual([call[0] for call in _Adapter.calls], ["node_a"])
