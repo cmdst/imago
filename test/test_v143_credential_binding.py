@@ -43,6 +43,7 @@ from imago_fusion.services import scheduler as scheduler_module
 
 HOST_A = "https://host-a.example.invalid/v1"
 HOST_B = "https://host-b.example.invalid/v1"
+HOST_C = "https://host-c.example.invalid/v1"
 KEYS_OLD = ("sk-old-1", "sk-old-2")
 KEYS_NEW = ("sk-new-9",)
 
@@ -185,13 +186,82 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(bindings.check(mixed), (False, REASON_ORIGIN_CHANGED))
 
     def test_explicit_brand_new_keys_rebind(self):
+        """显式全新 Key 可以在新主机生效，但**不抹掉**旧 Key 的历史归属（F2a）。"""
         bindings = self.bindings()
         bindings.bind_configured([_provider()])
         fresh = _provider(base_url=HOST_B, api_keys=KEYS_NEW)
-        self.assertTrue(bindings.origin_change_blocked("node_a", HOST_B, KEYS_NEW) is False)
+        self.assertFalse(bindings.origin_change_blocked("node_a", HOST_B, KEYS_NEW))
         self.assertEqual(bindings.check(fresh), (True, ""))
-        self.assertEqual(bindings.entries["node_a"]["origin"], origin_of(HOST_B))
-        self.assertEqual(bindings.entries["node_a"]["keys"], sorted(key_digests(KEYS_NEW)))
+        entry = bindings.entries["node_a"]
+        self.assertEqual(entry["origin"], origin_of(HOST_B))
+        # keys 是历史并集：新凭据在 B，旧凭据仍记着它属于 A。
+        self.assertEqual(
+            entry["keys"], sorted(set(key_digests(KEYS_NEW)) | set(key_digests(KEYS_OLD)))
+        )
+        self.assertEqual(entry["seen"][key_digests(KEYS_OLD)[0]], origin_of(HOST_A))
+        self.assertEqual(entry["seen"][key_digests(KEYS_NEW)[0]], origin_of(HOST_B))
+        # 轮换之后，旧 Key 仍然不能在第三个主机出站（这正是 t20 F2a 的反例）。
+        elsewhere = _provider(base_url=HOST_C, api_keys=KEYS_OLD)
+        self.assertEqual(bindings.check(elsewhere), (False, REASON_ORIGIN_CHANGED))
+        # 同源照常：旧 Key 回到它原来的主机仍可用。
+        self.assertEqual(bindings.check(_provider(base_url=HOST_A)), (True, ""))
+
+    def test_rotation_through_both_gates_keeps_old_key_pinned(self):
+        """两个保存入口（initialize 的 bind + 插件页 remember）都走同一条历史判定。"""
+        bindings = self.bindings()
+        bindings.bind_configured([_provider()])
+        bindings.remember("node_a", HOST_B, KEYS_NEW)
+        # 保存后：B 上有新凭据可用，旧凭据在 B/ C 都被拒。
+        self.assertEqual(bindings.check(_provider(base_url=HOST_B, api_keys=KEYS_NEW)), (True, ""))
+        self.assertEqual(
+            bindings.check(_provider(base_url=HOST_B, api_keys=KEYS_OLD)),
+            (False, REASON_ORIGIN_CHANGED),
+        )
+        self.assertTrue(bindings.origin_change_blocked("node_a", HOST_C, KEYS_OLD))
+        # 轮换后的新凭据已归属 B，同样不能在 C 使用；只有真正没见过的 Key 不被拦。
+        self.assertTrue(bindings.origin_change_blocked("node_a", HOST_C, KEYS_NEW))
+        self.assertFalse(bindings.origin_change_blocked("node_a", HOST_C, ("sk-unseen",)))
+
+    def test_entry_without_usable_origin_is_not_treated_as_first_use(self):
+        """已有节点记录缺 origin：保守阻断该节点、原记录原样保留（t20 F2b）。"""
+        path = self.root / BINDING_FILE
+        healthy = {
+            "origin": origin_of(HOST_A),
+            "keys": list(key_digests(("sk-healthy",))),
+        }
+        broken = {"origin": "", "keys": list(key_digests(KEYS_OLD))}
+        path.write_text(
+            json.dumps({"version": BINDING_VERSION, "nodes": {"node_a": broken, "node_b": healthy}}),
+            encoding="utf-8",
+        )
+        before = path.read_text(encoding="utf-8")
+        bindings = self.bindings()
+        self.assertEqual(bindings.broken.get("node_a"), "origin")
+        self.assertEqual(bindings.check(_provider()), (False, REASON_UNREADABLE))
+        # 健康节点与原生节点不因局部损坏受牵连。
+        self.assertEqual(bindings.check(_provider("node_b", api_keys=("sk-healthy",))), (True, ""))
+        self.assertEqual(bindings.check(_provider(api_type="astrbot_native")), (True, ""))
+        # 重载时不得把这条记录改写成"全新登记"，也不得覆盖文件。
+        bindings.bind_configured([_provider(base_url=HOST_B)])
+        bindings.remember("node_a", HOST_B, KEYS_OLD)
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
+        self.assertEqual(self.bindings().check(_provider()), (False, REASON_UNREADABLE))
+
+    def test_entry_with_broken_keys_shape_is_not_first_use(self):
+        path = self.root / BINDING_FILE
+        path.write_text(
+            json.dumps(
+                {
+                    "version": BINDING_VERSION,
+                    "nodes": {"node_a": {"origin": origin_of(HOST_A), "keys": "not-a-list"}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        bindings = self.bindings()
+        self.assertEqual(bindings.broken.get("node_a"), "keys")
+        self.assertEqual(bindings.check(_provider()), (False, REASON_UNREADABLE))
+        self.assertIn("node_a", json.loads(path.read_text(encoding="utf-8"))["nodes"])
 
     def test_same_host_path_change_is_allowed(self):
         bindings = self.bindings()
@@ -342,6 +412,44 @@ class SchedulerGateTests(unittest.IsolatedAsyncioTestCase):
             await scheduler.invoke(moved, GenerationRequest("QA synthetic endpoint check"))
         self.assertEqual(caught.exception.code, REASON_ORIGIN_CHANGED)
         self.assertEqual(_Adapter.calls, [])
+
+    async def test_rotated_old_key_cannot_reach_another_origin(self):
+        """F2a 端到端：合法轮换之后再出现旧 Key，必须在发请求之前被拒。"""
+        bindings = CredentialBindings(self.root)
+        bindings.bind_configured([_provider()])
+        rotated = _provider(base_url=HOST_B, api_keys=KEYS_NEW)
+        await self._scheduler(_runtime([rotated]), bindings).invoke(
+            rotated, GenerationRequest("画面需求"),
+        )
+        self.assertEqual(len(_Adapter.calls), 1)
+        stale = _provider(base_url=HOST_C, api_keys=KEYS_OLD)
+        scheduler = self._scheduler(_runtime([stale]), bindings)
+        with self.assertRaises(ProviderError) as caught:
+            await scheduler.invoke(stale, GenerationRequest("画面需求"))
+        self.assertEqual(caught.exception.code, REASON_ORIGIN_CHANGED)
+        # 旧凭据一次都没有出站。
+        self.assertEqual([call[1] for call in _Adapter.calls], list(KEYS_NEW))
+
+    async def test_broken_entry_blocks_before_any_request(self):
+        """F2b 端到端：局部损坏的节点在发请求之前被拦，状态文件不被改写。"""
+        path = self.root / BINDING_FILE
+        path.write_text(
+            json.dumps(
+                {"version": 3, "nodes": {"node_a": {"origin": "", "keys": list(key_digests(KEYS_OLD))}}}
+            ),
+            encoding="utf-8",
+        )
+        before = path.read_text(encoding="utf-8")
+        provider = _provider(base_url=HOST_B)
+        scheduler = self._scheduler(_runtime([provider]), bindings=CredentialBindings(self.root))
+        task = _task()
+        self.assertEqual(scheduler._credential_scoped(task, [provider]), [])
+        self.assertEqual(task.errors, [f"credential:node_a:{REASON_UNREADABLE}"])
+        with self.assertRaises(ProviderError) as caught:
+            await scheduler.invoke(provider, GenerationRequest("画面需求"))
+        self.assertEqual(caught.exception.code, REASON_UNREADABLE)
+        self.assertEqual(_Adapter.calls, [])
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
 
     async def test_untouched_node_still_generates(self):
         bindings = CredentialBindings(self.root)

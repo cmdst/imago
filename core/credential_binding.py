@@ -12,11 +12,15 @@
   等第一次真正发请求。
 * 判定只看**这一把 Key 是否见过**，不看"整串指纹是否变化"：多 Key 调换顺序、
   只改其中一把、临时加一把，都不会被当成"用户换了一把新 Key"。
-* 目标主机变了而提交的 Key 里有**任何一把**以前绑定在该节点上，就拒绝在该节点上
-  发送请求（``credential_origin_changed``）；只有当提交的 Key 全部是没见过的
-  新凭据时，才视为用户知情并重新绑定。
+* 每把 Key **记住它第一次被看到的主机**；目标主机变了而提交的 Key 里有**任何
+  一把**属于别的主机，就拒绝在该节点上发送请求（``credential_origin_changed``）。
+  只有全部 Key 都没见过时才算"用户知情的新凭据"，而这次登记**不会**抹掉历史：
+  正常轮换到新主机之后，旧 Key 仍然只能在它原来的主机上使用。
 * 原生节点（AstrBot 托管凭据）与无 Key 节点不受影响；同一主机上换路径（``/v1``
   → ``/v1beta``）不算换域。
+* 状态文件里已有该节点、但记录本身不可判定（缺 ``origin``、``keys`` 结构损坏）时，
+  **不当作首次登记**：只保守阻断这一条节点（``credential_binding_unreadable``），
+  原记录按字节保留以便人工修复；其他健康节点与原生节点不受牵连。
 
 状态文件位于插件数据目录（``plugin_data/imago_fusion/node_credentials.json``），属
 运行时状态，不进安装包、不进配置 Schema；它可随插件数据一起备份/恢复。写失败只
@@ -33,7 +37,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 BINDING_FILE = "node_credentials.json"
-BINDING_VERSION = 2
+BINDING_VERSION = 3
 REASON_ORIGIN_CHANGED = "credential_origin_changed"
 REASON_UNREADABLE = "credential_binding_unreadable"
 
@@ -95,43 +99,87 @@ def key_digests(api_keys) -> tuple[str, ...]:
     return tuple(sorted(digests))
 
 
+def _entry(origin: str, digests) -> dict:
+    """新建一条归一化记录：当前主机 + 逐把指纹 + 每把指纹的历史归属。"""
+    keys = sorted(set(digests))
+    return {
+        "origin": origin,
+        "keys": keys,
+        "seen": {digest: origin for digest in keys},
+    }
+
+
 class CredentialBindings:
     """``plugin_data/imago_fusion/node_credentials.json`` 的读写与判定。"""
 
     def __init__(self, data_dir):
         self.path = Path(data_dir) / BINDING_FILE
         self.entries: dict[str, dict] = {}
+        # 文件里有这个节点、但记录不可判定（缺 origin / keys 结构坏）：保守阻断它，
+        # 但绝不把原始形状改写成"全新登记"。
+        self.broken: dict[str, str] = {}
         self.load_error = ""
+        # 未归一化的原始条目，flush 时原样带回：损坏/未知字段不因我们写别的节点而丢失。
+        self._raw_nodes: dict[str, object] = {}
         self._load()
 
     # -- 持久化 ---------------------------------------------------------
     def _load(self) -> None:
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            raw_text = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return
         except Exception as exc:  # 损坏/无权限都不该拦住任务
+            self.load_error = type(exc).__name__
+            return
+        try:
+            raw = json.loads(raw_text)
+        except Exception as exc:
             self.load_error = type(exc).__name__
             return
         entries = raw.get("nodes") if isinstance(raw, dict) else None
         if not isinstance(entries, dict):
             self.load_error = "shape"
             return
+        self._raw_nodes = entries
         for node_id, entry in entries.items():
-            if not isinstance(node_id, str) or not isinstance(entry, dict):
+            if not isinstance(node_id, str) or not node_id:
                 continue
-            origin = str(entry.get("origin") or "")
+            if not isinstance(entry, dict):
+                self.broken[node_id] = "shape"
+                continue
+            origin = str(entry.get("origin") or "").strip()
+            keys_raw = entry.get("keys")
+            opaque = bool(entry.get("key_fingerprint")) and not keys_raw
+            if not isinstance(keys_raw, (list, tuple)):
+                if opaque:
+                    keys_raw = ()
+                else:
+                    # 有记录但 keys 不是列表：结构损坏，不能当"没有记录"。
+                    self.broken[node_id] = "keys"
+                    continue
             if not origin:
+                # 有记录却没有可用的 origin：无法判定归属 ⇒ 保守阻断，不重写。
+                self.broken[node_id] = "origin"
                 continue
-            keys = [
-                str(item)
-                for item in (entry.get("keys") or ())
-                if isinstance(item, str) and item
-            ]
-            normalized = {"origin": origin, "keys": sorted(set(keys))}
-            if not keys and entry.get("key_fingerprint"):
-                # v1 状态文件只存了"整串指纹"，无法逐把比对。保留为不透明标记：
-                # 同主机照常允许并升级成逐把指纹；换主机一律按旧凭据处理（保守）。
+            seen: dict[str, str] = {}
+            raw_seen = entry.get("seen")
+            if isinstance(raw_seen, dict):
+                for digest, where in raw_seen.items():
+                    if isinstance(digest, str) and digest and isinstance(where, str) and where:
+                        seen[digest] = where
+            for item in keys_raw:
+                if isinstance(item, str) and item:
+                    # 旧版本只记了"这批 Key 属于这个 origin"：按此补齐历史归属。
+                    seen.setdefault(item, origin)
+            normalized: dict[str, object] = {
+                "origin": origin,
+                "keys": sorted(seen),
+                "seen": seen,
+            }
+            if opaque:
+                # v1 状态文件只存了"整串指纹"，无法逐把比对：同主机照常允许并升级
+                # 成逐把指纹；换主机一律按旧凭据处理（保守）。
                 normalized["opaque"] = True
             self.entries[node_id] = normalized
 
@@ -140,13 +188,19 @@ class CredentialBindings:
             # 状态文件读不出来时**不覆盖**它：覆盖等于把"当前配置里的地址"当成
             # 权威，正好放行"宿主改址 + 重载"这一条。留给人恢复或显式删除。
             return
-        payload = {
-            "version": BINDING_VERSION,
-            "nodes": {
-                node_id: {"origin": str(entry.get("origin") or ""), "keys": list(entry.get("keys") or ())}
-                for node_id, entry in self.entries.items()
-            },
-        }
+        nodes: dict[str, object] = dict(self._raw_nodes)
+        for node_id, entry in self.entries.items():
+            payload: dict[str, object] = {
+                "origin": str(entry.get("origin") or ""),
+                "keys": list(entry.get("keys") or ()),
+            }
+            seen = entry.get("seen")
+            if isinstance(seen, dict) and seen:
+                payload["seen"] = dict(seen)
+            if entry.get("opaque"):
+                payload["opaque"] = True
+            nodes[node_id] = payload
+        payload_doc = {"version": BINDING_VERSION, "nodes": nodes}
         tmp_name = ""
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -154,7 +208,7 @@ class CredentialBindings:
                 prefix=".node_credentials-", dir=str(self.path.parent),
             )
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False, sort_keys=True)
+                json.dump(payload_doc, handle, ensure_ascii=False, sort_keys=True)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.chmod(tmp_name, 0o600)
@@ -185,7 +239,8 @@ class CredentialBindings:
         """在 ``initialize()`` 里为已配置节点固定"首次见到的主机 + 凭据指纹"。
 
         只补登记、绝不覆盖已有绑定：正因为不覆盖，"宿主把地址改走再重载"才会在
-        ``check()`` 里被判成换域，而不是被这次初始化顺手登记成新主机。
+        ``check()`` 里被判成换域，而不是被这次初始化顺手登记成新主机。已经在状态
+        文件里但记录不可判定的节点**不重新登记**（那等于静默修写原记录）。
         """
         if self.load_error:
             # 读不出既有绑定就无法"固定原址"，此时不登记、不落盘：这一轮所有
@@ -196,9 +251,9 @@ class CredentialBindings:
             node_id, origin, digests = self._facts(provider)
             if not node_id or not origin or not digests:
                 continue
-            if node_id in self.entries:
+            if node_id in self.broken or node_id in self.entries:
                 continue
-            self.entries[node_id] = {"origin": origin, "keys": sorted(digests)}
+            self.entries[node_id] = _entry(origin, digests)
             changed = True
         if changed:
             self._flush()
@@ -210,77 +265,106 @@ class CredentialBindings:
             # 原生节点（宿主托管凭据）、无 Key 节点、相对/非 http 地址：不属于本
             # 模块的管辖范围，交给既有校验。
             return True, ""
-        if self.load_error:
-            # 状态读不出来 ⇒ 无法证明"这把 Key 以前属于哪个主机"。保守拒绝：只停
-            # 这一个节点，原因码可归因，恢复路径写在 README（还原备份或删文件重登记）。
+        if self.load_error or node_id in self.broken:
+            # 状态读不出来、或这个节点的记录不可判定 ⇒ 无法证明"这把 Key 以前属于
+            # 哪个主机"。保守拒绝：只停这一个节点，恢复路径写在 README。
             return False, REASON_UNREADABLE
         entry = self.entries.get(node_id)
         if entry is None:
             # 首次见到：按当前主机登记（老配置升级不会因此被拦）。
-            self.entries[node_id] = {"origin": origin, "keys": sorted(digests)}
+            self.entries[node_id] = _entry(origin, digests)
             self._flush()
             return True, ""
-        bound_keys = set(entry.get("keys") or ())
-        if entry.get("origin") == origin:
-            if not bound_keys.issuperset(digests) or entry.get("opaque"):
-                entry["keys"] = sorted(bound_keys | set(digests))
-                entry.pop("opaque", None)
-                self._flush()
+        if entry.get("opaque"):
+            if entry.get("origin") != origin:
+                return False, REASON_ORIGIN_CHANGED
+            entry.pop("opaque", None)
+            entry["keys"] = sorted(set(entry.get("keys") or ()) | set(digests))
+            seen = entry.setdefault("seen", {})
+            for digest in digests:
+                seen.setdefault(digest, origin)
+            self._flush()
             return True, ""
-        if bound_keys & set(digests) or entry.get("opaque"):
-            # 主机变了，而提交的凭据里有以前绑定过的：这正是"悄悄把旧凭据发往新域"。
+        seen = entry.setdefault("seen", {})
+        if any(seen.get(digest, origin) != origin for digest in digests):
+            # 主机变了，而提交的凭据里有以前绑定在别的主机上的：这正是"悄悄把旧
+            # 凭据发往新域"。历史归属不会被合法轮换抹掉。
             return False, REASON_ORIGIN_CHANGED
-        # 主机变了、提交的每把 Key 都是没见过的：用户显式换了新凭据，重新绑定。
-        entry["origin"] = origin
-        entry["keys"] = sorted(digests)
-        self._flush()
+        changed = False
+        for digest in digests:
+            if digest not in seen:
+                seen[digest] = origin
+                changed = True
+        if entry.get("origin") != origin:
+            # 全部是新凭据 ⇒ 用户知情换域：更新当前主机，但 seen 里旧 Key 的归属原样
+            # 保留，它们仍然不能在别的主机出站。
+            entry["origin"] = origin
+            changed = True
+        if changed:
+            entry["keys"] = sorted(seen)
+            self._flush()
         return True, ""
 
     def origin_change_blocked(self, node_id: str, base_url: str, api_keys) -> bool:
         """保存前的镜像判定：换域且提交的 Key 里有旧凭据就为真（不写状态）。"""
         origin = origin_of(base_url)
         digests = set(key_digests(api_keys))
+        node_id = str(node_id or "")
         if not node_id or not origin or not digests:
             return False
-        entry = self.entries.get(str(node_id))
+        entry = self.entries.get(node_id)
         if entry is None:
             return False
-        if entry.get("origin") == origin:
-            return False
-        return bool(set(entry.get("keys") or ()) & digests or entry.get("opaque"))
+        if entry.get("opaque"):
+            return entry.get("origin") != origin
+        seen = entry.get("seen") or {}
+        return any(seen.get(digest, origin) != origin for digest in digests)
 
     def remember(self, node_id: str, base_url: str, api_keys) -> None:
         """插件页保存成功后的登记（语义与 ``check`` 相同，绝不静默换域）。
 
         保存其他设置（地址与凭据都没变）不会移动已有绑定；换域但沿用旧 Key 也不会
-        被这次登记"重新授权"——只有全部 Key 都是新凭据时才重新绑定。
+        被这次登记"重新授权"——只有全部 Key 都是新凭据时才重新绑定，而且旧 Key 的
+        历史归属仍然保留。记录不可判定的节点不在这里被修写。
         """
         origin = origin_of(base_url)
         digests = sorted(set(key_digests(api_keys)))
         if not node_id or not origin or not digests:
             return
         node_id = str(node_id)
-        if self.load_error:
-            # 读不出既有绑定时不登记：否则保存动作本身就成了"重新授权"。
+        if self.load_error or node_id in self.broken:
+            # 读不出/读不懂既有绑定时不登记：否则保存动作本身就成了"重新授权"。
             return
         entry = self.entries.get(node_id)
         if entry is None:
-            self.entries[node_id] = {"origin": origin, "keys": digests}
+            self.entries[node_id] = _entry(origin, digests)
             self._flush()
             return
-        bound_keys = set(entry.get("keys") or ())
-        if entry.get("origin") == origin:
-            if not bound_keys.issuperset(digests) or entry.get("opaque"):
-                entry["keys"] = sorted(bound_keys | set(digests))
-                entry.pop("opaque", None)
-                self._flush()
+        if entry.get("opaque"):
+            if entry.get("origin") != origin:
+                return
+            entry.pop("opaque", None)
+            entry["keys"] = sorted(set(entry.get("keys") or ()) | set(digests))
+            seen = entry.setdefault("seen", {})
+            for digest in digests:
+                seen.setdefault(digest, origin)
+            self._flush()
             return
-        if bound_keys & set(digests) or entry.get("opaque"):
+        seen = entry.setdefault("seen", {})
+        if any(seen.get(digest, origin) != origin for digest in digests):
             # 换域但仍是旧凭据：保持原绑定不动，交给运行时 ``check`` 拒绝。
             return
-        entry["origin"] = origin
-        entry["keys"] = digests
-        self._flush()
+        changed = False
+        for digest in digests:
+            if digest not in seen:
+                seen[digest] = origin
+                changed = True
+        if entry.get("origin") != origin:
+            entry["origin"] = origin
+            changed = True
+        if changed:
+            entry["keys"] = sorted(seen)
+            self._flush()
 
     def forget(self, node_id: str) -> None:
         if str(node_id) in self.entries:
