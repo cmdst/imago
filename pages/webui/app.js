@@ -9,7 +9,7 @@ const $=s=>document.querySelector(s);
 
 const state={
   personas:[],personaSources:{},current:'',personaCreating:false,personaDeleting:false,
-  tasks:[],providers:[],primary:'',storedPrimary:'',providerSaving:false,providerRenaming:false,
+  tasks:[],providers:[],primary:'',storedPrimary:'',storedPrimaryNode:'',providerSaving:false,providerRenaming:false,
   primaryChosen:false,originalIds:new Set(),originalPrimary:'',
   catalog:{version:1,api_types:[],groups:[],thinking_values:[],thinking_labels:{}},
   groupValues:{},chatProviders:[],
@@ -512,7 +512,7 @@ function renderProviders(){
     summary.innerHTML='<p class="summary-empty">尚未添加图片生成节点，提交绘图会被拒绝。</p>';
   }else if(!state.primary){
     summary.innerHTML='<p class="summary-error">没有可用的绘图节点（全部停用或配置不完整），提交绘图会被拒绝。</p>';
-  }else if(state.storedPrimary&&state.storedPrimary!==state.primary){
+  }else if(state.storedPrimary&&state.storedPrimaryNode!==state.primary){
     summary.innerHTML=`<p class="summary-warn">存储主节点「${escapeHtml(state.storedPrimary)}」已停用或配置不完整，当前生效：「${escapeHtml(state.primary)}」。</p>`;
   }else{
     summary.innerHTML=`<p class="summary-ok">当前主节点：「${escapeHtml(state.primary)}」；其余启用节点按回退顺序尝试。</p>`;
@@ -796,7 +796,7 @@ function removeProvider(index){
   state.expanded=new Set([...state.expanded].filter(i=>i!==index).map(i=>i>index?i-1:i));
   if(state.primary===item.id){
     const available=state.providers.filter(node=>node.enabled&&node.complete);
-    const next=available.find(node=>node.id===state.storedPrimary)
+    const next=available.find(node=>node.id===state.storedPrimaryNode)
       ||available.sort((a,b)=>(Number(a.fallback_order)||0)-(Number(b.fallback_order)||0))[0];
     state.primary=next?.id||'';
     state.primaryChosen=false;

@@ -321,6 +321,25 @@ def test_disabled_rename_keeps_its_key_binding_and_does_not_activate_it(env):
     assert "disabled" not in plugin.bindings.entries
 
 
+def test_disabled_template_primary_can_be_renamed_and_then_deleted(env):
+    plugin, call = env
+    plugin.raw_config.update(providers=[node("live"), node("template")], template_override=True)
+    plugin.store.set_primary_provider_id("template/model-override")
+    view = call("providers")[1]
+    assert view["primary_provider_id"] == view["stored_primary_node_id"] == "template"
+    plugin.raw_config["providers"][1]["enabled"] = False
+    status, body = call("providers/rename", body={"id": "template", "new_id": "renamed"})
+    assert status == 200, body
+    assert body["stored_primary_provider_id"] == "renamed/model-override"
+    assert body["stored_primary_node_id"] == "renamed"
+    assert body["primary_provider_id"] == "live"
+    assert body["providers"][1]["primary_disabled"] is True
+    status, body = call("providers/save", body={"deleted_provider_ids": ["renamed"]})
+    assert status == 200, body
+    assert body["stored_primary_provider_id"] == ""
+    assert body["primary_provider_id"] == "live"
+
+
 def test_rename_preflight_never_writes_on_unsafe_changes_or_stale_destination(env):
     plugin, call = env
     plugin.raw_config["providers"] = [node(), node("ambiguous/model")]

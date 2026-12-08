@@ -961,6 +961,21 @@ class PageAPI:
                 continue
         return items
 
+    def _primary_node_id(self, reference: str, rows) -> str:
+        """Keep a disabled template identifiable without treating it as routable."""
+        if not reference:
+            return ""
+        prefix, separator, model = reference.partition("/")
+        if separator and model.strip() and _as_bool(self.plugin.raw_config.get("template_override", False), False)[0]:
+            prefix = prefix.strip()
+            matches = [row for row in rows if isinstance(row, Mapping) and _text(row.get("id", "")).strip() == prefix]
+            if len(matches) == 1 and _text(matches[0].get("api_type", "")).strip() != "astrbot_native":
+                if _provider_enabled(matches[0]) and _provider_complete(matches[0]):
+                    return prefix
+                if not any(isinstance(row, Mapping) and _text(row.get("id", "")).strip() == reference for row in rows):
+                    return prefix
+        return reference
+
     def _snapshot(self) -> dict[str, Any]:
         raw_items = self.plugin.raw_config.get("providers", []) or []
         configured: list[dict[str, Any]] = []
@@ -1017,13 +1032,14 @@ class PageAPI:
         usable = [entry for _index, entry in candidates if entry["enabled"] and entry["complete"]]
         usable_ids = {entry["id"] for entry in usable}
         # 冻结语义（captain 纠偏）：存储主节点仍然有效时优先；只有失效才按回退顺序补位。
-        if stored_primary and stored_primary in usable_ids:
-            effective = stored_primary
+        stored_node = self._primary_node_id(stored_primary, raw_items)
+        if stored_node and stored_node in usable_ids:
+            effective = stored_node
         else:
             effective = usable[0]["id"] if usable else ""
         for entry in configured:
             entry["primary"] = entry["id"] == effective
-            entry["primary_disabled"] = bool(stored_primary and entry["id"] == stored_primary and stored_primary != effective)
+            entry["primary_disabled"] = bool(stored_node and entry["id"] == stored_node and stored_node != effective)
 
         chat_providers = self._chat_providers()
         optimizer = self.plugin.raw_config.get("optimizer_config", {}) or {}
@@ -1055,6 +1071,7 @@ class PageAPI:
             **group_snapshots,
             "primary_provider_id": effective,
             "stored_primary_provider_id": stored_primary,
+            "stored_primary_node_id": stored_node,
             "chat_providers": chat_providers,
             "optimizer_provider_id": str(optimizer.get("optimizer_provider_id", "")),
             "vision_provider_id": vision_provider_id,
@@ -1109,9 +1126,7 @@ class PageAPI:
         if stored_before == old_id:
             primary = new_id
         elif (
-            separator and model.strip() and prefix.strip() == old_id and stored_before not in by_id
-            and _as_bool(raw.get("template_override", False), False)[0]
-            and _text(row.get("api_type", "")).strip() != "astrbot_native"
+            separator and model.strip() and self._primary_node_id(stored_before, before) == old_id
         ):
             primary = f"{new_id}/{model}"
 
@@ -1647,7 +1662,8 @@ class PageAPI:
         else:
             primary = stored_primary
         # 仅当被删除的正是存储主节点、且本次没有明确指定新主节点时，才清空存储值。
-        clear_stored_primary = bool(stored_primary and stored_primary in declared_deleted and not primary_present)
+        stored_node = self._primary_node_id(stored_primary, old_items)
+        clear_stored_primary = bool(stored_node in declared_deleted and not primary_present)
         if clear_stored_primary:
             primary = ""
         current_ids = {entry["id"] for entry in saved} if saved is not None else (set(old_by_id) - declared_deleted)
