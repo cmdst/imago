@@ -18,12 +18,13 @@ IMAGO·FUSION 是 **IMAGO·映相** 骨架与 **大香蕉（astrbot_plugin_big_b
 
 ## v1.4.3 的收拢（先迁移、再换代码）
 
-`1.4.3` 把散在十处的历史口径收成一套契约。**升级必须先跑迁移器**（交付包外的 `tools/migrate_v143.py`，默认 dry-run），不能无损时它会在**写入前**阻断并给出稳定原因码：
+`1.4.3` 把散在十处的历史口径收成一套契约。**从 1.4.1 / 1.4.2 升级必须先跑迁移器**（源码路径 `tools/migrate_v143.py`，交付件是与 tar 同目录的 `migrate_v143.py`，默认 dry-run），不能无损时它会在**写入前**阻断并给出稳定原因码：
 
 ```bash
-# 工具在发布包外；先校验包外工具，再对旧配置预检
-python /path/to/package-outside/tools/migrate_v143.py --config data/config/imago_fusion_config.json          # 预检
-python /path/to/package-outside/tools/migrate_v143.py --config data/config/imago_fusion_config.json --apply   # 写入（0600 原字节备份）
+# PACKAGE_DIR 是已校验的交件目录，CONFIG 是已核验的旧配置，MIG_ORIGINAL 是未占用的受保护备份路径。
+python "$PACKAGE_DIR/migrate_v143.py" --config "$CONFIG" --backup "$MIG_ORIGINAL" --json
+# 仅在预检零退出且结果符合预期时执行；否则停在旧版。
+python "$PACKAGE_DIR/migrate_v143.py" --config "$CONFIG" --backup "$MIG_ORIGINAL" --json --apply
 ```
 
 - **百度两个能力合并成 `baidu_config`**：一套凭据 + 两个开关（增强尺寸不变、放大长宽各 2×），共享超时/代理/容量；增强有效上限 `min(共享,10)` MB、放大 `min(共享,4)` MB。
@@ -54,15 +55,15 @@ python /path/to/package-outside/tools/migrate_v143.py --config data/config/imago
 ### A. 全新安装（没有旧配置、没有 `node_credentials.json`）
 
 1. 把 `imago_fusion` 放入 AstrBot 插件目录并加载，在管理台启用。
-2. 新装**不会**自动登记任何凭据；先在插件管理台把首个节点的地址与 Key **显式保存一次**，看到 `bindings.registered` 后再绘图。
+2. 新装**不会**自动登记任何凭据；在插件管理台确认首个节点的可信地址、实际输入可信 Key 并显式保存，确认该节点在 `bindings.registered` 且无绑定写入失败后再绘图。
 3. 打开百度能力前先确认控制台已勾选对应能力；未填整对 Key 时两个开关即使打开也**零请求、零费用**。
 
 ### B. 从 1.4.1 / 1.4.2 升级（必须先迁移、再换代码）
 
 1. **整目录备份**旧插件与 `data/config/imago_fusion_config.json`，并单独备份 `plugin_data/imago_fusion/node_credentials.json`（若存在）；记下原文件的权限与属主。
-2. 用**包外**已校验的 `tools/migrate_v143.py` 先预检，再 `--apply`；预检未通过时**停在旧版**，不要先覆盖代码。命令见「v1.4.3 的收拢」。
+2. 用已校验的**包外侧车**（与 tar 同级的 `migrate_v143.py`）先预检，再 `--apply`；预检未通过时**停在旧版**，不要先覆盖代码。命令见「v1.4.3 的收拢」。
 3. 确认备份可用后，按受控替换流程换上新插件目录（不要原地解压覆盖）。
-4. 重载后按「凭据与主机绑定」逐节点显式保存一次；旧配置里的已登记绑定随 `node_credentials.json` 一起还原，**不要删状态文件**。
+4. 保留原有绑定文件；未改且已有可信原址记录的节点不重新登记。未登记的 HTTP 节点按下文核实原目标、实际重填 Key 并检查登记回执；**不要删状态文件**。
 5. 确认两个百度开关的实际状态与计费预期；先跑一次无费用合成检查，再放真实任务。
 
 ### C. 从更早的 1.4.3 候选（含 R8）升级
@@ -115,7 +116,7 @@ python /path/to/package-outside/tools/migrate_v143.py --config data/config/imago
 **一句话**：读与写分开。**发送前只做只读复核**（有可信记录就比对、没有就拒绝），**登记只发生在插件管理台里显式保存该节点时**，而且必须写进状态文件才算数。因此「宿主面板只改地址并重载」「只是改了别的设置」「Key 换了个顺序」都不会把旧 Key 授权到新主机。
 
 - **绑定粒度是每一把 Key**：`api_keys` 里每个 Key 单独取 `sha256` 前 16 位，按**集合**比较（与顺序无关；散列的是 Key 的实际字节，因此**区分大小写**）。因此多 Key 换序、删掉一把、再加一把旧 Key 都不会被当成「换了新凭据」，仍然拒绝发往新主机。
-- **没登记就发不出去**：插件加载/重载**只读取**状态文件，不会因为「当前配置里有地址和 Key」就自动登记。未登记的节点在发送前被拦下，原因码 `credential_binding_unregistered`，告警里给恢复路径（到插件管理台打开「节点配置」，确认该节点的地址与 Key 后**保存一次**）。升级到 1.4.3 后如果节点还没重新保存过，第一次绘图会被这样拦一次，属预期行为。
+- **没登记就发不出去**：插件加载/重载**只读取**状态文件，不会因为「当前配置里有地址和 Key」就自动登记。未登记的节点在发送前被拦下，原因码 `credential_binding_unregistered`，先独立核对可信原目标，再在**插件管理台 → 节点配置实际重填可信 Key** 并显式保存；核对该节点在 `bindings.registered` 且无绑定写入失败，确认可用后才开始任务。空白、`********`、改无关项、宿主普通保存/重载或只恢复可写都不算。已有可信原址记录的不重登记，`astrbot_native` 不参与。
 - **哪些保存算「显式登记」**：新建节点、重填/提交 Key、改地址（含从空地址变成有地址）、勾选清空 Key。只是把整表原样保存（节点行没变、也没提交 Key）不算——它不会登记新节点，也不会把之前失败的提案补写进去。`astrbot_native` 节点不登记（鉴权由 AstrBot Provider 托管）。
 - **同主机改路径放行**：`https://api.invalid/v1` → `https://api.invalid/v2` 属于同一 origin（同协议、同主机、同端口），照常可用；手动反代（含 `127.0.0.1:8317` 这类本地地址）也是新的 origin，第一次配置即登记。
 - **换域时怎么恢复**：在该节点上**填一个新主机真正要用的 Key**（或先勾选「清空 API Key」把旧凭据清掉），保存即可。填回旧主机的 Key 同样会被拒——服务端分不清「这 Key 是不是新主机发的」，按最保守处理。
@@ -124,6 +125,8 @@ python /path/to/package-outside/tools/migrate_v143.py --config data/config/imago
 - **整个文件读不出来**：权限问题、非 JSON、顶层形状不对时，插件不会「当作第一次见」放行，而是按无法判定处理——所有**带 Key 的非原生节点**在这一轮被拦下，原因码 `credential_binding_unreadable`，告警里带恢复路径：**用已核对过字节、权限与属主的原件恢复 `node_credentials.json`**；恢复前不要启动真实任务。**不要用删除文件当解封**——删掉受信状态会让所有节点回到未登记，既不能证明历史归属，也会把「配置被改过」这一事实抹掉。无 Key / `astrbot_native` 节点照常跑；此时**文件本身一个字节都不写**。
 - **绑定状态写不进去（`credential_binding_unpersisted`）**：**先落盘、再放行**——显式保存触发的新归属必须在 `node_credentials.json` 里真的写成功，插件才认；写失败时内存回滚到保存前的可信状态，插件页会在 `warnings` 里如实回一条 `credential_binding_unpersisted`（不静默吞掉），该节点在发送前被拦下（恢复路径：检查插件数据目录是否可写——磁盘、权限、只读挂载，处理完再保存一次）。这条没落盘的归属不会被当前进程、下一次检查、重新加载后的新实例、或随后一次无关保存当成已授权；已经落盘的健康节点与 `astrbot_native` 节点照常可用。
 - **单条记录不可判定**：`origin` 缺失或不可用、`keys` 类型不对，或者 1.4.3 自己写出的记录里 `seen`（每把 Key 的首次归属）损坏、缺一条、甚至整段缺失——都只算「**这个节点**不可判定」：该节点在发送前被拦下（同样 `credential_binding_unreadable`、适配器 0 次调用），**不会被当成首次使用重新登记，也不会被静默补齐**；历史归属绝不会用「当前配置里的地址」推出来。读取和保存都不会改写这条记录；只有**别的健康节点**发生合法更新、整个文件被重新序列化时，这条坏记录才作为**原对象原样保留**（其余条目可能被重写，因此这时不要指望整个文件字节不变）。修好或还原这条记录后重载即可恢复。手动代理、`astrbot_native`（地址与鉴权由 AstrBot Provider 决定）、没有 Key 或没有地址的节点都不受换域这条约束。
+
+- **删除回执**：只有节点出现在 `bindings.forgotten` 才证明绑定已持久清除（没有 `bindings.deleted`）；`bindings.absent` 表示原无，`bindings.unforgotten` 表示未能清除，若同在 `bindings.unreadable` 则状态不可判定。HTTP 200 仅表示配置/主节点保存成功；遇未清除或不可判定保留现场，不靠重载、强删文件或放宽权限核销。
 
 **绑定状态文件**：`plugin_data/imago_fusion/node_credentials.json`（权限 0600；`version` 字段记录格式版本，`nodes.<节点>` 下只存 `origin`、逐把 Key 的截断哈希 `keys`，以及**每把 Key 的首次归属主机** `seen`；不含 Key 明文，也不含 base_url 之外的任何内容）。它属于插件数据，可随 `plugin_data/imago_fusion/` 一起备份；恢复时**连文件一起还原**即可继续沿用既有绑定。**不要手工编辑这个文件**：给某条记录补 `seen`／改 `origin` 都可能让内容看似合法、实际历史对不上；要修就还原**已核对字节、权限与属主**的备份。**删除它不是恢复路径**：删掉等于把全部节点打回未登记，重载不会自动重建，且无法再证明旧归属；如果怀疑配置被改过，先停任务、核对 `base_url` 与 Key，再从备份恢复，**不要删**。
 
