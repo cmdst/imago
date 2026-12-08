@@ -844,6 +844,7 @@ function applySnapshot(result){
   state.providers=Array.isArray(result.providers)?result.providers.map(normalizeProvider):[];
   state.primary=result.primary_provider_id||'';
   state.storedPrimary=result.stored_primary_provider_id||'';
+  state.storedPrimaryNode=result.stored_primary_node_id||state.storedPrimary;
   state.originalPrimary=state.storedPrimary;
   state.originalIds=new Set(state.providers.map(item=>item.id));
   state.primaryChosen=false;
