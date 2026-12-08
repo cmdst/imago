@@ -1334,7 +1334,7 @@ class UploadPersonaIdTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 400, payload)
         self.assertEqual(payload["message"], "persona_id 无效")
         self.assertFalse(payload["success"])
-        self.assertEqual(list(self.plugin.store.references.iterdir()), [], "空 ID 不得落盘")
+        self.assertFalse(self.plugin.store.references.exists(), "空 ID 不得创建图池根目录")
 
     async def test_overlong_persona_id_is_rejected(self):
         status, payload = await self._post(

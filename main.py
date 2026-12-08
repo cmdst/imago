@@ -4,6 +4,8 @@ import asyncio
 import base64
 from datetime import datetime
 import hashlib
+import re
+from inspect import isawaitable
 import time
 import uuid
 from pathlib import Path
@@ -35,7 +37,10 @@ from .core.config import (
     style_arg_consumed,
 )
 from .core.dedup import DEDUPE_WINDOW_SECONDS, is_duplicate_request, request_fingerprint
-from .core.errors import ConfigurationError, DuplicateRequest, QuotaError, safe_creation_error_message
+from .core.errors import (
+    CharacterSelectionError, ConfigurationError, DuplicateRequest, QuotaError, SummaryError,
+    safe_creation_error_message,
+)
 from .core.models import (
     DrawTask,
     GenerationRequest,
@@ -47,7 +52,10 @@ from .core.models import (
 from .core import compress as reference_compress
 from .core import diagnostics as attempt_diagnostics
 from .core import echo as echo_guard
+from .core.images import caption_media
 from .core.network import fetch_reference, materialize_result
+from .core.persona_lookup import companion_capacity, match_personas, split_photo_target, suggest_personas
+from .core.persona_resolve import persona_prompt, resolve_persona, runner_persona_id
 from .core.references import ReferencePlanner, quoted_reply_missing_images
 from .core.route_identity import (
     RouteIdentity,
@@ -62,7 +70,11 @@ from .core.prompting import (
     SUMMARY_SYSTEM,
     VISION_SYSTEM,
     caption_system_text,
+    clip_prompt_text,
     compose_persona_prompt,
+    compose_collage_prompt,
+    collage_optimizer_input,
+    collage_optimizer_system,
     fallback_caption_system,
     merge_camera_request,
     optimizer_system,
@@ -99,7 +111,11 @@ PENDING_PHOTO = "📸 正在为当前人设「{persona}」拍摄，请稍后…�
 FOREGROUND_REFERENCE_TIMEOUT = 30.0
 
 
-@register("imago_fusion", "Wolfycz", "IMAGO·FUSION：映相骨架 + AstrBot 原生 Provider（反代网页端）绘图", "1.4.3")
+def _persona_image_mime(filename: str) -> str:
+    return {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}.get(Path(filename).suffix.lower(), "image/png")
+
+
+@register("imago_fusion", "Wolfycz", "IMAGO·FUSION：映相骨架 + AstrBot 原生 Provider（反代网页端）绘图", "1.5.0")
 class ImagoFusion(Star):
     _STAGE_LABELS = {
         TaskStage.QUEUED: "排队中",
@@ -231,6 +247,11 @@ class ImagoFusion(Star):
         api = PageAPI(self)
         for route, handler, methods, desc in (
             ("/imago_fusion/personas", api.personas, ["GET"], "获取 Persona 列表"),
+            ("/imago_fusion/personas/create", api.create_local_persona, ["POST"], "新建本地角色"),
+            ("/imago_fusion/personas/delete", api.delete_local_persona, ["POST"], "删除本地角色"),
+            ("/imago_fusion/tasks", api.tasks, ["GET"], "获取最近任务"),
+            ("/imago_fusion/task-image", api.task_image, ["GET"], "查看已交付成品"),
+            ("/imago_fusion/providers/rename", api.rename_provider, ["POST"], "安全重命名节点"),
             ("/imago_fusion/detail", api.detail, ["GET"], "获取 Persona 素材详情"),
             ("/imago_fusion/upload", api.upload, ["POST"], "上传 Persona 参考图"),
             ("/imago_fusion/delete", api.delete, ["POST"], "删除 Persona 参考图"),
@@ -250,8 +271,10 @@ class ImagoFusion(Star):
             timezone_name = str(self.context.get_config().get("timezone", "")).strip()
             if timezone_name:
                 return datetime.now(ZoneInfo(timezone_name)).date().isoformat()
-        except Exception:
-            pass
+        except Exception as exc:
+            if not getattr(self, "_quota_tz_warned", False):
+                self._quota_tz_warned = True
+                logger.warning("[ImagoFusion] 时区配置不可用，回退系统时区 type=%s", type(exc).__name__)
         return datetime.now().astimezone().date().isoformat()
 
     @staticmethod
@@ -360,6 +383,9 @@ class ImagoFusion(Star):
         """只向用户和主 LLM 返回任务创建阶段的可公开原因（逻辑在 core/errors.py）。"""
         return safe_creation_error_message(exc)
 
+    def _log_creation_failure(self, event, exc: Exception) -> None:
+        logger.warning("%s 创建绘图任务失败 type=%s", self._log_prefix(event), type(exc).__name__)
+
     def _tasks_for_event(self, event, identity: RouteIdentity | None = None):
         """按**冻结**身份查任务（不再读活事件；status 等只读入口就地冻结）。"""
         return self._tasks_for_identity(identity or freeze_route_identity(event))
@@ -444,58 +470,114 @@ class ImagoFusion(Star):
         return text
 
     async def get_persona_prompt(self, persona_id: str) -> str:
+        if persona_id.casefold().startswith("local:"):
+            name = persona_id[6:]
+            if name not in self.store.list_local_names():
+                return ""
+            return f"本地角色：{name}。请勿虚构未提供的外貌。"
         manager = getattr(self.context, "persona_manager", None)
         for method_name in ("get_persona_v3_by_id", "get_persona", "get_persona_by_id"):
             method = getattr(manager, method_name, None)
-            if callable(method):
-                value = await method(persona_id) if asyncio.iscoroutinefunction(method) else method(persona_id)
-                if not value:
-                    continue
-                if isinstance(value, dict):
-                    # v3 Personality 为 dict-like，prompt 字段即 system prompt。
-                    prompt = value.get("prompt", "")
-                else:
-                    # 旧版 Persona（SQLModel）字段为 system_prompt。
-                    prompt = getattr(value, "prompt", "") or getattr(value, "system_prompt", "")
-                if prompt:
-                    return str(prompt)
+            if not callable(method):
+                continue
+            try:
+                value = method(persona_id)
+                if isawaitable(value):
+                    value = await value
+            except Exception as exc:
+                self._debug("[ImagoFusion] Persona 查询失败 method=%s type=%s", method_name, type(exc).__name__)
+                continue
+            prompt = persona_prompt(value)
+            if prompt:
+                return prompt
         return ""
 
     async def list_persona_ids(self):
-        manager = getattr(self.context, "persona_manager", None)
-        values = getattr(manager, "personas_v3", []) or []
+        manager = getattr(getattr(self, "context", None), "persona_manager", None)
         result = set()
-        for value in values:
+        for value in getattr(manager, "personas_v3", []) or []:
             if isinstance(value, dict):
                 persona_id = value.get("persona_id") or value.get("id") or value.get("name")
             else:
-                persona_id = getattr(value, "persona_id", getattr(value, "id", ""))
-            if persona_id:
+                persona_id = getattr(value, "persona_id", None) or getattr(value, "id", None) or getattr(value, "name", None)
+            if persona_id and not str(persona_id).casefold().startswith("local:"):
                 result.add(str(persona_id))
         return sorted(result)
+
+    async def _character_registry(self) -> dict[str, str]:
+        host_names = await self.list_persona_ids()
+        names = {name: name for name in host_names}
+        occupied = {name.casefold() for name in host_names}
+        local_names = getattr(self.store, "list_local_names", None)
+        if callable(local_names):
+            for name in local_names():
+                if name.casefold() not in occupied:
+                    names[name] = self.store.local_persona_id(name)
+        return names
+
+    async def _named_character(self, name: str, registry: dict[str, str]):
+        character_id = registry.get(name)
+        if not character_id:
+            suggestions = suggest_personas(name, registry)
+            hint = f"；接近的名字：{'、'.join(suggestions)}" if suggestions else ""
+            raise CharacterSelectionError(f"找不到该角色（请使用完整名称）{hint}")
+        prompt = await self.get_persona_prompt(character_id)
+        if not prompt:
+            raise CharacterSelectionError("角色没有可用的人设提示词")
+        return character_id, prompt, name
+
+    def _companion_capacity(self, cfg) -> tuple[int, int]:
+        providers = available_providers(cfg)
+        bindings = getattr(self, "bindings", None)
+        if bindings is not None:
+            providers = [p for p in providers if bindings.check(p)[0]]
+        primary_id = self.store.get_primary_provider_id()
+        if primary_id and matches_template(providers, primary_id, enabled=cfg.template_override):
+            primary_id = primary_id.partition("/")[0]
+        primary = next((p for p in providers if p.id == primary_id), None)
+        if primary is None and providers:
+            primary = providers[0]
+        slots = int(getattr(primary, "reference_image_limit", 0) or 0)
+        return companion_capacity(cfg.max_companions, slots), slots
 
     def _summary_image_urls(self, persona_id: str, reference_names=None):
         names = reference_names or []
         return [str(self.store.reference_path(persona_id, str(name))) for name in names]
 
+    @staticmethod
+    def _checked_summary(value: str) -> str:
+        value = str(value or "").strip()
+        if len(value) < 12 or value.upper().startswith("EMPTY") or any(mark in value for mark in ("?", "？")):
+            snippet = clip_prompt_text(redact(value), 60) or "（空回复）"
+            raise SummaryError(f"摘要未返回可用外观描述（{snippet}），请补充参考图或人设提示词后重试")
+        return value
+
     async def _generate_summary(self, persona_id: str, prompt: str, umo: str = "", reference_names=None) -> str:
         images = self._summary_image_urls(persona_id, reference_names)
         vision_provider_id = load_config(self.raw_config).vision_provider_id
+        evidence = ""
         if images and vision_provider_id:
             try:
-                evidence = await self._chat(umo, VISION_SYSTEM, vision_user_prompt(len(images)), images, vision_provider_id, "persona_vision")
-                summary_input = summary_user_prompt(prompt, evidence)
-                summary = await self._chat(umo, SUMMARY_SYSTEM, summary_input, purpose="persona_summary_with_vision")
-                return summary
+                evidence = self._checked_summary(await self._chat(
+                    umo, VISION_SYSTEM, vision_user_prompt(len(images)), images, vision_provider_id, "persona_vision",
+                ))
             except Exception as exc:
+                if persona_id.startswith("local:"):
+                    raise SummaryError("本地角色识图失败，未生成摘要；请检查参考图与识图 Provider") from None
                 self._debug("[ImagoFusion] 多模态外观摘要失败，回退纯文本 type=%s", type(exc).__name__)
-        summary_input = summary_user_prompt(prompt)
-        return await self._chat(umo, SUMMARY_SYSTEM, summary_input, purpose="persona_summary_text")
+        summary = await self._chat(
+            umo, SUMMARY_SYSTEM, summary_user_prompt(prompt, evidence),
+            purpose="persona_summary_with_vision" if evidence else "persona_summary_text",
+        )
+        return self._checked_summary(summary)
 
     async def rebuild_summary(self, persona_id: str, reference_names=None) -> str:
         prompt = await self.get_persona_prompt(persona_id)
-        if not prompt: raise ValueError("Persona 不存在或 prompt 为空")
+        if not prompt:
+            raise ValueError("Persona 不存在或 prompt 为空")
         names = [str(value) for value in (reference_names or [])]
+        if persona_id.startswith("local:") and not (names and load_config(self.raw_config).vision_provider_id):
+            raise SummaryError("本地角色重建摘要需要勾选该角色的参考图并配置识图 Provider，也可手工设置摘要")
         summary = await self._generate_summary(persona_id, prompt, reference_names=names)
         return self.store.set_summary(persona_id, prompt, summary, manual=False, reference_names=names)["summary"]
 
@@ -509,10 +591,8 @@ class ImagoFusion(Star):
         来源只用于观测（``人格图库 ... source=`` 与 ``runtime["persona_source"]``）：
         ``umo_forced`` = 会话偏好（SP）强制；``conversation`` = 会话覆盖；
         ``runner_config`` = 命中 runner 配置；``implicit_default`` = 宿主 implicit
-        默认；其余一律 ``unknown`` 而**不猜**。强制来源以 resolver 交回的
-        ``force_applied_persona_id``（宿主按 SP 判定）为准，配置文件里残留的
-        ``session_service_config.persona_id`` 不参与判定；每层还要与胜出者核对，
-        对不上就 ``unknown``。
+        默认；其余一律 ``unknown``。旧宿主以 resolver 的强制返回值为据；
+        4.30.3 以消息配置快照或宿主 override 证据为据。旧配置遗留字段不参与判定。
         """
         manager = getattr(self.context, "persona_manager", None)
         resolver = getattr(manager, "resolve_selected_persona", None)
@@ -529,13 +609,13 @@ class ImagoFusion(Star):
             if cid:
                 conversation = await conversation_manager.get_conversation(umo, cid)
                 conversation_persona_id = getattr(conversation, "persona_id", None) or None
-        except Exception:
-            pass
+        except Exception as exc:
+            self._debug("[ImagoFusion] 无法读取会话 Persona，使用宿主配置解析 type=%s", type(exc).__name__)
         config = {}
         try:
             config = self.context.get_config(umo=umo) or {}
-        except Exception:
-            config = {}
+        except Exception as exc:
+            logger.warning("[ImagoFusion] 无法读取会话配置，回退宿主默认 type=%s", type(exc).__name__)
         provider_settings = {}
         try:
             # 与主链 _decorate_llm_request 对齐：主链
@@ -547,34 +627,21 @@ class ImagoFusion(Star):
                 config,
                 self.context.get_config(),
             )
-        except Exception:
-            provider_settings = {}
-        # 强制来源**只能**取自宿主 resolver 交回的 ``force_applied_persona_id``
-        # （宿主用会话偏好 SP 判它）。配置文件里那份 ``session_service_config``
-        # 可能是旧版本残留：t5 现场出现过「SP 无 force、旧配置仍写着 persona_id、
-        # 会话人格实际胜出」，此时按配置贴 umo_forced 就是错标。
-        runner_persona_id = self._runner_persona_id(config)
-        persona_id, persona, host_forced, host_webchat = await resolver(
+        except Exception as exc:
+            self._debug("[ImagoFusion] 无法读取宿主 Provider 默认配置 type=%s", type(exc).__name__)
+        resolution = await resolve_persona(
+            manager,
             umo=umo,
             conversation_persona_id=conversation_persona_id,
-            platform_name=identity.platform_name or event.get_platform_name(),
+            platform_name=identity.platform_name,
             provider_settings=provider_settings,
+            runner_persona_id=self._runner_persona_id(config),
         )
-        webchat_default = host_webchat if isinstance(host_webchat, bool) else False
-        source = self._persona_source(
-            forced_persona_id=host_forced,
-            conversation_persona_id=conversation_persona_id,
-            runner_persona_id=runner_persona_id,
-            persona_id=str(persona_id or ""),
-            webchat_default=webchat_default,
-        )
-        persona_id = str(persona_id or "")
-        prompt = str(
-            getattr(persona, "prompt", "")
-            or (persona.get("prompt", "") if isinstance(persona, dict) else "")
-        )
-        if not persona_id or not prompt: raise ValueError("Persona 不存在或 prompt 为空")
-        return persona_id, prompt, source
+        persona_id = resolution.persona_id
+        prompt = persona_prompt(resolution.persona)
+        if not persona_id or not prompt or persona_id.casefold().startswith("local:"):
+            raise ValueError("Persona 不存在或 prompt 为空")
+        return persona_id, prompt, resolution.source
 
     async def _resolve_persona_detail(self, event, identity: RouteIdentity | None = None):
         """``_resolve_persona`` 的兼容别名（旧调用点/旧测试按这个名字调用）。"""
@@ -639,20 +706,7 @@ class ImagoFusion(Star):
         更老的形状（persona 直接挂在 ``agent_runner`` 下）也兼容读，但两者都没有时
         返回空串——"没有来源信号"，交给系统默认去判定。
         """
-        if not isinstance(config, dict):
-            return ""
-        agent_runner = config.get("agent_runner")
-        if not isinstance(agent_runner, dict):
-            return ""
-        runner_config = agent_runner.get("config")
-        if not isinstance(runner_config, dict):
-            runner_config = agent_runner
-        if agent_runner.get("runner_type") == "local":
-            persona = runner_config.get("persona")
-            value = persona.get("persona_id") if isinstance(persona, dict) else None
-        else:
-            value = runner_config.get("persona_id")
-        return str(value or "").strip()
+        return runner_persona_id(config)
 
     @classmethod
     def _persona_source(
@@ -689,7 +743,7 @@ class ImagoFusion(Star):
             return attempt_diagnostics.PERSONA_SOURCE_IMPLICIT
         return attempt_diagnostics.PERSONA_SOURCE_UNKNOWN
 
-    async def _submit(self, event, prompt: str, *, persona=False, resolved_persona=None, count=1, aspect_ratio="", size="", extra_params="", style="", plain_draw_tool=False, identity: RouteIdentity | None = None):
+    async def _submit(self, event, prompt: str, *, persona=False, resolved_persona=None, count=1, aspect_ratio="", size="", extra_params="", style="", plain_draw_tool=False, identity: RouteIdentity | None = None, companions="", target_name=""):
         """创建后台绘图/Persona 图片任务。
 
         引用消息在事件阶段前台解析（extractor 依赖事件生命周期内的平台能力，
@@ -716,6 +770,20 @@ class ImagoFusion(Star):
         # 单轮重复调用防护：同一触发消息 + 同一画面内容已有在途/刚结束任务时不再
         # 重复创建（主 LLM 可能在同一轮内连续调用两次同一工具，导致双份生成扣费）。
         requested_style = str(style or "").strip().lower()
+        members = []
+        if companions:
+            names = list(dict.fromkeys(name.strip() for name in re.split(r"[,，、]", companions) if name.strip()))
+            capacity, _ = self._companion_capacity(cfg)
+            if not names or len(names) > capacity:
+                raise CharacterSelectionError(f"当前节点及配置最多允许 {capacity} 名客串角色")
+            if resolved_persona is None:
+                resolved_persona = await self._resolve_persona_detail(event, identity=identity)
+            registry = await self._character_registry()
+            for name in names:
+                member = await self._named_character(name, registry)
+                if member[0] == resolved_persona[0]:
+                    raise CharacterSelectionError("客串角色不能与主角相同")
+                members.append(member)
         fingerprint = request_fingerprint(
             "persona" if persona else "draw",
             prompt,
@@ -724,6 +792,7 @@ class ImagoFusion(Star):
             aspect_ratio,
             extra_params,
             requested_style,
+            *([target_name, tuple(item[0] for item in members)] if target_name or members else []),
         )
         trigger_message_id = identity.message_id
         if self._is_duplicate_submission(identity, fingerprint, trigger_message_id):
@@ -795,6 +864,10 @@ class ImagoFusion(Star):
                 else attempt_diagnostics.PERSONA_SOURCE_UNKNOWN
             )
             task.runtime["persona_alias"] = self._persona_alias(task.persona_id)
+        if target_name:
+            task.runtime["specified_persona"] = True
+        if members:
+            task.runtime["companion_members"] = tuple(members)
         charged = 0
         if task.owner_user_id:
             try:
@@ -1148,8 +1221,11 @@ class ImagoFusion(Star):
                 cached
                 and str(cached.get("source_hash") or "") == self.store.prompt_hash(task.persona_prompt)
             )
-            summary = cached["summary"] if cached else (await self._generate_summary(task.persona_id, task.persona_prompt, task.umo))
-            if not cached: self.store.set_summary(task.persona_id, task.persona_prompt, summary, manual=False)
+            generated = not cached and not task.persona_id.startswith("local:")
+            summary = cached["summary"] if cached else ""
+            if generated:
+                summary = await self._generate_summary(task.persona_id, task.persona_prompt, task.umo)
+                self.store.set_summary(task.persona_id, task.persona_prompt, summary, manual=False)
             # B 腿凭证：只在**本任务**内绑定 task_id / persona_id / prompt 摘要 / 来源，
             # 并标记 verified。降级阶段只做纯比较读取，零模型调用（没有视觉 provider
             # 也能降级，§5.1）。
@@ -1163,8 +1239,27 @@ class ImagoFusion(Star):
                     if cached_fresh
                     else persona_store.IDENTITY_SOURCE_GENERATED
                 ),
-                verified=bool(cached_fresh or not cached),
+                verified=bool(cached_fresh or generated),
             )
+            members = task.runtime.get("companion_members", ())
+            identities = []
+            if members:
+                identities.append((task.persona_id, summary))
+                verified = [(task.persona_id, summary)] if cached_fresh or generated else []
+                for member_id, member_prompt, name in members:
+                    member_cache = self.store.get_summary(member_id, member_prompt)
+                    if member_cache and member_cache.get("source_hash") == self.store.prompt_hash(member_prompt):
+                        member_summary = member_cache["summary"]
+                        verified.append((name, member_summary))
+                    elif member_id.startswith("local:"):
+                        # 没有经过验证的本地角色摘要时，仅让模型按该角色自己的参考图作画。
+                        member_summary = ""
+                    else:
+                        member_summary = await self._generate_summary(member_id, member_prompt, task.umo)
+                        self.store.set_summary(member_id, member_prompt, member_summary, manual=False)
+                        verified.append((name, member_summary))
+                    identities.append((name, member_summary))
+                task.runtime["collage_identities"] = tuple(verified)
             dynamic = task.request.prompt
             base_dynamic = dynamic
             optimizer_applied = False
@@ -1172,6 +1267,9 @@ class ImagoFusion(Star):
                 self.scheduler.set_stage(task, TaskStage.OPTIMIZING_PROMPT)
                 optimizer_system_prompt = optimizer_system(cfg.optimizer_prompt, resolved_style, persona=True)
                 optimizer_input = persona_optimizer_input(summary, dynamic)
+                if identities:
+                    optimizer_system_prompt = collage_optimizer_system(cfg.optimizer_prompt, resolved_style)
+                    optimizer_input = collage_optimizer_input(identities, dynamic)
                 try:
                     optimized = await self._chat(
                         task.umo,
@@ -1195,7 +1293,12 @@ class ImagoFusion(Star):
                         type(exc).__name__,
                     )
                     dynamic = base_dynamic
-            if optimizer_applied or not cfg.fallback_style_injection:
+            if identities:
+                task.request.prompt = compose_collage_prompt(
+                    identities, dynamic, style=resolved_style,
+                    fallback_suffix=cfg.fallback_style_injection and not optimizer_applied,
+                )
+            elif optimizer_applied or not cfg.fallback_style_injection:
                 # 副脑正常完成：风格/视角已由副脑消化，纯拼接不注入后缀；
                 # 开关关闭：降级路径同样保持原始描述。
                 task.request.prompt = compose_persona_prompt(summary, dynamic)
@@ -1248,7 +1351,7 @@ class ImagoFusion(Star):
                     )
                     self._log_persona_library(task, warn=True)
                     raise
-                mime = {".png":"image/png",".jpg":"image/jpeg",".webp":"image/webp",".gif":"image/gif"}.get(Path(name).suffix.lower(), "image/png")
+                mime = _persona_image_mime(name)
                 persona_references.append(ImageInput(data, mime, Path(name).name))
             self._record_persona_library(
                 task,
@@ -1256,6 +1359,35 @@ class ImagoFusion(Star):
                 pool=len(persona_references),
                 skipped=scan.skipped,
             )
+            if members:
+                groups = [(task.persona_id, len(persona_references))]
+                skipped = scan.skipped
+                for member_id, _, name in members:
+                    member_scan = self.store.scan_references(member_id)
+                    skipped += member_scan.skipped
+                    if member_scan.status == persona_store.REFERENCE_STATUS_ERROR:
+                        self._record_persona_library(task, status=member_scan.status, pool=len(persona_references), skipped=skipped, reason=member_scan.reason)
+                        self._log_persona_library(task, warn=True)
+                        raise persona_store.PersonaReferenceError(member_scan.reason or "enum_failed")
+                    group_size = 0
+                    for entry in member_scan.entries:
+                        filename = str(entry["name"])
+                        try:
+                            data = self.store.read_reference(member_id, filename)
+                        except persona_store.PersonaReferenceError as exc:
+                            self._record_persona_library(task, status=persona_store.REFERENCE_STATUS_ERROR, pool=len(persona_references), skipped=skipped, reason=exc.reason)
+                            self._log_persona_library(task, warn=True)
+                            raise
+                        persona_references.append(ImageInput(data, _persona_image_mime(filename), filename))
+                        group_size += 1
+                    groups.append((name, group_size))
+                    logger.info(
+                        "%s task=%s 合照角色图库 alias=%s status=%s pool=%d skipped=%d",
+                        self._log_prefix(task.runtime.get("source_event")), task.id[:8],
+                        self._persona_alias(member_id), member_scan.status, group_size, member_scan.skipped,
+                    )
+                task.runtime["persona_reference_groups"] = groups
+                self._record_persona_library(task, status=scan.status if not persona_references else persona_store.REFERENCE_STATUS_OK, pool=len(persona_references), skipped=skipped)
             task.runtime["persona_references"] = persona_references
         elif use_optimizer:
             # 普通绘图经副脑（generate_fusion_image 且「普通绘图也走副脑」开启，见
@@ -1454,34 +1586,27 @@ class ImagoFusion(Star):
                     conversation_persona_id = getattr(conv, "persona_id", None) if conv else None
             except Exception:
                 conversation_persona_id = None
-            event = task.runtime.get("source_event")
-            platform_name = ""
-            if event is not None:
-                getter = getattr(event, "get_platform_name", None)
-                if callable(getter):
-                    try:
-                        platform_name = getter() or ""
-                    except Exception:
-                        platform_name = ""
+            identity = task.runtime.get("route_identity")
+            platform_name = identity.platform_name if identity else ""
+            if identity is None:
+                getter = getattr(task.runtime.get("source_event"), "get_platform_name", None)
+                platform_name = getter() if callable(getter) else ""
+            config = {}
             provider_settings = {}
             try:
-                # 与主链 _decorate_llm_request 对齐：主链
-                # cfg = config.provider_settings or get_config(umo).get("provider_settings")
-                # 两个分支都是「会话命中的 UMO 配置」（多配置文件按 umop 路由），
-                # 从不读全局默认配置。配文人设必须与主链同一数据源，否则多配置文件
-                # 场景下会解析成默认配置的人设，配文口吻与正常对话错位。
-                provider_settings = persona_provider_settings(
-                    self.context.get_config(umo=task.umo),
-                    self.context.get_config(),
-                )
-            except Exception:
-                provider_settings = {}
-            resolved_id, persona, _, _ = await manager.resolve_selected_persona(
+                config = self.context.get_config(umo=task.umo) or {}
+                provider_settings = persona_provider_settings(config, self.context.get_config())
+            except Exception as exc:
+                self._debug("[ImagoFusion] 配文人设配置读取失败 type=%s", type(exc).__name__)
+            resolution = await resolve_persona(
+                manager,
                 umo=task.umo,
                 conversation_persona_id=conversation_persona_id,
-                platform_name=platform_name,
+                platform_name=platform_name or "",
                 provider_settings=provider_settings,
+                runner_persona_id=self._runner_persona_id(config),
             )
+            resolved_id, persona = resolution.persona_id, resolution.persona
             if persona is None:
                 self._debug(
                     "%s task=%s 配文人设解析为空 resolved_id=%s",
@@ -1490,11 +1615,7 @@ class ImagoFusion(Star):
                     str(resolved_id or ""),
                 )
                 return ""
-            prompt = (
-                persona.get("prompt", "")
-                if isinstance(persona, dict)
-                else getattr(persona, "prompt", "")
-            )
+            prompt = "" if resolved_id.casefold().startswith("local:") else persona_prompt(persona)
             self._debug(
                 "%s task=%s 配文人设来源=session resolved_id=%s prompt_len=%d",
                 self._log_prefix(task.runtime.get("source_event")),
@@ -1503,7 +1624,8 @@ class ImagoFusion(Star):
                 len(str(prompt or "")),
             )
             return str(prompt or "").strip()
-        except Exception:
+        except Exception as exc:
+            self._debug("[ImagoFusion] 配文人设解析失败，回退默认口吻 type=%s", type(exc).__name__)
             return ""
 
     async def _caption_system(self, task: DrawTask, *, has_images: bool = True) -> str:
@@ -1516,7 +1638,7 @@ class ImagoFusion(Star):
         v1.4.3：配文**不再**接任何历史/记忆上下文（退役 ChatMemory 适配），因此
         这里没有任何上下文标签约定；预生成与最终投递两个时点都只带任务局部信息。
         """
-        persona_prompt = (task.persona_prompt or "").strip()
+        persona_prompt = "" if task.runtime.get("specified_persona") else (task.persona_prompt or "").strip()
         persona_source = "task" if persona_prompt else ""
         if not persona_prompt:
             persona_prompt = await self._session_persona_prompt(task)
@@ -1529,12 +1651,14 @@ class ImagoFusion(Star):
             len(persona_prompt),
             has_images,
         )
-        return caption_system_text(persona_prompt, has_images)
+        media = task.runtime.get("caption_media") if has_images else ""
+        return caption_system_text(persona_prompt, has_images, media) if media else caption_system_text(persona_prompt, has_images)
 
     async def _caption_provider_id(self, task: DrawTask) -> str:
         try:
             return await self.context.get_current_chat_provider_id(task.umo) or ""
-        except Exception:
+        except Exception as exc:
+            self._debug("[ImagoFusion] 会话配文节点不可用 type=%s", type(exc).__name__)
             return ""
 
     async def _pregen_caption(self, task: DrawTask) -> str:
@@ -1813,6 +1937,8 @@ class ImagoFusion(Star):
                     pregen_task.cancel()
             if not caption and not (generation_success and cfg.llm_caption_pregen):
                 # 同步配文：失败场景始终生成失败版；成功且未启用预生成时生成成功版。
+                if output_paths:
+                    task.runtime["caption_media"] = await asyncio.to_thread(caption_media, output_paths)
                 caption = await self._build_caption(task, generation_success, usable_output_count)
             if caption:
                 if generation_success:
@@ -2328,7 +2454,7 @@ class ImagoFusion(Star):
         active = set(self.scheduler.tasks) if self.scheduler else set()
         self.store.prune_task_cache(load_config(self.raw_config).temp_cache_bytes, protected=active)
 
-    @filter.command_group("imago_fusion", desc=COMMAND_DESCRIPTIONS["imago_fusion"])
+    @filter.command_group("imago_fusion", alias={"imago"}, desc=COMMAND_DESCRIPTIONS["imago_fusion"])
     def imago_fusion_group(self): pass
 
     @imago_fusion_group.group("quota", desc=COMMAND_DESCRIPTIONS["imago_fusion quota"])
@@ -2346,7 +2472,7 @@ class ImagoFusion(Star):
     @quota_group.command("show", desc=COMMAND_DESCRIPTIONS["imago_fusion quota show"])
     async def quota_show(self, event: AstrMessageEvent):
         try:
-            snapshot = self.quota_store.inspect(self._event_user_id(event), self._quota_policy())
+            snapshot = self.quota_store.inspect(self._event_user_id(event), self._quota_policy(), persist_refresh=False)
             if snapshot.blocked:
                 message = "当前无法使用绘图功能。"
             elif snapshot.unlimited:
@@ -2382,9 +2508,18 @@ class ImagoFusion(Star):
             except (TypeError, ValueError) as exc:
                 raise ValueError("额度必须是整数") from exc
             user_id = self._quota_target_user_id(event, target)
-            snapshot = self.quota_store.adjust(user_id, operation, amount, self._quota_policy())
-            action = {"add": "增加", "del": "扣除", "set": "设置"}[operation]
-            return f"已为用户 {user_id} {action}额度 {max(0, int(amount))}；当前余额 {snapshot.quota}。"
+            before, snapshot = self.quota_store.adjust_with_previous_balance(
+                user_id, operation, amount, self._quota_policy(),
+            )
+            if operation == "set":
+                return f"已为用户 {user_id} 把额度设为 {snapshot.quota}（原 {before}）。"
+            if operation == "add":
+                return f"已为用户 {user_id} 增加额度 {snapshot.quota - before}；当前余额 {snapshot.quota}。"
+            deducted = before - snapshot.quota
+            text = f"已为用户 {user_id} 扣除额度 {deducted}；当前余额 {snapshot.quota}。"
+            if deducted < amount:
+                text += "原余额不足，额度已归零。"
+            return text
         except Exception as exc:
             return self._safe_creation_error(exc)
 
@@ -2414,7 +2549,7 @@ class ImagoFusion(Star):
             "[开始绘图]",
             "- /imago_fusion draw <画面描述>  普通绘图或参考图改图",
             "- /f画 <画面描述>  普通绘图快捷入口",
-            "- /imago_fusion photo <画面要求>  让当前人设出镜",
+            "- /imago_fusion photo [角色名] <画面要求>  让当前人设或指定角色出镜",
             "- /f拍照 <画面要求>  人设出镜快捷入口",
             "",
             "[任务与额度]",
@@ -2423,7 +2558,7 @@ class ImagoFusion(Star):
             "- /imago_fusion quota sign  每日签到领取额度",
             "",
             "[Persona 素材]",
-            "- /imago_fusion ref-upload  为当前人设上传参考图（同条消息附图）",
+            "- /imago_fusion ref-upload [角色名]  为指定或当前角色上传参考图（管理员，同条消息附图）",
             "- /imago_fusion summary-show  查看当前人设外观摘要",
             "- /imago_fusion summary-rebuild  重新生成外观摘要",
             "- /imago_fusion summary-set <外观摘要>  手工设置外观摘要",
@@ -2438,6 +2573,7 @@ class ImagoFusion(Star):
                 "- /imago_fusion quota add <用户 ID> <整数>  增加额度",
                 "- /imago_fusion quota del <用户 ID> <整数>  扣除额度",
                 "- /imago_fusion quota set <用户 ID> <整数>  设置额度",
+                "- /imago_fusion provider-enable/disable <节点 ID>  启停节点，保留配置",
             ])
         lines.extend([
             "",
@@ -2476,37 +2612,40 @@ class ImagoFusion(Star):
             await self._submit(event, prompt, identity=identity)
             yield event.plain_result(PENDING_DRAW)
         except Exception as exc:
+            self._log_creation_failure(event, exc)
             yield event.plain_result(f"无法创建任务：{self._safe_creation_error(exc)}")
 
     @imago_fusion_group.command("photo", desc=COMMAND_DESCRIPTIONS["imago_fusion photo"])
     async def photo_command(self, event: AstrMessageEvent, action: GreedyStr):
+        async for result in self._photo(event, action, allow_named=True):
+            yield result
+
+    async def _photo(self, event, action: str, *, allow_named: bool):
+        identity = freeze_route_identity(event)
         try:
-            # 身份必须在 Persona 解析（首个 await）之前冻结：t1 已证这段 await
-            # 期间替换事件会让任务归属落到后一个人身上。
-            identity = freeze_route_identity(event)
-            # t11 R1-08：这里必须用**三元组**预解析。历史实现走二元组兼容入口，
-            # 拿到的 persona 是对的（取库确实是权威人格），但"谁选的"这一项被丢掉，
-            # 到 ``_submit`` 只剩 unknown —— 命令与工具/快捷入口于是各报一种来源。
-            # 一次解析、原样带入，不重复解析也不事后补猜。
-            resolved_persona = await self._resolve_persona(event, identity=identity)
-            await self._submit(
-                event,
-                action,
-                persona=True,
-                resolved_persona=resolved_persona,
-                identity=identity,
-            )
-            yield event.plain_result(PENDING_PHOTO.format(persona=resolved_persona[0]))
+            registry = await self._character_registry() if allow_named else {}
+            picked = split_photo_target(action, registry)
+            if picked:
+                name, action = picked
+                character_id, prompt, _ = await self._named_character(name, registry)
+                await self._submit(event, action, persona=True, resolved_persona=(character_id, prompt, attempt_diagnostics.PERSONA_SOURCE_EXPLICIT), identity=identity, target_name=name)
+                yield event.plain_result(f"📸 正在为「{name}」拍摄，请稍后……")
+            else:
+                resolved = await self._resolve_persona(event, identity=identity)
+                await self._submit(event, action, persona=True, resolved_persona=resolved, identity=identity)
+                yield event.plain_result(PENDING_PHOTO.format(persona=resolved[0]))
         except Exception as exc:
+            self._log_creation_failure(event, exc)
             yield event.plain_result(f"无法创建任务：{self._safe_creation_error(exc)}")
 
     @filter.command("f画", desc=COMMAND_DESCRIPTIONS["f画"])
     async def draw_shortcut(self, event: AstrMessageEvent, prompt: GreedyStr):
         async for result in self.draw_command(event, prompt): yield result
 
-    @filter.command("f拍照", desc=COMMAND_DESCRIPTIONS["f拍照"])
+    @filter.command("f拍照", alias={"拍照"}, desc=COMMAND_DESCRIPTIONS["f拍照"])
     async def photo_shortcut(self, event: AstrMessageEvent, action: GreedyStr):
-        async for result in self.photo_command(event, action): yield result
+        async for result in self._photo(event, action, allow_named=False):
+            yield result
 
     @imago_fusion_group.command("summary-show", desc=COMMAND_DESCRIPTIONS["imago_fusion summary-show"])
     async def summary_show(self, event: AstrMessageEvent):
@@ -2534,15 +2673,26 @@ class ImagoFusion(Star):
         except Exception as exc:
             yield event.plain_result(self._safe_creation_error(exc))
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @imago_fusion_group.command("ref-upload", desc=COMMAND_DESCRIPTIONS["imago_fusion ref-upload"])
-    async def ref_upload(self, event: AstrMessageEvent):
+    async def ref_upload(self, event: AstrMessageEvent, target: GreedyStr = ""):
+        identity = freeze_route_identity(event)
         try:
-            persona_id, _prompt, _source = await self._resolve_persona(event)
+            name = str(target or "").strip()
+            if name:
+                persona_id = (await self._character_registry()).get(name)
+                if not persona_id:
+                    raise CharacterSelectionError("找不到该角色（请使用完整名称）")
+            else:
+                persona_id, _, _ = await self._resolve_persona(event, identity=identity)
+                name = persona_id
             components = list(event.get_messages()) if hasattr(event, "get_messages") else []
             images = await self._event_references(components, event)
-            if not images: raise ValueError("请在同一条消息中附带图片")
-            for image in images: self.store.add_reference(persona_id, image.data, image.mime_type)
-            yield event.plain_result(f"已上传 {len(images)} 张 Persona 参考图。")
+            if not images:
+                raise ValueError("请在同一条消息中附带图片")
+            for image in images:
+                self.store.add_reference(persona_id, image.data, image.mime_type)
+            yield event.plain_result(f"已为「{name}」上传 {len(images)} 张 Persona 参考图。")
         except Exception as exc:
             yield event.plain_result(self._safe_creation_error(exc))
 
@@ -2558,6 +2708,77 @@ class ImagoFusion(Star):
             return
         self.store.set_primary_provider_id(provider_id)
         yield event.plain_result(f"已将主图片生成节点设为 {provider_id}；其他节点将按配置顺序 fallback。")
+
+    def _set_provider_enabled(self, provider_id: str, enabled: bool) -> str:
+        raw = self.raw_config
+        rows = raw.get("providers", [])
+        if not isinstance(rows, list):
+            return "当前没有节点配置。"
+        for row in rows:
+            if not isinstance(row, dict) or str(row.get("id", "")).strip() != provider_id:
+                continue
+            if row.get("enabled", True) is enabled:
+                return f"节点 {provider_id} 已处于{'启用' if enabled else '停用'}状态。"
+            had_key = "enabled" in row
+            original = row.get("enabled")
+            row["enabled"] = enabled
+            try:
+                save = getattr(raw, "save_config", None)
+                if not callable(save) or save() is False:
+                    raise OSError("配置未落盘")
+            except Exception as exc:
+                if had_key:
+                    row["enabled"] = original
+                else:
+                    row.pop("enabled", None)
+                logger.warning("[ImagoFusion] 节点启停保存失败 type=%s", type(exc).__name__)
+                return "节点启停保存失败，设置未变更。"
+            return f"已{'启用' if enabled else '停用'}节点 {provider_id}；节点配置及凭据绑定保留。"
+        return "节点不存在。"
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @imago_fusion_group.command("provider-enable", desc=COMMAND_DESCRIPTIONS["imago_fusion provider-enable"])
+    async def provider_enable(self, event: AstrMessageEvent, provider_id: GreedyStr):
+        yield event.plain_result(self._set_provider_enabled(str(provider_id).strip(), True))
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @imago_fusion_group.command("provider-disable", desc=COMMAND_DESCRIPTIONS["imago_fusion provider-disable"])
+    async def provider_disable(self, event: AstrMessageEvent, provider_id: GreedyStr):
+        yield event.plain_result(self._set_provider_enabled(str(provider_id).strip(), False))
+
+    @filter.llm_tool(name="list_local_persona")
+    async def list_local_persona(self, event: AstrMessageEvent, query: str = "", limit: int = 5):
+        """查询可用于同框的本地角色和 AstrBot Persona。生成合照前先确认角色全名。
+
+        Args:
+            query(string): 可选角色名或关键词；留空列出角色。
+            limit(int): 最多返回数，范围 1–20。
+        """
+        try:
+            registry = await self._character_registry()
+            count = max(1, min(20, int(limit or 5)))
+            keyword = str(query or "").strip()
+            known = sorted(registry)
+            names = match_personas(keyword, known, limit=count) if keyword else known[:count]
+            if not names:
+                guesses = suggest_personas(keyword, known)
+                return "没有匹配的角色。" + (f"相近名称：{'、'.join(guesses)}" if guesses else "")
+            capacity, slots = self._companion_capacity(load_config(self.raw_config))
+            lines = [f"当前最多 {capacity} 名客串角色；主节点参考图上限：{slots or '不限'}。"]
+            for name in names:
+                persona_id = registry[name]
+                folder = self.store.scan_references(persona_id)
+                assets = "参考图暂不可读" if folder.status == persona_store.REFERENCE_STATUS_ERROR else f"参考图 {len(folder.entries)} 张"
+                try:
+                    status = "有外观摘要" if self.store.get_summary(persona_id, "") else "无已保存外观摘要"
+                except ValueError:
+                    status = "外观摘要暂不可读"
+                origin = "本地角色" if persona_id.startswith("local:") else "AstrBot Persona"
+                lines.append(f"- {name}（{origin}，{assets}，{status}）")
+            return "\n".join(lines)
+        except Exception as exc:
+            logger.warning("[ImagoFusion] 本地角色查询失败 type=%s", type(exc).__name__)
+            return "无法查询本地角色，请检查角色配置后重试。"
 
     @filter.llm_tool(name="generate_fusion_image")
     async def generate_fusion_image(self, event: AstrMessageEvent, prompt: str, count: int = 1, aspect_ratio: str = "", size: str = "", extra_params: str = "", style: str = ""):
@@ -2595,10 +2816,11 @@ class ImagoFusion(Star):
                     "请不要再次调用本工具；若用户还需要另一张不同的图，请提示用户单独再发一条消息。"
                     "现在请直接以当前 Persona 的语气简短回复用户。")
         except Exception as exc:
+            self._log_creation_failure(event, exc)
             return f"后台绘图任务未能创建。可告知用户的原因：{self._safe_creation_error(exc)}。请以当前 Persona 的语气简短说明失败，不要虚构任务已开始或图片已生成。"
 
     @filter.llm_tool(name="generate_fusion_persona_image")
-    async def generate_fusion_persona_image(self, event: AstrMessageEvent, action: str, count: int = 1, aspect_ratio: str = "", size: str = "", extra_params: str = "", camera: str = "", style: str = ""):
+    async def generate_fusion_persona_image(self, event: AstrMessageEvent, action: str, count: int = 1, aspect_ratio: str = "", size: str = "", extra_params: str = "", camera: str = "", style: str = "", companions: str = ""):
         """
         当用户当前消息明确提出让当前会话 Persona 自拍、拍照、发一张本人照片、以图片展示动作或场景、合影，或以其他方式本人出镜时，必须调用本工具。
         不要只用文字扮演拍照、假装已经拍好，或在未成功创建任务时声称稍后会发照片。历史中已经创建过、正在处理的画面绝对不要重复调用本工具：同一条用户消息里重复调用会被忽略，用户另发消息重复提交仍会再次扣费并生成重复图片，工具只负责创建任务，图片会由插件后台完成后另行发送。
@@ -2621,11 +2843,12 @@ class ImagoFusion(Star):
             extra_params(string): 只能填写用户明确提供的 --key value 参数；用户没有指定时留空。
             camera(string): 可选。仅当用户本轮明确要求自拍、特写或指定机位/视角时填写（如“自拍”“怼脸”“俯拍 45 度”）；留空表示用户未指定视角，插件默认采用自然第三方视角（他拍观感）。非空时会以 Camera request 明确标记并入 action。
             style(string): 仅在能明显判断成图由什么材质构成时填写：realistic(真人实拍)、real3d(照片级三维渲染：产品商品/静物/手办潮玩/模型/数字人等)、cg3d(风格化三维渲染：三维动画、游戏 CG)、illustration(手绘插画)、pixel(像素阵列)、logo(LOGO 设计：扁平矢量标志/标识)；无法明显判断时传 auto 或留空，不要猜。学派（日系/美漫/厚涂/水墨）、题材（赛博朋克/国风等）、效果（朦胧/胶片/黑白等）、形态（商品展示/分镜/贴纸，以及聊天记录/报纸/海报这类载体画面）不要塞进本参数，直接写进 prompt。
+            companions(string): 其他角色完整名称，逗号分隔。先用 list_local_persona 确认，不填主角。
         """
         action = merge_camera_request(action, camera)
         try:
             identity = freeze_route_identity(event)
-            await self._submit(event, action, persona=True, count=count, aspect_ratio=aspect_ratio, size=size, extra_params=extra_params, style=style, identity=identity)
+            await self._submit(event, action, persona=True, count=count, aspect_ratio=aspect_ratio, size=size, extra_params=extra_params, style=style, identity=identity, companions=companions)
             return ("后台 Persona 图片任务已创建并在处理中，图片完成后插件会另行发送，"
                     "你无需等待结果。同一条用户消息只会创建一个绘图任务：再次调用本工具"
                     "会被直接忽略（不会重复生成或扣费）。"
@@ -2636,6 +2859,7 @@ class ImagoFusion(Star):
                     "请不要再次调用本工具；若用户还需要另一张不同的图，请提示用户单独再发一条消息。"
                     "现在请直接以当前 Persona 的语气简短回复用户。")
         except Exception as exc:
+            self._log_creation_failure(event, exc)
             return f"后台 Persona 图片任务未能创建。可告知用户的原因：{self._safe_creation_error(exc)}。请以当前 Persona 的语气简短说明失败，不要虚构任务已开始、正在拍摄或图片已经生成。"
 
     async def terminate(self):

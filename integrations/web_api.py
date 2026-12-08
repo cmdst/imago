@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import base64
-import binascii
 import copy
+import io
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
@@ -10,9 +11,10 @@ from urllib.parse import urlsplit
 from quart import jsonify, request
 
 from ..core.config import API_TYPES, load_config
-from ..core.errors import DuplicateImage
+from ..core.errors import DuplicateImage, SummaryError, safe_creation_error_message
 from ..core.models import DEFAULT_FALLBACK_CAPTION_PROMPT
 from ..core.provider_defaults import PROVIDER_TYPE_DEFAULTS, provider_type_defaults
+from ..services.persona_store import ALLOWED_MIME, PersonaReferenceError
 
 # v1.4.3（R7-F1b）：保存响应要如实说明"归属没落盘"的恢复路径（不含任何 Key 信息）。
 _BINDING_FAILURE_HINTS_DEFAULT = (
@@ -63,6 +65,99 @@ def _err(
 MAX_UPLOAD_IMAGES = 20
 #: Persona 标识长度上限（与 :meth:`PageAPI.detail` 同一口径）。
 MAX_PERSONA_ID_CHARS = 256
+MAX_PANEL_IMAGE_BYTES = 32 * 1024 * 1024
+MAX_PANEL_IMAGE_PIXELS = 32 * 1024 * 1024
+THUMBNAIL_MAX_EDGE = 360
+_TASK_LIST_MAX = 200
+_IMAGE_FORMATS = {
+    "PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp", "GIF": "image/gif",
+    "BMP": "image/bmp", "AVIF": "image/avif",
+}
+
+
+class _PageInputError(ValueError):
+    def __init__(self, message: str, status: int = 400, code: str = "invalid_request"):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+def _input_error(error: _PageInputError):
+    return _err(str(error), error.status, code=error.code)
+
+
+async def _json_object() -> Mapping[str, Any]:
+    try:
+        body = await request.get_json(force=True)
+    except Exception as exc:
+        raise _PageInputError("请求体不是有效 JSON") from exc
+    if not isinstance(body, Mapping):
+        raise _PageInputError("请求体必须是 JSON 对象")
+    return body
+
+
+def _visible_persona_id(value: Any) -> str:
+    if not isinstance(value, str):
+        raise _PageInputError("persona_id 无效")
+    persona_id = value.strip()
+    if (
+        not persona_id or len(persona_id) > MAX_PERSONA_ID_CHARS
+        or persona_id in {".", ".."} or persona_id.casefold().startswith("local:")
+        or any(ord(char) < 32 or ord(char) == 127 for char in persona_id)
+    ):
+        raise _PageInputError("persona_id 无效")
+    return persona_id
+
+
+def _bare_image_name(value: Any) -> str:
+    if (
+        not isinstance(value, str) or not value or value in {".", ".."}
+        or any(char in value for char in ("/", "\\", "\x00"))
+    ):
+        raise _PageInputError("图片名称无效")
+    return value
+
+
+def _image_mode(value: str) -> str:
+    size = value.strip().lower()
+    if size not in {"thumb", "full"}:
+        raise _PageInputError("size 必须为 thumb 或 full")
+    return size
+
+
+def _image_payload(data: bytes, *, thumb: bool, formats=_IMAGE_FORMATS) -> tuple[bytes, str]:
+    """只允许 Pillow 识别的栅格格式；从不按扩展名或解码失败回退原图。"""
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise _PageInputError("当前运行环境无法验证图片", 503, "image_decoder_unavailable") from exc
+
+    try:
+        with Image.open(io.BytesIO(data), formats=list(formats)) as image:
+            mime = formats[image.format]
+            width, height = image.size
+            if width <= 0 or height <= 0 or width * height > MAX_PANEL_IMAGE_PIXELS:
+                raise _PageInputError("图片像素数超过上限", 413, "image_too_large")
+            if not thumb:
+                # 验证能实际解码第一帧，避免仅凭伪造格式头回显非图片；原图字节不改。
+                image.load()
+                return data, mime
+            with image.convert("RGB") as preview, io.BytesIO() as buffer:
+                preview.thumbnail((THUMBNAIL_MAX_EDGE, THUMBNAIL_MAX_EDGE), Image.Resampling.LANCZOS)
+                preview.save(buffer, "JPEG", quality=80, optimize=True)
+                return buffer.getvalue(), "image/jpeg"
+    except _PageInputError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise _PageInputError("图片像素数超过上限", 413, "image_too_large") from exc
+    except (OSError, ValueError, SyntaxError, EOFError, KeyError) as exc:
+        raise _PageInputError("图片格式不受支持或内容损坏", 415, "unsupported_image") from exc
+
+
+def _image_response(data: bytes, mime: str):
+    encoded = base64.b64encode(data).decode("ascii")
+    return _ok(mime_type=mime, base64_data=encoded, data_url=f"data:{mime};base64,{encoded}")
+
 
 _MISSING = object()
 
@@ -621,105 +716,239 @@ class PageAPI:
         self.plugin = plugin
 
     # ------------------------------------------------------------------ 人设
+    async def _host_persona_ids(self) -> set[str]:
+        list_ids = getattr(self.plugin, "list_persona_ids", None)
+        return set(await list_ids()) if callable(list_ids) else set()
+
+    async def _host_persona(self, persona_id: str) -> tuple[bool, bool, str]:
+        # 空 prompt 的宿主人设仍然保留身份；旧宿主的列表有时不包含其 lookup 项。
+        host_ids = await self._host_persona_ids()
+        exact = persona_id in host_ids
+        if not exact and any(value.casefold() == persona_id.casefold() for value in host_ids):
+            return False, True, ""
+        prompt = await self.plugin.get_persona_prompt(persona_id)
+        host_exists = exact or bool(prompt)
+        return host_exists, host_exists, prompt
+
+    async def _character(self, value: Any) -> tuple[str, str, str, str]:
+        persona_id = _visible_persona_id(value)
+        host_exists, reserved, prompt = await self._host_persona(persona_id)
+        if host_exists:
+            return persona_id, persona_id, "persona", prompt
+        # 与照片命令保留相同命名空间，但绝不把异大小写的请求重定向到宿主图库。
+        if not reserved and persona_id in self.plugin.store.list_local_names():
+            return persona_id, self.plugin.store.local_persona_id(persona_id), "local", ""
+        raise _PageInputError("Persona 不存在", 404, "persona_not_found")
+
     async def personas(self):
         try:
-            return _ok(personas=[{"id": value} for value in await self.plugin.list_persona_ids()])
+            host_ids = await self._host_persona_ids()
+            local_ids = set(self.plugin.store.list_local_names())
+            reserved = {value.casefold() for value in host_ids}
+            sources = {}
+            for value in sorted(host_ids | local_ids):
+                try:
+                    if _visible_persona_id(value) != value:
+                        continue
+                except _PageInputError:
+                    continue
+                # 兼容旧宿主：列表漏项但 lookup 可查时，同名仍以宿主为准。
+                if value in host_ids:
+                    sources[value] = "persona"
+                elif value.casefold() not in reserved:
+                    sources[value] = "persona" if await self.plugin.get_persona_prompt(value) else "local"
+            return _ok(personas=[{"id": value} for value in sources], sources=sources)
         except Exception:
             return _err("无法读取 Persona 列表", 500)
 
-    async def detail(self):
-        persona_id = str(request.args.get("persona_id", "")).strip()
-        if not persona_id or len(persona_id) > MAX_PERSONA_ID_CHARS:
-            return _err("persona_id 无效")
+    async def create_local_persona(self):
         try:
-            prompt = await self.plugin.get_persona_prompt(persona_id)
-            if not prompt:
-                return _err("Persona 不存在或 prompt 为空", 404)
-            item = self.plugin.store.get_summary(persona_id, prompt)
+            body = await _json_object()
+            name = _visible_persona_id(body.get("name"))
+            _host_exists, reserved, _prompt = await self._host_persona(name)
+            if reserved:
+                return _err("该角色属于 AstrBot，不能新建同名本地角色", 409, code="host_persona")
+            return _ok("本地角色已创建", **self.plugin.store.create_local_persona(name))
+        except _PageInputError as exc:
+            return _input_error(exc)
+        except ValueError as exc:
+            return _err(str(exc))
+        except Exception:
+            return _err("无法新增本地角色", 500)
+
+    async def delete_local_persona(self):
+        try:
+            body = await _json_object()
+            persona_id, _storage_id, source, _prompt = await self._character(body.get("persona_id"))
+            if source == "persona":
+                return _err("该角色属于 AstrBot，不能在这里删除", 409, code="host_persona")
+            self.plugin.store.delete_local_persona(persona_id)
+            return _ok("本地角色已删除", persona_id=persona_id)
+        except _PageInputError as exc:
+            return _input_error(exc)
+        except FileNotFoundError:
+            return _err("本地没有这个角色", 404)
+        except ValueError as exc:
+            return _err(str(exc))
+        except Exception:
+            return _err("无法删除本地角色", 500)
+
+    async def detail(self):
+        try:
+            persona_id, storage_id, source, prompt = await self._character(request.args.get("persona_id"))
+            item = self.plugin.store.get_summary(storage_id, prompt)
             return _ok(
                 persona_id=persona_id,
+                source=source,
                 prompt=prompt,
                 summary=(item or {}).get("summary", ""),
                 summary_manual=bool((item or {}).get("manual", False)),
-                references=self.plugin.store.list_references(persona_id),
+                references=self.plugin.store.list_references(storage_id),
             )
+        except _PageInputError as exc:
+            return _input_error(exc)
         except Exception:
             return _err("无法读取 Persona 素材", 500)
 
+    def _panel_image_max_bytes(self) -> int:
+        return min(self.plugin.store.max_upload_bytes, MAX_PANEL_IMAGE_BYTES)
+
     async def upload(self):
         try:
-            body = await request.get_json(force=True)
-            persona_id = str((body or {}).get("persona_id", "")).strip()
-            # v1.4.2 C-PERSONA：显式校验绑定目标，别把"空/超长"混进"Persona 不存在"。
-            # 上传**只**写这一个 ID 的目录：不搬旧图、不跨人格借库、不改原图。
-            if not persona_id or len(persona_id) > MAX_PERSONA_ID_CHARS:
-                return _err("persona_id 无效")
-            if not await self.plugin.get_persona_prompt(persona_id):
-                return _err("Persona 不存在", 404)
-            images = (body or {}).get("images", [])
+            body = await _json_object()
+            _persona_id, storage_id, _source, _prompt = await self._character(body.get("persona_id"))
+            images = body.get("images", [])
             if not isinstance(images, list) or not images:
                 return _err("请选择至少一张图片")
             if len(images) > MAX_UPLOAD_IMAGES:
                 return _err(f"单次最多上传 {MAX_UPLOAD_IMAGES} 张图片")
-            added = []
+            max_bytes = self._panel_image_max_bytes()
+            # 先验证整批类型和大小，避免第二张无效时已经写入第一张。
+            panel_formats = {key: mime for key, mime in _IMAGE_FORMATS.items() if mime in ALLOWED_MIME}
+            validated = []
+            total_bytes = 0
             for image in images:
-                data = base64.b64decode(str(image.get("data", "")), validate=True)
-                added.append(self.plugin.store.add_reference(persona_id, data, str(image.get("mime_type", ""))))
+                if not isinstance(image, Mapping) or not isinstance(image.get("data"), str):
+                    return _err("上传数据或图片格式无效")
+                if len(image["data"]) > (max_bytes + 2) // 3 * 4:
+                    return _err("图片文件超过大小上限", 413, code="image_too_large")
+                data = base64.b64decode(image["data"], validate=True)
+                total_bytes += len(data)
+                if len(data) > max_bytes or total_bytes > MAX_PANEL_IMAGE_BYTES:
+                    return _err("图片文件超过大小上限", 413, code="image_too_large")
+                _, mime = await asyncio.to_thread(_image_payload, data, thumb=False, formats=panel_formats)
+                if mime != image.get("mime_type"):
+                    return _err("声明的图片格式与内容不符", 415, code="unsupported_image")
+                validated.append((data, mime))
+            added = [self.plugin.store.add_reference(storage_id, data, mime) for data, mime in validated]
             return _ok("上传成功", references=added)
+        except _PageInputError as exc:
+            return _input_error(exc)
         except DuplicateImage as exc:
             return _err(str(exc), 409)
-        except (ValueError, binascii.Error):
+        except ValueError:
             return _err("上传数据或图片格式无效")
         except Exception:
             return _err("上传失败", 500)
 
     async def delete(self):
         try:
-            body = await request.get_json(force=True)
-            self.plugin.store.delete_reference(str((body or {}).get("persona_id", "")), str((body or {}).get("filename", "")))
+            body = await _json_object()
+            _persona_id, storage_id, _source, _prompt = await self._character(body.get("persona_id"))
+            filename = _bare_image_name(body.get("filename"))
+            self.plugin.store.delete_reference(storage_id, filename)
             return _ok("已删除")
-        except (ValueError, FileNotFoundError):
+        except _PageInputError as exc:
+            return _input_error(exc)
+        except (ValueError, FileNotFoundError, NotADirectoryError):
             return _err("文件不存在或请求不安全", 404)
         except Exception:
             return _err("删除失败", 500)
 
     async def preview(self):
         try:
-            path = self.plugin.store.reference_path(str(request.args.get("persona_id", "")), str(request.args.get("filename", "")))
-            mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}.get(path.suffix.lower(), "image/png")
-            encoded = base64.b64encode(path.read_bytes()).decode()
-            return _ok(mime_type=mime, base64_data=encoded, data_url=f"data:{mime};base64,{encoded}")
-        except (ValueError, FileNotFoundError):
+            _persona_id, storage_id, _source, _prompt = await self._character(request.args.get("persona_id"))
+            filename = _bare_image_name(request.args.get("filename"))
+            mode = _image_mode(request.args.get("size", "thumb"))
+            data = await asyncio.to_thread(
+                self.plugin.store.read_reference, storage_id, filename, max_bytes=self._panel_image_max_bytes()
+            )
+            return _image_response(*(await asyncio.to_thread(_image_payload, data, thumb=mode == "thumb")))
+        except _PageInputError as exc:
+            return _input_error(exc)
+        except OverflowError:
+            return _err("图片文件超过大小上限", 413, code="image_too_large")
+        except (ValueError, FileNotFoundError, PersonaReferenceError):
             return _err("图片不存在", 404)
         except Exception:
             return _err("无法读取图片", 500)
 
     async def rebuild(self):
         try:
-            body = await request.get_json(force=True)
-            persona_id = str((body or {}).get("persona_id", "")).strip()
-            reference_names = (body or {}).get("reference_names", [])
+            body = await _json_object()
+            _persona_id, storage_id, _source, _prompt = await self._character(body.get("persona_id"))
+            reference_names = body.get("reference_names", [])
             if not isinstance(reference_names, list):
                 return _err("参考图选择格式无效")
-            summary = await self.plugin.rebuild_summary(persona_id, reference_names)
+            names = [_bare_image_name(name) for name in reference_names]
+            for name in names:
+                self.plugin.store.reference_path(storage_id, name)
+            summary = await self.plugin.rebuild_summary(storage_id, reference_names=names)
             return _ok("已重建", summary=summary)
+        except _PageInputError as exc:
+            return _input_error(exc)
+        except FileNotFoundError:
+            return _err("参考图不属于当前角色或已不存在", 404)
+        except SummaryError as exc:
+            return _err(safe_creation_error_message(exc))
         except Exception:
             return _err("无法重建外观摘要；请确认 Persona Prompt 和副脑 Provider 已配置", 500)
 
     async def set_summary(self):
         try:
-            body = await request.get_json(force=True)
-            persona_id = str((body or {}).get("persona_id", "")).strip()
-            summary = str((body or {}).get("summary", "")).strip()
-            prompt = await self.plugin.get_persona_prompt(persona_id)
-            if not prompt:
-                return _err("Persona 不存在", 404)
-            item = self.plugin.store.set_summary(persona_id, prompt, summary, manual=True)
+            body = await _json_object()
+            _persona_id, storage_id, _source, prompt = await self._character(body.get("persona_id"))
+            summary = body.get("summary")
+            if not isinstance(summary, str) or not summary.strip():
+                return _err("外观摘要不能为空")
+            item = self.plugin.store.set_summary(storage_id, prompt, summary, manual=True)
             return _ok("手工外观摘要已保存", summary=item["summary"])
+        except _PageInputError as exc:
+            return _input_error(exc)
         except ValueError as exc:
             return _err(str(exc))
         except Exception:
             return _err("无法保存外观摘要", 500)
+
+    # ------------------------------------------------------------------ 近期任务
+    async def tasks(self):
+        try:
+            try:
+                limit = int(request.args.get("limit", "30"))
+            except ValueError:
+                limit = 30
+            items = await asyncio.to_thread(self.plugin.store.list_tasks, max(1, min(_TASK_LIST_MAX, limit)))
+            return _ok(tasks=items)
+        except Exception:
+            return _err("无法读取任务列表", 500)
+
+    async def task_image(self):
+        try:
+            task_id = request.args.get("task_id", "").strip()
+            filename = _bare_image_name(request.args.get("name"))
+            mode = _image_mode(request.args.get("size", "thumb"))
+            data = await asyncio.to_thread(
+                self.plugin.store.read_task_output, task_id, filename, max_bytes=self._panel_image_max_bytes()
+            )
+            return _image_response(*(await asyncio.to_thread(_image_payload, data, thumb=mode == "thumb")))
+        except _PageInputError as exc:
+            return _input_error(exc)
+        except OverflowError:
+            return _err("图片文件超过大小上限", 413, code="image_too_large")
+        except (ValueError, FileNotFoundError):
+            return _err("任务图片不存在", 404)
+        except Exception:
+            return _err("无法读取任务图片", 500)
 
     # ------------------------------------------------------------------ 节点
     def _chat_providers(self) -> list[dict[str, str]]:
@@ -834,6 +1063,113 @@ class PageAPI:
     async def providers(self):
         snapshot = self._snapshot()
         return _ok(data=snapshot, **snapshot)
+
+    async def rename_provider(self):
+        """只移动节点身份和已有归属证据；不接受地址、凭据或其他配置。"""
+        try:
+            body = await _json_object()
+        except _PageInputError as exc:
+            return _input_error(exc)
+        if set(body) != {"id", "new_id"} or not all(isinstance(value, str) for value in body.values()):
+            return _err("改名只接受 id 和 new_id", code="invalid_rename")
+        old_id, new_id = body["id"].strip(), body["new_id"].strip()
+        if (
+            old_id == new_id
+            or any(
+                not value or len(value) > 128 or "/" in value or "\\" in value
+                or any(ord(char) < 32 or 127 <= ord(char) <= 159 or 0xD800 <= ord(char) <= 0xDFFF for char in value)
+                for value in (old_id, new_id)
+            )
+        ):
+            return _err("节点 ID 无效：不能相同、超过 128 字符或包含斜杠及控制字符", code="invalid_rename")
+
+        raw = self.plugin.raw_config
+        before = raw.get("providers")
+        if not isinstance(before, list):
+            return _err("节点不存在", 404, code="node_not_found")
+        by_id: dict[str, list[int]] = {}
+        for index, row in enumerate(before):
+            if isinstance(row, Mapping):
+                by_id.setdefault(_text(row.get("id", "")).strip(), []).append(index)
+        source = by_id.get(old_id, [])
+        if not source:
+            return _err("节点不存在", 404, code="node_not_found")
+        if len(source) != 1 or any(
+            item == new_id or item.split("/", 1)[0].strip() == new_id for item in by_id
+        ):
+            return _err("节点 ID 重复或与模板引用冲突", 409, code="duplicate_id")
+        index = source[0]
+        row = before[index]
+        store = self.plugin.store
+        stored_before = str(store.get_primary_provider_id() or "").strip()
+        prefix, separator, model = stored_before.partition("/")
+        if prefix.strip() == new_id:
+            return _err("新节点 ID 与已有主节点引用冲突", 409, code="duplicate_id")
+        primary = stored_before
+        if stored_before == old_id:
+            primary = new_id
+        elif (
+            separator and model.strip() and prefix.strip() == old_id and stored_before not in by_id
+            and _as_bool(raw.get("template_override", False), False)[0]
+            and _text(row.get("api_type", "")).strip() != "astrbot_native"
+        ):
+            primary = f"{new_id}/{model}"
+
+        save = getattr(raw, "save_config", None)
+        bindings = getattr(self.plugin, "bindings", None)
+        validate = getattr(bindings, "validate_rename", None)
+        rename = getattr(bindings, "rename", None)
+        if not callable(save) or not callable(validate) or not callable(rename):
+            return _err("运行环境不支持安全改名", 500, code="rename_unsupported")
+        try:
+            validate(old_id, new_id)
+        except ValueError:
+            return _err("既有凭据归属冲突或不可核验，不能改名", 409, code="binding_rename_conflict")
+        except OSError:
+            return _err("无法核验凭据归属，未改名", 500, code="binding_rename_failed")
+
+        after = list(before)
+        after[index] = {**row, "id": new_id}
+        config_written = False
+        primary_attempted = False
+        stage = "config_write_failed"
+        try:
+            raw["providers"] = after
+            save()
+            config_written = True
+            if primary != stored_before:
+                stage = "primary_store_failed"
+                primary_attempted = True
+                store.set_primary_provider_id(primary)
+            stage = "binding_rename_failed"
+            binding_state = rename(old_id, new_id)
+            if binding_state not in {"renamed", "absent"}:
+                raise RuntimeError("unsupported binding rename result")
+        except Exception:
+            # 单线程请求中间没有 await；归属写入始终在最后，也从不重新登记旧 Key。
+            raw["providers"] = before
+            config_restored = store_restored = True
+            try:
+                save()
+            except Exception:
+                config_restored = False
+            if primary_attempted:
+                try:
+                    store.set_primary_provider_id(stored_before)
+                except Exception:
+                    store_restored = False
+            fully_rolled_back = config_restored and store_restored
+            return _err(
+                "节点改名失败" + ("；已恢复原状态" if fully_rolled_back else "；回滚未完全成功，请人工核对"),
+                500,
+                code=stage,
+                rollback="ok" if fully_rolled_back else "failed",
+                config_restored=config_restored,
+                store_restored=store_restored,
+                bindings={"state": "unpersisted" if config_written and stage == "binding_rename_failed" else "untouched"},
+            )
+        snapshot = self._snapshot()
+        return _ok("节点已改名", data=snapshot, renamed_provider_id=new_id, bindings={"state": binding_state}, **snapshot)
 
     async def save_providers(self):
         try:
@@ -1639,15 +1975,23 @@ class PageAPI:
 
     async def save_quotas(self):
         try:
-            body = await request.get_json(force=True)
-            items = (body or {}).get("quotas", [])
+            body = await _json_object()
+            items = body.get("quotas", [])
+            deleted = body.get("deleted_user_ids", [])
             if not isinstance(items, list) or len(items) > 5000:
                 return _err("额度列表格式无效")
-            rows = self.plugin.quota_store.set_many(
-                items,
-                load_config(self.plugin.raw_config).quota,
-            )
+            if not isinstance(deleted, list) or len(deleted) > 5000 or any(
+                not isinstance(value, str) for value in deleted
+            ):
+                return _err("deleted_user_ids 必须是用户 ID 列表", code="invalid_quota_ids", field="deleted_user_ids")
+            policy = load_config(self.plugin.raw_config).quota
+            protected = set(policy.blacklist_ids) | set(policy.unlimited_whitelist_ids)
+            if any(value.strip() in protected for value in deleted):
+                return _err("请先从黑白名单移除该用户，再删除额度行", code="quota_policy_row", field="deleted_user_ids")
+            rows = self.plugin.quota_store.set_many(items, policy, **({"deleted_user_ids": deleted} if deleted else {}))
             return _ok("绘图额度已保存", quotas=rows)
+        except _PageInputError as exc:
+            return _input_error(exc)
         except (TypeError, ValueError) as exc:
             return _err(str(exc))
         except Exception:

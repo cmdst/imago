@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import logging
 import os
 from pathlib import Path
 import random
@@ -79,7 +80,14 @@ class QuotaStore:
     def _load(self) -> dict:
         try:
             value = json.loads(self.path.read_text("utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
+        except FileNotFoundError:
+            value = {}
+        except (ValueError, OSError) as exc:
+            if not getattr(self, "_corrupt_warned", False):
+                self._corrupt_warned = True
+                logging.getLogger("astrbot").warning(
+                    "[ImagoFusion] 额度文件不可读，按空表继续 type=%s", type(exc).__name__,
+                )
             value = {}
         users = value.get("users", {}) if isinstance(value, dict) else {}
         return {
@@ -133,12 +141,12 @@ class QuotaStore:
         """Build an access-only snapshot without creating a persisted user row."""
         return cls._snapshot(user_id, {}, policy)
 
-    def inspect(self, user_id: str, policy: QuotaConfig) -> QuotaSnapshot:
+    def inspect(self, user_id: str, policy: QuotaConfig, *, persist_refresh: bool = True) -> QuotaSnapshot:
         user_id = self.normalize_user_id(user_id)
         with self._lock:
             value = self._load()
             record = self._record(value["users"], user_id)
-            if self._refresh(record, policy, self.today_provider()):
+            if self._refresh(record, policy, self.today_provider()) and persist_refresh:
                 self._save(value)
             return self._snapshot(user_id, record, policy)
 
@@ -177,6 +185,13 @@ class QuotaStore:
             return QuotaDecision(True, self._snapshot(user_id, record, policy), charged=amount)
 
     def adjust(self, user_id: str, operation: str, amount: int, policy: QuotaConfig) -> QuotaSnapshot:
+        _, snapshot = self.adjust_with_previous_balance(user_id, operation, amount, policy)
+        return snapshot
+
+    def adjust_with_previous_balance(
+        self, user_id: str, operation: str, amount: int, policy: QuotaConfig,
+    ) -> tuple[int, QuotaSnapshot]:
+        """Report the effective before/after balances from the same locked update."""
         user_id = self.normalize_user_id(user_id)
         amount = int(amount)
         if amount < 0:
@@ -188,6 +203,7 @@ class QuotaStore:
             record = self._record(value["users"], user_id)
             today = self.today_provider()
             self._refresh(record, policy, today)
+            before = record["quota"]
             if operation == "add":
                 record["quota"] += amount
             elif operation == "del":
@@ -197,7 +213,7 @@ class QuotaStore:
             record["last_refresh_date"] = today
             record["updated_at"] = int(time.time())
             self._save(value)
-            return self._snapshot(user_id, record, policy)
+            return before, self._snapshot(user_id, record, policy)
 
     def refund(self, user_id: str, amount: int, policy: QuotaConfig) -> QuotaSnapshot:
         """退回一次任务实际扣除的额度，不受当前黑白名单或启用开关影响。"""
@@ -247,7 +263,6 @@ class QuotaStore:
             value = self._load()
             users = value["users"]
             ids = set(users) | set(policy.blacklist_ids) | set(policy.unlimited_whitelist_ids)
-            changed = False
             today = self.today_provider()
             rows = []
             for user_id in sorted(ids):
@@ -256,7 +271,8 @@ class QuotaStore:
                 except ValueError:
                     continue
                 record = self._record(users, user_id)
-                changed = self._refresh(record, policy, today) or changed
+                # 管理面预览有效额度，但读操作不建目录或持久化刷新。
+                self._refresh(record, policy, today)
                 snapshot = self._snapshot(user_id, record, policy)
                 rows.append({
                     "user_id": snapshot.user_id,
@@ -266,11 +282,11 @@ class QuotaStore:
                     "last_refresh_date": snapshot.last_refresh_date,
                     "last_checkin_date": snapshot.last_checkin_date,
                 })
-            if changed:
-                self._save(value)
             return rows
 
-    def set_many(self, items: Iterable[dict], policy: QuotaConfig) -> list[dict]:
+    def set_many(
+        self, items: Iterable[dict], policy: QuotaConfig, *, deleted_user_ids: Iterable[str] = (),
+    ) -> list[dict]:
         normalized = []
         seen = set()
         for item in items:
@@ -284,6 +300,11 @@ class QuotaStore:
             if quota < 0:
                 raise ValueError("额度不能小于 0")
             normalized.append((user_id, quota))
+        deleted = {self.normalize_user_id(user_id) for user_id in deleted_user_ids}
+        if seen & deleted:
+            raise ValueError("同一额度行不能同时更新和删除")
+        if deleted & (set(policy.blacklist_ids) | set(policy.unlimited_whitelist_ids)):
+            raise ValueError("请先从黑白名单移除该用户，再删除额度行")
         with self._lock:
             value = self._load()
             today = self.today_provider()
@@ -292,5 +313,8 @@ class QuotaStore:
                 record["quota"] = quota
                 record["last_refresh_date"] = today
                 record["updated_at"] = int(time.time())
-            self._save(value)
-        return self.list_rows(policy)
+            for user_id in deleted:
+                value["users"].pop(user_id, None)
+            if normalized or deleted:
+                self._save(value)
+            return self.list_rows(policy)

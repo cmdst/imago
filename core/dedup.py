@@ -9,6 +9,9 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+
+logger = logging.getLogger("astrbot")
 
 # 触发消息 ID 不可用时的退化时间窗（秒）：同内容任务结束后仍在该窗口内视为重复。
 # 与 scheduler 的终态保留期一致（在途任务不受窗口限制，见 records 的 pending）。
@@ -50,6 +53,7 @@ def is_duplicate_request(
         try:
             created = float(record.get("created_at") or 0.0)
         except (TypeError, ValueError):
+            logger.debug("[ImagoFusion] 判重记录时间戳无法解析，按 0 处理")
             created = 0.0
         if now - created <= window:
             return True

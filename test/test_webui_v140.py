@@ -1231,10 +1231,10 @@ class TestV140Contract:
             "enable", "max_retries_per_node", "caption_max_chars",
             "caption_prompt", "timeout_seconds", "notify_user",
         }
-        # v1.4.3 根键：11 个；旧的 enhance_config / upscale_config 已由 baidu_config 合并取代。
+        # 旧的 enhance_config / upscale_config 已由 baidu_config 合并取代。
         assert set(schema) == {
             "log_with_bot_id", "providers", "optimizer_config", "quota_config",
-            "task_config", "storage_config", "reference_fallback_config",
+            "task_config", "persona_config", "storage_config", "reference_fallback_config",
             "reference_compress_config", "baidu_config", "proxy_url", "template_override",
         }
         for retired in ("enhance_config", "upscale_config"):

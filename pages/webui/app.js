@@ -1,4 +1,4 @@
-/* IMAGO·FUSION v1.4.3 管理台（原生 JS，无构建步骤）
+/* IMAGO·FUSION v1.5.0 管理台（原生 JS，无构建步骤）
    节点级自定义参数（custom_params）已退役：本文件不再有原文框、结构化参数控件，
    也不再向后端提交该字段；协议元信息全部来自后端 catalog（core/provider_defaults.py）。 */
 function getBridge(){return window.AstrBotPluginPage||null}
@@ -8,12 +8,13 @@ async function apiPost(endpoint,body={}){const b=getBridge();if(!b||typeof b.api
 const $=s=>document.querySelector(s);
 
 const state={
-  personas:[],current:'',providers:[],primary:'',storedPrimary:'',
+  personas:[],personaSources:{},current:'',personaCreating:false,personaDeleting:false,
+  tasks:[],providers:[],primary:'',storedPrimary:'',providerSaving:false,providerRenaming:false,
   primaryChosen:false,originalIds:new Set(),originalPrimary:'',
   catalog:{version:1,api_types:[],groups:[],thinking_values:[],thinking_labels:{}},
   groupValues:{},chatProviders:[],
   optimizerProviderId:'',visionProviderId:'',
-  dirty:false,quotaDirty:false,quotas:[],quotaPolicy:{},quotaSort:{key:'user_id',direction:'asc'},
+  dirty:false,quotaDirty:false,quotaSaving:false,quotas:[],quotaPolicy:{},deletedQuotaIds:new Set(),quotaSort:{key:'user_id',direction:'asc'},
   rebuilding:false,selectedReferences:new Set(),expanded:new Set(),warnings:[],
   personaDetail:null,galleryPersona:''
 };
@@ -25,8 +26,8 @@ function attr(value){return escapeHtml(value).replace(/"/g,'&quot;')}
 function lineList(value){const values=Array.isArray(value)?value:String(value||'').split(/\r?\n/);return values.map(item=>String(item).trim()).filter(Boolean)}
 function hasApiKeys(item){return lineList(item.api_keys).length>0||Boolean(item.api_keys_configured)}
 function updateDirtyClass(){document.body.classList.toggle('provider-dirty',state.dirty);document.body.classList.toggle('quota-dirty',state.quotaDirty)}
-function setDirty(value=true){state.dirty=value;$('#save-config').disabled=!value;updateDirtyClass()}
-function setQuotaDirty(value=true){state.quotaDirty=value;$('#save-quotas').disabled=!value;updateDirtyClass()}
+function setDirty(value=true){state.dirty=value;$('#save-config').disabled=!value||state.providerSaving||state.providerRenaming;updateDirtyClass()}
+function setQuotaDirty(value=true){state.quotaDirty=value;$('#save-quotas').disabled=!value||state.quotaSaving;updateDirtyClass()}
 
 /* ---------------------------------------------------------------- 共享目录 catalog */
 function catalogEntry(apiType){return (state.catalog.api_types||[]).find(item=>item.value===apiType)||null}
@@ -76,11 +77,91 @@ function providerComplete(item){
   return true;
 }
 
-/* ---------------------------------------------------------------- Persona（保持 v1.2.0 行为） */
+/* ---------------------------------------------------------------- Persona */
 let personaRequestSeq=0;
+let personaListSeq=0;
+function isLocalPersona(id){return Object.hasOwn(state.personaSources,id)&&state.personaSources[id]==='local'}
 function filteredPersonas(){const q=$('#persona-search').value.trim().toLowerCase();return state.personas.filter(id=>id.toLowerCase().includes(q))}
-function renderPersonaOptions(){const items=filteredPersonas();$('#persona-select').innerHTML=items.map(id=>`<option value="${attr(id)}"${id===state.current?' selected':''}>${escapeHtml(id)}</option>`).join('')}
-async function loadPersonas(){const result=await apiGet('personas');if(!result.success){state.personas=[];renderPersonaOptions();notify(result.message||'读取 Persona 列表失败',true);return}state.personas=(result.personas||[]).map(item=>item.id);renderPersonaOptions();if(state.personas.length){state.current=state.personas[0];renderPersonaOptions();await loadPersonaDetail()}}
+function renderPersonaOptions(){
+  $('#persona-select').innerHTML=filteredPersonas().map(id=>`<option value="${attr(id)}"${id===state.current?' selected':''}>${escapeHtml(id)}${isLocalPersona(id)?'（本地）':''}</option>`).join('');
+}
+function syncPersonaActions(){
+  const button=$('#delete-persona');
+  if(!button)return;
+  const detail=state.personaDetail;
+  const local=personaRequestCurrent(detail)&&detail.source==='local';
+  button.hidden=!local;
+  button.disabled=!local||state.personaDeleting||state.personaCreating;
+}
+function clearPersonaDetail(){
+  beginPersonaRequest('');
+  state.personaDetail=null;
+  state.galleryPersona='';
+  state.selectedReferences.clear();
+  closeLightbox();
+  $('#persona-title').textContent='请选择';
+  $('#persona-prompt').textContent='尚未选择 Persona';
+  $('#persona-summary').value='';
+  $('#summary-mode').textContent='';
+  $('#gallery').innerHTML='<p class="empty">尚无参考图</p>';
+  for(const id of ['rebuild','save-summary','upload'])$('#'+id).disabled=true;
+  updateSummaryCount();
+  syncPersonaActions();
+}
+async function loadPersonas({select,refresh=true}={}){
+  const seq=++personaListSeq;
+  const result=await apiGet('personas');
+  if(seq!==personaListSeq)return;
+  if(!result.success)throw new Error(result.message||'读取 Persona 列表失败');
+  state.personas=(result.personas||[]).map(item=>item.id);
+  state.personaSources=result.sources||{};
+  const previous=state.current;
+  if(state.personas.includes(select))state.current=select;
+  else if(!state.personas.includes(previous))state.current=state.personas[0]||'';
+  if(state.current&&(state.current!==previous||select===state.current))$('#persona-search').value='';
+  renderPersonaOptions();
+  if(!state.current){clearPersonaDetail();return}
+  if(refresh||previous!==state.current)await loadPersonaDetail();
+}
+async function createLocalPersona(input,button){
+  const name=input.value.trim();
+  if(!name){notify('请填写本地角色名称',true);return}
+  if(state.personaCreating||state.personaDeleting)return;
+  state.personaCreating=true;
+  syncPersonaActions();
+  button.disabled=true;
+  try{
+    const r=await apiPost('personas/create',{name});
+    if(!r.success){notify(r.message||'创建本地角色失败',true);return}
+    if(input.value.trim()===name)input.value='';
+    await loadPersonas({select:r.persona_id});
+    notify(r.message||'本地角色已创建，可上传参考图');
+  }finally{
+    state.personaCreating=false;
+    button.disabled=false;
+    syncPersonaActions();
+  }
+}
+async function deleteLocalPersona(){
+  if(state.personaDeleting||state.personaCreating)return;
+  const personaId=renderedPersonaTarget('删除本地角色');
+  if(!personaId||state.personaDetail.source!=='local')return;
+  if(!window.confirm(`删除本地角色「${personaId}」及其参考图和外观摘要？删除后不可恢复。`))return;
+  state.personaDeleting=true;
+  syncPersonaActions();
+  try{
+    const r=await apiPost('personas/delete',{persona_id:personaId});
+    if(!r.success){notify(r.message||'删除本地角色失败',true);return}
+    state.personas=state.personas.filter(id=>id!==personaId);
+    if(state.current===personaId){state.current='';clearPersonaDetail()}
+    renderPersonaOptions();
+    await loadPersonas({refresh:false});
+    notify(r.message||'本地角色已删除');
+  }finally{
+    state.personaDeleting=false;
+    syncPersonaActions();
+  }
+}
 /* 详情/图库刷新的"请求代次"（t11 R1-07）。
    每个刷新自增一次；任何 await 之后、写 DOM 之前都必须回验"我还是最新那一代、
    而且 state.current 仍是我发请求时的那个人格"。旧响应因此只能被丢弃，不能把
@@ -129,6 +210,8 @@ async function loadPersonaDetail(options){
   const personaId=String((options&&options.personaId)||state.current||'');
   if(!personaId)return;
   const request=beginPersonaRequest(personaId);
+  closeLightbox();
+  syncPersonaActions();
   notify('正在读取 Persona……');
   const result=await apiGet('detail',{persona_id:personaId});
   if(!personaRequestCurrent(request))return;
@@ -141,7 +224,8 @@ async function loadPersonaDetail(options){
   $('#rebuild').disabled=state.rebuilding;
   $('#upload').disabled=false;
   $('#save-summary').disabled=false;
-  state.personaDetail={personaId,seq:request.seq};
+  state.personaDetail={personaId,seq:request.seq,source:result.source||state.personaSources[personaId]};
+  syncPersonaActions();
   await renderGallery(result.references||[],request);
   if(!personaRequestCurrent(request))return;
   notify('');
@@ -150,33 +234,25 @@ async function renderGallery(refs,request){
   const gallery=$('#gallery');
   const generation=request||beginPersonaRequest(state.current);
   if(!personaRequestCurrent(generation))return;
-  if(!refs.length){
-    state.selectedReferences.clear();
-    gallery.innerHTML='<p class="empty">尚无参考图</p>';
-    // 空库也是一次真实的图库提交：从这一刻起，"界面上这批卡片属于谁"就是它了。
-    state.galleryPersona=generation.personaId;
-    return;
-  }
-  const cards=[];
-  for(const ref of refs){
-    let preview=null;
+  // 并发获取服务端最长边 360px 的缩略图；整批落地前仍不得更换图库归属或选集。
+  const cards=await Promise.all(refs.map(async ref=>{
+    let preview;
     try{
-      preview=await apiGet('preview',{persona_id:generation.personaId,filename:ref.name});
+      preview=await apiGet('preview',{persona_id:generation.personaId,filename:ref.name,size:'thumb'});
     }catch(error){
       preview=null;
     }
-    // 每张图 await 之后都回验：代次变了就整段放弃，绝不把 A 的图卡写进 B 的库。
-    if(!personaRequestCurrent(generation))return;
+    const src=imageDataUrl(preview);
     const label=`<label class="reference-select"><input type="checkbox" data-reference="${attr(ref.name)}"><span>用于本次识图</span></label>`;
-    const image=preview&&preview.success
-      ? `<img src="${attr(preview.data_url||`data:${preview.mime_type};base64,${preview.base64_data}`)}" alt="Persona 参考图">`
+    const image=src
+      ? `<button type="button" class="image-preview" data-preview-reference="${attr(ref.name)}" aria-label="查看参考图 ${attr(ref.name)}"><img src="${attr(src)}" alt=""></button>`
       : `<div class="preview-error">${escapeHtml((preview&&preview.message)||'预览请求失败')}</div>`;
-    cards.push(`<div class="image-card">${label}${image}<button type="button" data-delete="${attr(ref.name)}">删除这张图</button></div>`);
-  }
+    return `<div class="image-card">${label}${image}<button type="button" class="quiet-danger delete-reference" data-delete="${attr(ref.name)}">删除这张图</button></div>`;
+  }));
   if(!personaRequestCurrent(generation))return;
   state.selectedReferences.clear();
-  gallery.innerHTML=cards.join('');
-  // 卡片与选集同时生效的那一刻才登记图库归属（唯一的成功提交点）。
+  gallery.innerHTML=cards.length?cards.join(''):'<p class="empty">尚无参考图</p>';
+  // 卡片与选集同时生效的那一刻才登记图库归属（包括空库）。
   state.galleryPersona=generation.personaId;
 }
 function readFile(file){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result).split(',')[1]);reader.onerror=reject;reader.readAsDataURL(file)})}
@@ -207,6 +283,97 @@ async function uploadReferences(){
 }
 function updateSummaryCount(){const area=$('#persona-summary');$('#summary-count').textContent=`${area.value.length} 字符`}
 function setRebuildLoading(active){state.rebuilding=active;const button=$('#rebuild');button.disabled=active||!state.current;button.classList.toggle('is-loading',active);button.setAttribute('aria-busy',active?'true':'false');button.textContent=active?'正在重建…':'重建外观摘要'}
+
+/* ---------------------------------------------------------------- 任务与大图预览 */
+const TASK_STATE_LABELS={created:'已创建',queued:'排队中',preparing:'准备中',running:'生成中',succeeded:'成功',partial_success:'部分成功',failed:'失败',delivery_failed:'交付失败',no_output:'无可用输出',timed_out:'超时',cancelled:'已取消'};
+let taskRequestSeq=0;
+let lightboxRequestSeq=0;
+function imageDataUrl(result){
+  if(!result?.success)return '';
+  const src=result.data_url||`data:${result.mime_type};base64,${result.base64_data||''}`;
+  return /^data:image\/(?:png|jpe?g|webp|gif|bmp|avif);base64,[a-z0-9+/=]+$/i.test(src)?src:'';
+}
+function clearLightboxImage(){
+  const image=$('#lightbox-image');
+  image.hidden=true;
+  image.removeAttribute('src');
+  image.alt='';
+}
+function closeLightbox(){
+  lightboxRequestSeq+=1;
+  const dialog=$('#image-lightbox');
+  if(!dialog?.open)return;
+  dialog.close();
+  clearLightboxImage();
+}
+async function openLightbox(endpoint,params,label,isCurrent=()=>true){
+  const dialog=$('#image-lightbox');
+  const status=$('#lightbox-status');
+  const seq=++lightboxRequestSeq;
+  $('#lightbox-title').textContent=label;
+  clearLightboxImage();
+  status.textContent='正在读取原图……';
+  if(!dialog.open)dialog.showModal();
+  const active=()=>seq===lightboxRequestSeq&&dialog.open&&isCurrent();
+  try{
+    const result=await apiGet(endpoint,{...params,size:'full'});
+    if(!active())return;
+    const src=imageDataUrl(result);
+    if(!src){status.textContent=result.message||'原图不可用，请关闭后重试。';return}
+    const image=$('#lightbox-image');
+    image.alt=label;
+    image.src=src;
+    image.hidden=false;
+    status.textContent='';
+  }catch(error){
+    if(active())status.textContent='读取原图失败，请关闭后重试。';
+  }
+}
+function taskImageParams(item){return {task_id:item.task_id,name:item.output_name}}
+function taskLabel(item){return `任务 ${String(item.task_id).slice(0,8)} 的结果图`}
+function renderTask(item,index){
+  const id=String(item.task_id||'');
+  const stateLabel=Object.hasOwn(TASK_STATE_LABELS,item.state)?TASK_STATE_LABELS[item.state]:item.state||'未知';
+  const kind=item.kind==='persona'?'Persona 图片':'通用绘图';
+  const when=item.updated_at?new Date(item.updated_at*1000).toLocaleString('zh-CN'):'';
+  const allocation=Object.entries(item.allocation||{}).map(([name,count])=>`${name} ${Number(count)||0}`).join('、');
+  const errors=Array.isArray(item.errors)?item.errors.join(' / '):'';
+  const thumbnail=item.output_name
+    ? `<button type="button" class="image-preview task-thumb" data-task-preview="${index}" aria-label="查看${attr(taskLabel(item))}"><span>读取缩略图…</span></button>`
+    : `<div class="task-thumb preview-error">无可预览结果</div>`;
+  return `<article class="task-item">${thumbnail}<div class="task-info">
+    <div class="task-head"><strong title="${attr(id)}">${escapeHtml(id.slice(0,8))}</strong><span class="pill" data-task-state="${attr(item.state||'')}">${escapeHtml(stateLabel)}</span></div>
+    <p> ${escapeHtml(kind)} · 输入 ${Number(item.input_count)||0} 张 · 输出 ${Number(item.output_count)||0} 张${allocation?` · 参考图分配：${escapeHtml(allocation)}`:''}</p>
+    ${when?`<p>${escapeHtml(when)}</p>`:''}${errors?`<p class="task-error">${escapeHtml(errors)}</p>`:''}
+    </div></article>`;
+}
+async function loadTasks(){
+  const seq=++taskRequestSeq;
+  closeLightbox();
+  const status=$('#task-status');
+  const root=$('#task-list');
+  root.innerHTML='';
+  state.tasks=[];
+  status.textContent='正在读取任务……';
+  try{
+    const result=await apiGet('tasks',{limit:30});
+    if(seq!==taskRequestSeq)return;
+    if(!result.success)throw new Error(result.message||'读取任务失败，请重试。');
+    state.tasks=Array.isArray(result.tasks)?result.tasks.slice(0,30):[];
+    status.textContent=state.tasks.length?`共 ${state.tasks.length} 条任务`:'还没有任务记录。';
+    root.innerHTML=state.tasks.map(renderTask).join('');
+    await Promise.all([...root.querySelectorAll('[data-task-preview]')].map(async button=>{
+      const item=state.tasks[Number(button.dataset.taskPreview)];
+      let preview;
+      try{preview=await apiGet('task-image',{...taskImageParams(item),size:'thumb'})}catch(error){preview=null}
+      if(seq!==taskRequestSeq)return;
+      const src=imageDataUrl(preview);
+      button.innerHTML=src?`<img src="${attr(src)}" alt="">`:'<span>缩略图不可用，查看原图</span>';
+    }));
+  }catch(error){
+    if(seq===taskRequestSeq)status.textContent=error.message||'读取任务失败，请重试。';
+  }
+}
 
 /* ---------------------------------------------------------------- 节点渲染 */
 function chevron(){return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>'}
@@ -260,9 +427,14 @@ function renderProvider(item,index){
   const toggleClass=item.primary?'active':item.complete?'complete':'incomplete';
   const keyHint=item.api_keys_configured?' · 已配置（留空 = 保留）':' · 未配置';
   const clearKeys=item.api_keys_configured?`<label class="check-line warn-line"><input type="checkbox" data-field="clear_api_keys" ${item.clear_api_keys?'checked':''}> 清空已保存的 API Key（保存前二次确认；HTTP 节点清空后会由服务端强制停用，原生节点只清休眠 key）</label>`:'';
+  const rename=item.isNew?'':`<form class="node-rename" data-provider-rename="${index}">
+    <label>新节点 ID<input name="new_id" required maxlength="128" autocomplete="off"></label>
+    <button type="submit" class="quiet-button">仅改名</button>
+    <p class="hint">先保存其他更改。此操作立即生效，只改 ID，不改接口地址或 API Key。</p>
+  </form>`;
   const idField=item.isNew
     ? `<label>节点 ID<input data-field="id" value="${attr(item.id||'')}"><span class="hint">新增节点可连续键入；ID 需唯一。</span></label>`
-    : `<label>节点 ID<input data-field="id" value="${attr(item.id||'')}" readonly aria-readonly="true"><span class="hint">已有节点的 ID 只读：要换名请新增节点并显式删除旧节点，避免密钥与历史配置错位。</span></label>`;
+    : `<label>节点 ID<input data-field="id" value="${attr(item.id||'')}" readonly aria-readonly="true"><span class="hint">已有节点的 ID 只读；如需改名，请使用下方的独立操作。</span></label>`;
   const apiOptions=(state.catalog.api_types||[]).map(entry=>`<option value="${attr(entry.value)}" ${entry.value===item.api_type?'selected':''}>${escapeHtml(entry.label||entry.value)}</option>`).join('');
   const native=requiresProviderId(item.api_type);
   const urlDefault=defaultBaseUrl(item.api_type);
@@ -304,6 +476,7 @@ function renderProvider(item,index){
           ${renderNativeFields(item,index)}
           <label class="check-line"><input type="checkbox" data-field="enable_proxy" ${item.enable_proxy?'checked':''}> 走插件出站代理</label>
         </div>
+        ${rename}
       </section>
       <section class="node-section">
         <h4>模型与调用</h4>
@@ -323,6 +496,7 @@ function renderProvider(item,index){
           ${renderThinkingField(item)}
         </div>
       </details>
+      <div class="node-delete"><button type="button" class="quiet-danger" data-provider-delete="${index}">删除节点</button></div>
     </div>
   </article>`;
 }
@@ -431,6 +605,7 @@ function renderGroups(){
 
 /* ---------------------------------------------------------------- 节点同步与保存 */
 function syncProviderField(target){
+  if(state.providerRenaming||state.providerSaving)return;
   const node=target.closest('.provider-node');
   if(!node)return;
   const item=state.providers[Number(node.dataset.index)];
@@ -461,6 +636,7 @@ function syncProviderField(target){
   if(field==='api_type'||field==='enabled'||field==='astrbot_provider_id')renderProviders();
 }
 function syncGroupField(target){
+  if(state.providerRenaming||state.providerSaving)return;
   const card=target.closest('[data-payload]');
   if(!card)return;
   const payload=card.dataset.payload;
@@ -575,6 +751,10 @@ function confirmClear(nodes){
   return Boolean(confirmFn(clearConfirmMessage(nodes)));
 }
 async function saveProviderConfig(){
+  if(state.providerSaving||state.providerRenaming)return;
+  if(state.providers.some(item=>item.isNew&&state.originalIds.has(item.id))){
+    notify('新节点不能使用待删除的 ID，请先保存删除或使用其他 ID',true);return;
+  }
   // FF-R2-01：确认后保留 clear_api_keys 到 POST；成功回包前不本地清空/改启停。
   // 取消则复位临时标志并零 POST。
   const clearing=pendingClearNodes();
@@ -588,15 +768,68 @@ async function saveProviderConfig(){
     notify(`节点「${reentry.map(item=>item.id).join('、')}」的目标主机已变更：请重新填写 API Key（或勾选清空）后再保存；不会把既有密钥发往新主机`,true);
     return;
   }
-  const result=await apiPost('providers/save',buildProviderPayload());
-  if(!result.success){notify(result.message||'保存失败',true);return}
-  state.warnings=Array.isArray(result.warnings)?result.warnings:[];
-  if(result.data)applySnapshot(result.data);
-  else await loadProviders();
+  const panel=$('#tab-providers');
+  state.providerSaving=true;
+  if(panel)panel.inert=true;
+  setDirty(state.dirty);
+  try{
+    const result=await apiPost('providers/save',buildProviderPayload());
+    if(!result.success){notify(result.message||'保存失败',true);return}
+    state.warnings=Array.isArray(result.warnings)?result.warnings:[];
+    if(result.data)applySnapshot(result.data);
+    else await loadProviders();
+    setDirty(false);
+    const warningCount=state.warnings.length;
+    notify(warningCount?`节点配置已保存（${warningCount} 条提示见下方）`:'节点配置已保存',false);
+    renderWarnings();
+  }finally{
+    state.providerSaving=false;
+    if(panel)panel.inert=false;
+    setDirty(state.dirty);
+  }
+}
+function removeProvider(index){
+  const item=state.providers[index];
+  if(!item||state.providerSaving||state.providerRenaming)return;
+  if(!item.isNew&&!window.confirm(`将节点「${item.id}」标记为删除？点击“保存配置”后才会删除。`))return;
+  state.providers.splice(index,1);
+  state.expanded=new Set([...state.expanded].filter(i=>i!==index).map(i=>i>index?i-1:i));
+  if(state.primary===item.id){
+    const available=state.providers.filter(node=>node.enabled&&node.complete);
+    const next=available.find(node=>node.id===state.storedPrimary)
+      ||available.sort((a,b)=>(Number(a.fallback_order)||0)-(Number(b.fallback_order)||0))[0];
+    state.primary=next?.id||'';
+    state.primaryChosen=false;
+    for(const node of state.providers)node.primary=node===next;
+  }
+  setDirty(true);
+  renderProviders();
+  notify(item.isNew?'已移除尚未保存的节点':'已标记删除，请保存配置');
+}
+async function renameProvider(index,rawId){
+  const item=state.providers[index];
+  if(!item||item.isNew||state.providerSaving||state.providerRenaming)return;
+  if(state.dirty){notify('请先保存其他配置更改，再单独改名',true);return}
+  const newId=String(rawId||'').trim();
+  if(!newId||[...newId].length>128||/[\\/\x00-\x1f\x7f-\x9f]/.test(newId)){
+    notify('新节点 ID 需为 1–128 字符，不能含斜线、反斜线或控制字符',true);return;
+  }
+  if(state.providers.some(entry=>entry.id===newId)){notify('新节点 ID 与已有节点相同',true);return}
+  const panel=$('#tab-providers');
+  state.providerRenaming=true;
+  if(panel)panel.inert=true;
   setDirty(false);
-  const warningCount=state.warnings.length;
-  notify(warningCount?`节点配置已保存（${warningCount} 条提示见下方）`:'节点配置已保存',false);
-  renderWarnings();
+  try{
+    // 改名绝不通过 providers/save 或提交 Key/URL：只有服务端能迁移已保存的凭据绑定。
+    const r=await apiPost('providers/rename',{id:item.id,new_id:newId});
+    if(!r.success){notify(r.message||'节点改名失败',true);return}
+    if(r.data)applySnapshot(r.data);else await loadProviders();
+    notify(r.message||`节点已改名为「${newId}」`);
+  }finally{
+    if(panel)panel.inert=false;
+    state.providerRenaming=false;
+    setDirty(state.dirty);
+  }
 }
 
 /* ---------------------------------------------------------------- 快照应用与加载 */
@@ -651,20 +884,74 @@ function quotaSortValue(item,key){if(key==='status')return quotaStatusText(item)
 function sortedQuotaEntries(){const {key,direction}=state.quotaSort;const factor=direction==='desc'?-1:1;return state.quotas.map((item,index)=>({item,index})).sort((left,right)=>{const a=quotaSortValue(left.item,key);const b=quotaSortValue(right.item,key);let result=typeof a==='number'&&typeof b==='number'?a-b:String(a).localeCompare(String(b),'zh-CN',{numeric:true,sensitivity:'base'});if(!result)result=String(left.item.user_id||'').localeCompare(String(right.item.user_id||''),'zh-CN',{numeric:true,sensitivity:'base'});return result?result*factor:left.index-right.index})}
 function renderQuotaSortHeaders(){document.querySelectorAll('[data-quota-sort]').forEach(button=>{const active=button.dataset.quotaSort===state.quotaSort.key;button.classList.toggle('active',active);button.setAttribute('aria-label',`按${button.firstChild.textContent.trim()}${active&&state.quotaSort.direction==='asc'?'降序':'升序'}排列`);const indicator=button.querySelector('.sort-indicator');if(indicator)indicator.textContent=active?(state.quotaSort.direction==='asc'?'▲':'▼'):'↕'})}
 function renderQuotaPolicy(){const p=state.quotaPolicy;$('#quota-policy').innerHTML=[`<span>额度限制：${p.quota_enabled?'开启':'关闭'}</span>`,`<span>每日刷新：${p.daily_refresh_enabled?`重置为 ${Number(p.daily_quota_target)||0}`:'关闭'}</span>`,`<span>签到：${p.checkin_enabled?`${Number(p.checkin_quota_min)||0}–${Number(p.checkin_quota_max)||0}`:'关闭'}</span>`].join('')}
-function renderQuotas(){const root=$('#quota-list');renderQuotaSortHeaders();if(!state.quotas.length){root.innerHTML='<p class="empty" style="padding:14px">暂无额度记录，可点击“新增 ID”。</p>';$('#quota-count').textContent='0 条记录';return}root.innerHTML=sortedQuotaEntries().map(({item,index})=>`<div class="quota-row" role="row" data-quota-index="${index}"><input data-quota-field="user_id" value="${attr(item.user_id||'')}" placeholder="用户 ID" ${item.isNew?'':'readonly'}><div class="quota-status">${quotaStatus(item)}</div><div class="number-stepper"><input type="number" min="0" step="1" data-quota-field="quota" value="${Math.max(0,Number(item.quota)||0)}"><div class="step-buttons"><button type="button" data-quota-step="1" aria-label="增加额度">▲</button><button type="button" data-quota-step="-1" aria-label="减少额度">▼</button></div></div><span>${escapeHtml(item.last_refresh_date||'—')}</span><span>${escapeHtml(item.last_checkin_date||'—')}</span></div>`).join('');$('#quota-count').textContent=`${state.quotas.length} 条记录`}
-async function loadQuotas(){const result=await apiGet('quotas');if(!result.success)throw new Error(result.message||'读取额度失败');state.quotas=(result.quotas||[]).map(item=>({...item,isNew:false}));state.quotaPolicy=result;renderQuotaPolicy();renderQuotas();setQuotaDirty(false)}
+function renderQuotas(){const root=$('#quota-list');renderQuotaSortHeaders();if(!state.quotas.length){root.innerHTML='<p class="empty" style="padding:14px">暂无额度记录，可点击“新增 ID”。</p>';$('#quota-count').textContent='0 条记录';return}root.innerHTML=sortedQuotaEntries().map(({item,index})=>`<div class="quota-row" role="row" data-quota-index="${index}"><input data-quota-field="user_id" value="${attr(item.user_id||'')}" placeholder="用户 ID" ${item.isNew?'':'readonly'}><div class="quota-status">${quotaStatus(item)}</div><div class="number-stepper"><input type="number" min="0" step="1" data-quota-field="quota" value="${Math.max(0,Number(item.quota)||0)}"><div class="step-buttons"><button type="button" data-quota-step="1" aria-label="增加额度">▲</button><button type="button" data-quota-step="-1" aria-label="减少额度">▼</button></div></div><span>${escapeHtml(item.last_refresh_date||'—')}</span><span>${escapeHtml(item.last_checkin_date||'—')}</span><div>${item.blocked||item.unlimited?'<span class="quota-policy-note">策略保护</span>':`<button type="button" class="quiet-danger" data-quota-delete="${index}" aria-label="删除 ${attr(item.user_id||'未保存的额度记录')}">删除</button>`}</div></div>`).join('');$('#quota-count').textContent=`${state.quotas.length} 条记录`}
+async function loadQuotas(){const result=await apiGet('quotas');if(!result.success)throw new Error(result.message||'读取额度失败');state.quotas=(result.quotas||[]).map(item=>({...item,isNew:false}));state.quotaPolicy=result;state.deletedQuotaIds.clear();renderQuotaPolicy();renderQuotas();setQuotaDirty(false)}
 function syncQuotaField(target){const row=target.closest('[data-quota-index]');if(!row)return;const item=state.quotas[Number(row.dataset.quotaIndex)];if(target.dataset.quotaField==='quota'){item.quota=Math.max(0,Math.trunc(Number(target.value)||0));target.value=item.quota}else item.user_id=target.value.trim();setQuotaDirty(true)}
-async function saveQuotas(){const ids=state.quotas.map(item=>String(item.user_id||'').trim());if(ids.some(id=>!id)){notify('用户 ID 不能为空',true);return}if(new Set(ids).size!==ids.length){notify('用户 ID 不能重复',true);return}const result=await apiPost('quotas/save',{quotas:state.quotas.map(item=>({user_id:String(item.user_id).trim(),quota:Math.max(0,Math.trunc(Number(item.quota)||0))}))});notify(result.message,!result.success);if(result.success)await loadQuotas()}
+function removeQuota(index){
+  const item=state.quotas[index];
+  if(!item||item.blocked||item.unlimited||state.quotaSaving)return;
+  if(!item.isNew){
+    if(!window.confirm(`将用户「${item.user_id}」的额度记录标记为删除？点击“保存额度”后才会删除。`))return;
+    state.deletedQuotaIds.add(item.user_id);
+  }
+  state.quotas.splice(index,1);
+  renderQuotas();
+  setQuotaDirty(true);
+  notify(item.isNew?'已移除尚未保存的记录':'已标记删除，请保存额度');
+}
+async function saveQuotas(){
+  if(state.quotaSaving)return;
+  const ids=state.quotas.map(item=>String(item.user_id||'').trim());
+  if(ids.some(id=>!id)){notify('用户 ID 不能为空',true);return}
+  if(new Set(ids).size!==ids.length){notify('用户 ID 不能重复',true);return}
+  if(ids.some(id=>state.deletedQuotaIds.has(id))){notify('同一用户 ID 不能同时新增和删除，请分开保存',true);return}
+  const payload={quotas:state.quotas.map(item=>({user_id:String(item.user_id).trim(),quota:Math.max(0,Math.trunc(Number(item.quota)||0))}))};
+  if(state.deletedQuotaIds.size)payload.deleted_user_ids=[...state.deletedQuotaIds];
+  const panel=$('#tab-quotas');
+  state.quotaSaving=true;
+  if(panel)panel.inert=true;
+  setQuotaDirty(state.quotaDirty);
+  try{
+    const result=await apiPost('quotas/save',payload);
+    notify(result.message,!result.success);
+    if(result.success)await loadQuotas();
+  }finally{
+    state.quotaSaving=false;
+    if(panel)panel.inert=false;
+    setQuotaDirty(state.quotaDirty);
+  }
+}
 
 /* ---------------------------------------------------------------- 事件绑定 */
 document.addEventListener('click',async event=>{
   const tab=event.target.closest('[data-tab]');
   if(tab){
-    document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x===tab));
+    closeLightbox();
+    document.querySelectorAll('.tab').forEach(x=>{x.classList.toggle('active',x===tab);if(x===tab)x.setAttribute('aria-current','true');else x.removeAttribute('aria-current')});
     document.querySelectorAll('.panel').forEach(x=>x.classList.toggle('active',x.id===`tab-${tab.dataset.tab}`));
-    $('#save-config').hidden=tab.dataset.tab==='quotas';
-    if(tab.dataset.tab==='providers'&&!state.providers.length)await loadProviders().catch(e=>notify(e.message,true));
-    if(tab.dataset.tab==='quotas'&&!state.quotas.length)await loadQuotas().catch(e=>notify(e.message,true));
+    $('#save-config').hidden=tab.dataset.tab==='quotas'||tab.dataset.tab==='tasks';
+    if(tab.dataset.tab==='tasks')await loadTasks();
+    if(tab.dataset.tab==='providers'&&!state.providers.length&&!state.dirty&&!state.providerRenaming&&!state.providerSaving)await loadProviders().catch(e=>notify(e.message,true));
+    if(tab.dataset.tab==='quotas'&&!state.quotas.length&&!state.quotaDirty&&!state.quotaSaving)await loadQuotas().catch(e=>notify(e.message,true));
+    return;
+  }
+  const quotaDelete=event.target.closest('[data-quota-delete]');
+  if(quotaDelete){removeQuota(Number(quotaDelete.dataset.quotaDelete));return}
+  const providerDelete=event.target.closest('[data-provider-delete]');
+  if(providerDelete){removeProvider(Number(providerDelete.dataset.providerDelete));return}
+  const taskPreview=event.target.closest('[data-task-preview]');
+  if(taskPreview){
+    const item=state.tasks[Number(taskPreview.dataset.taskPreview)];
+    if(item?.output_name)await openLightbox('task-image',taskImageParams(item),taskLabel(item));
+    return;
+  }
+  const referencePreview=event.target.closest('[data-preview-reference]');
+  if(referencePreview){
+    const personaId=renderedGalleryTarget('查看参考图');
+    if(!personaId)return;
+    const request=state.personaDetail;
+    const filename=referencePreview.dataset.previewReference;
+    await openLightbox('preview',{persona_id:personaId,filename},`参考图 · ${filename}`,()=>personaRequestCurrent(request)&&state.galleryPersona===personaId);
     return;
   }
   const sort=event.target.closest('[data-quota-sort]');
@@ -672,11 +959,35 @@ document.addEventListener('click',async event=>{
   const step=event.target.closest('[data-quota-step]');
   if(step){const row=step.closest('[data-quota-index]');const item=state.quotas[Number(row.dataset.quotaIndex)];item.quota=Math.max(0,(Number(item.quota)||0)+Number(step.dataset.quotaStep));row.querySelector('[data-quota-field="quota"]').value=item.quota;setQuotaDirty(true);return}
   const primary=event.target.closest('[data-primary]');
-  if(primary){const index=Number(primary.dataset.primary);state.primary=state.providers[index].id;state.primaryChosen=true;setDirty(true);if(state.providers[index].enabled===false)notify('该节点已停用：保存后不会参与调用，启用后才会生效',false);renderProviders();return}
+  if(primary){if(state.providerRenaming)return;const index=Number(primary.dataset.primary);state.primary=state.providers[index].id;state.primaryChosen=true;setDirty(true);if(state.providers[index].enabled===false)notify('该节点已停用：保存后不会参与调用，启用后才会生效',false);renderProviders();return}
   const expand=event.target.closest('[data-expand]');
   if(expand){const index=Number(expand.dataset.expand);if(state.expanded.has(index))state.expanded.delete(index);else state.expanded.add(index);expand.closest('.provider-node').classList.toggle('expanded');return}
   const deleteButton=event.target.closest('[data-delete]');
-  if(deleteButton){deleteButton.disabled=true;const personaId=renderedGalleryTarget('删除参考图');if(!personaId){deleteButton.disabled=false;return}const r=await apiPost('delete',{persona_id:personaId,filename:deleteButton.dataset.delete});notify(r.message,!r.success);if(!r.success)deleteButton.disabled=false;else if(state.current===personaId)await loadPersonaDetail()}
+  if(deleteButton){
+    const personaId=renderedGalleryTarget('删除参考图');
+    if(!personaId)return;
+    deleteButton.disabled=true;
+    try{
+      const r=await apiPost('delete',{persona_id:personaId,filename:deleteButton.dataset.delete});
+      notify(r.message,!r.success);
+      if(r.success&&state.current===personaId)await loadPersonaDetail();
+    }catch(error){notify(error.message||'删除参考图失败',true)}finally{deleteButton.disabled=false}
+  }
+});
+$('#create-persona')?.addEventListener('submit',event=>{
+  event.preventDefault();
+  const button=event.target.querySelector('button[type="submit"]');
+  createLocalPersona($('#local-persona-name'),button).catch(e=>notify(e.message,true));
+});
+$('#delete-persona')?.addEventListener('click',()=>deleteLocalPersona().catch(e=>notify(e.message,true)));
+$('#refresh-tasks')?.addEventListener('click',loadTasks);
+$('#close-lightbox')?.addEventListener('click',closeLightbox);
+$('#image-lightbox')?.addEventListener('cancel',event=>{event.preventDefault();closeLightbox()});
+$('#provider-list').addEventListener('submit',event=>{
+  const form=event.target.closest('[data-provider-rename]');
+  if(!form)return;
+  event.preventDefault();
+  renameProvider(Number(form.dataset.providerRename),form.elements.new_id.value).catch(e=>notify(e.message,true));
 });
 $('#provider-list').addEventListener('input',event=>{
   // v1.4.3：不再有 data-param / custom_params 分支 —— 节点级参数整体退役。
@@ -687,7 +998,7 @@ $('#provider-list').addEventListener('change',event=>{
 });
 $('#config-groups').addEventListener('change',event=>{
   if(event.target.dataset.groupField||event.target.dataset.groupClear)syncGroupField(event.target);
-  if(event.target.matches('[data-fallback-vision]')){
+  if(!state.providerRenaming&&!state.providerSaving&&event.target.matches('[data-fallback-vision]')){
     state.visionProviderId=event.target.value;
     $('#vision-provider').value=state.visionProviderId;
     setDirty(true);
@@ -696,9 +1007,10 @@ $('#config-groups').addEventListener('change',event=>{
 });
 $('#save-config').addEventListener('click',()=>saveProviderConfig().catch(e=>notify(e.message,true)));
 $('#add-provider').addEventListener('click',()=>{
+  if(state.providerRenaming||state.providerSaving)return;
   let number=state.providers.length+1;
   let id=`provider_${number}`;
-  const ids=new Set(state.providers.map(item=>item.id));
+  const ids=new Set([...state.originalIds,...state.providers.map(item=>item.id)]);
   while(ids.has(id)){number+=1;id=`provider_${number}`}
   // 新建节点从协议默认地址起步（可改）；不填密钥因而不完整，需用户补齐后才参与调用。
   const added=normalizeProvider({isNew:true,id,api_type:'openai_image',enabled:true,model:'',reference_image_limit:0,available_models:[],base_url:defaultBaseUrl('openai_image'),api_keys:[],api_keys_configured:false,default_size:'1024x1024',timeout:180,astrbot_provider_id:'',stream:false,enable_proxy:false,fallback_order:0,complete:false,thinking:''});
@@ -714,10 +1026,10 @@ $('#quota-list').addEventListener('change',event=>{if(event.target.dataset.quota
 $('#add-quota-row').addEventListener('click',()=>{const index=state.quotas.length;state.quotas.push({user_id:'',quota:0,blocked:false,unlimited:false,last_refresh_date:'',last_checkin_date:'',isNew:true});renderQuotas();setQuotaDirty(true);const input=document.querySelector(`[data-quota-index="${index}"] [data-quota-field="user_id"]`);if(input)input.focus()});
 $('#save-quotas').addEventListener('click',()=>saveQuotas().catch(e=>notify(e.message,true)));
 $('#gallery').addEventListener('change',event=>{const name=event.target.dataset.reference;if(!name)return;if(!renderedGalleryTarget('选用参考图')){event.target.checked=!event.target.checked;return}if(event.target.checked)state.selectedReferences.add(name);else state.selectedReferences.delete(name)});
-$('#optimizer-provider').addEventListener('change',event=>{state.optimizerProviderId=event.target.value;setDirty(true)});
-$('#vision-provider').addEventListener('change',event=>{state.visionProviderId=event.target.value;setDirty(true);renderGroups()});
+$('#optimizer-provider').addEventListener('change',event=>{if(state.providerRenaming||state.providerSaving){event.target.value=state.optimizerProviderId;return}state.optimizerProviderId=event.target.value;setDirty(true)});
+$('#vision-provider').addEventListener('change',event=>{if(state.providerRenaming||state.providerSaving){event.target.value=state.visionProviderId;return}state.visionProviderId=event.target.value;setDirty(true);renderGroups()});
 $('#persona-search').addEventListener('input',renderPersonaOptions);
-$('#persona-select').addEventListener('change',async event=>{state.current=event.target.value;await loadPersonaDetail().catch(e=>notify(e.message,true))});
+$('#persona-select').addEventListener('change',async event=>{state.current=event.target.value;if(!state.current){clearPersonaDetail();return}await loadPersonaDetail().catch(e=>notify(e.message,true))});
 $('#rebuild').addEventListener('click',async()=>{if(state.rebuilding)return;const personaId=renderedGalleryTarget('重建外观摘要');if(!personaId)return;setRebuildLoading(true);try{const r=await apiPost('rebuild',{persona_id:personaId,reference_names:[...state.selectedReferences]});if(!r.success){notify(r.message||'重建失败',true);return}if(state.current===personaId)await loadPersonaDetail();notify(r.message||'外观摘要已重建')}catch(error){notify(error.message||'重建失败',true)}finally{setRebuildLoading(false)}});
 $('#persona-summary').addEventListener('input',updateSummaryCount);
 $('#save-summary').addEventListener('click',async()=>{const summary=$('#persona-summary').value.trim();if(!summary){notify('外观摘要不能为空',true);return}const personaId=renderedPersonaTarget('保存外观摘要');if(!personaId)return;const r=await apiPost('summary',{persona_id:personaId,summary});notify(r.message,!r.success);if(r.success&&state.current===personaId)await loadPersonaDetail()});
@@ -725,7 +1037,7 @@ $('#upload').addEventListener('click',()=>{uploadReferences().catch(error=>notif
 window.addEventListener('beforeunload',event=>{if(!state.dirty&&!state.quotaDirty)return;event.preventDefault();event.returnValue=''});
 
 /* 测试钩子：Node vm 回归直接调用真实渲染/装配逻辑（对线上无副作用）。 */
-window.__imagoWebui={state,catalogEntry,catalogLabel,protocolOf,defaultBaseUrl,requiresBaseUrl,requiresApiKeys,requiresProviderId,urlOrigin,keysNeedReentry,providerComplete,thinkingCapText,thinkingValues,thinkingLabel,normalizeProvider,renderProviders,renderGroups,groupState,buildProviderPayload,applySnapshot,syncProviderField,syncGroupField,clearConfirmMessage,loadPersonaDetail,renderGallery,readFile,uploadReferences,sameFiles,beginPersonaRequest,personaRequestCurrent,personaRequestSeq:()=>personaRequestSeq,renderedPersonaTarget,renderedGalleryTarget};
+window.__imagoWebui={state,catalogEntry,catalogLabel,protocolOf,defaultBaseUrl,requiresBaseUrl,requiresApiKeys,requiresProviderId,urlOrigin,keysNeedReentry,providerComplete,thinkingCapText,thinkingValues,thinkingLabel,normalizeProvider,renderProviders,renderGroups,groupState,buildProviderPayload,applySnapshot,syncProviderField,syncGroupField,clearConfirmMessage,loadPersonaDetail,renderGallery,readFile,uploadReferences,sameFiles,beginPersonaRequest,personaRequestCurrent,personaRequestSeq:()=>personaRequestSeq,renderedPersonaTarget,renderedGalleryTarget,loadPersonas,createLocalPersona,deleteLocalPersona,loadTasks,openLightbox,closeLightbox,removeProvider,renameProvider,removeQuota,saveQuotas};
 
 (async()=>{
   try{

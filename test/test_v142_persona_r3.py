@@ -45,6 +45,7 @@ class AliasSecretBytesTests(unittest.TestCase):
     def setUp(self) -> None:
         self._directory = TemporaryDirectory()
         self.root = Path(self._directory.name) / "persona_data"
+        self.root.mkdir()  # 夹具自行写入历史密钥，不依赖构造器写盘。
         self.store = PersonaStore(self.root)
         self.secret_path = self.root / persona_store.ALIAS_SECRET_FILENAME
 

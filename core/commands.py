@@ -21,7 +21,7 @@ except ImportError:  # 无 AstrBot 运行依赖时的安全兼容占位，行为
 # 宿主收集指令时只用两种来源：函数 ``__doc__`` 与装饰器的 ``desc=`` 关键字
 # （``astrbot.core.star.register.star_handler.get_handler_or_create``）。这里统一
 # 用 ``desc=`` 注入，因此**不改任何处理函数体、不改 docstring**（LLM 工具靠 docstring
-# 解析参数说明，不能被污染）。空 desc 会在面板显示"无描述"，所以 19 条全部登记。
+# 解析参数说明，不能被污染）。空 desc 会在面板显示"无描述"，因此所有正式指令都登记。
 #
 # 键 = 宿主拼出的完整指令名（指令组用空格分隔，与 ``CommandGroupFilter.
 # get_complete_command_names`` 同口径）；值 = 面向用户的一句话中文说明（含用途与
@@ -38,15 +38,17 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "imago_fusion help": "查看画图助手的指令说明与配置要点（按主题显示用法示例）。",
     "imago_fusion status": "查看本会话当前正在处理或最近结束的任务进度；没有任务时明确说没有，不提供准确完成时间。",
     "imago_fusion draw": "按你给出的画面描述直接绘图，可带参考图；后面跟的就是完整提示词。",
-    "imago_fusion photo": "为当前会话的人设拍一张照（只用当前人设，不支持在指令里点名其他人设）；后面跟的是动作/场景描述。",
+    "imago_fusion photo": "为当前会话的人设拍一张照（可选指定已经登记的角色）；后面跟的是动作/场景描述。",
     "imago_fusion summary-show": "显示当前人设已保存的视觉摘要（用于保持人物外观一致）。",
     "imago_fusion summary-rebuild": "重新分析当前人设的参考图并重建视觉摘要（会消耗识图调用）。",
     "imago_fusion summary-set": "手动为当前人设指定视觉摘要文本，覆盖自动生成的结果。",
-    "imago_fusion ref-upload": "上传人设参考图到当前人设的图库，作为后续拍照的外观依据。",
+    "imago_fusion ref-upload": "（管理员）上传参考图到指定角色或当前人设的图库，作为后续拍照的外观依据。",
     "imago_fusion provider-primary": "把指定绘图节点设为优先节点（其余节点保留为回退）。",
+    "imago_fusion provider-enable": "（管理员）启用已配置节点，保留配置和凭据绑定。",
+    "imago_fusion provider-disable": "（管理员）停用节点，保留配置和凭据绑定。",
     "f画": "绘图快捷指令：等价于 /imago_fusion draw，按描述直接出图。",
-    "f拍照": "拍照快捷指令：等价于 /imago_fusion photo，为当前人设拍一张照。",
+    "f拍照": "拍照快捷指令：固定为当前人设拍照，整句为画面描述。",
 }
 
-#: 指令组与子指令的完整名清单（面板/自检用的稳定顺序，共 19 条）。
+#: 指令组与子指令的完整名清单（面板/自检用的稳定顺序）。
 COMMAND_NAMES: tuple[str, ...] = tuple(COMMAND_DESCRIPTIONS)

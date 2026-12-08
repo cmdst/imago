@@ -10,6 +10,14 @@ class PersonaError(ImagoFusionFusionError):
     code = "persona_invalid"
 
 
+class CharacterSelectionError(PersonaError):
+    """由角色入口构造、允许公开的参数纠错文案。"""
+
+
+class SummaryError(ValueError):
+    """由插件构造的外观摘要错误，可在脱敏后显示给管理员。"""
+
+
 class ReferenceImageError(ImagoFusionFusionError):
     code = "reference_invalid"
 
@@ -208,6 +216,8 @@ def safe_creation_error_message(exc: BaseException) -> str:
     from .security import redact
 
     message = redact(str(exc)).strip()
+    if isinstance(exc, (CharacterSelectionError, SummaryError)):
+        return message if len(message) <= 300 else message[:299] + "…"
     for prefix in _ALLOWED_ERROR_MESSAGES:
         if message == prefix or (
             prefix.endswith((":", "：")) and message.startswith(prefix)

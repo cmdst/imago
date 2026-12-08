@@ -66,10 +66,10 @@ def _host_command_rows():
 
 
 class CommandDescriptionTests(unittest.TestCase):
-    """宿主登记的 19 条指令/指令组都要有非空中文说明。"""
+    """宿主登记的 21 条主指令/指令组都要有非空中文说明。"""
 
     #: 冻结清单（契约 §11）：1 个根指令组 + 1 个子指令组 + 6 个额度子指令 +
-    #: 9 个组内指令 + 2 个中文快捷指令 = 19。
+    #: 11 个组内指令 + 2 个中文快捷指令 = 21；兼容别名单独验证。
     EXPECTED = (
         "imago_fusion",
         "imago_fusion quota",
@@ -88,6 +88,8 @@ class CommandDescriptionTests(unittest.TestCase):
         "imago_fusion summary-set",
         "imago_fusion ref-upload",
         "imago_fusion provider-primary",
+        "imago_fusion provider-enable",
+        "imago_fusion provider-disable",
         "f画",
         "f拍照",
     )
@@ -97,7 +99,7 @@ class CommandDescriptionTests(unittest.TestCase):
         cls.rows = _host_command_rows()
 
     def test_every_registered_command_has_chinese_description(self):
-        """19 条全部登记，且说明非空、是中文、长度足够解释用途。"""
+        """21 条主指令全部登记，且说明非空、是中文、长度足够解释用途。"""
         missing = [name for name in self.EXPECTED if name not in self.rows]
         self.assertEqual(missing, [], f"宿主没有注册这些指令: {missing}")
         for name in self.EXPECTED:
@@ -112,7 +114,7 @@ class CommandDescriptionTests(unittest.TestCase):
                 )
 
     def test_no_command_is_missing_from_the_frozen_list(self):
-        """反向：本插件登记的指令集合恰好是这 19 条（不多不少，改名会被抓到）。"""
+        """反向：本插件登记的指令集合恰好是这 21 条主指令（别名单独核对）。"""
         ours = {
             name
             for name in self.rows
@@ -130,23 +132,31 @@ class CommandDescriptionTests(unittest.TestCase):
             with self.subTest(command=name):
                 self.assertEqual(self.rows[name][0], expected)
 
-    def test_command_names_and_admin_permissions_unchanged(self):
-        """只加说明：名字、别名、管理员权限一个都没动。"""
+    def test_command_names_aliases_and_admin_permissions(self):
+        """保留原主指令并验证精确兼容别名和新增角色写入权限。"""
         from astrbot.core.star.filter.permission import PermissionType, PermissionTypeFilter
 
         admin_only = {
             "imago_fusion quota add",
             "imago_fusion quota del",
             "imago_fusion quota set",
+            "imago_fusion ref-upload",
+            "imago_fusion provider-enable",
+            "imago_fusion provider-disable",
         }
         for name in self.EXPECTED:
             desc, handler, event_filter = self.rows[name]
             del desc
             with self.subTest(command=name):
+                aliases = []
+                if name.startswith("imago_fusion"):
+                    aliases = ["imago" + name[len("imago_fusion"):]]
+                elif name == "f拍照":
+                    aliases = ["拍照"]
                 self.assertEqual(
                     [str(item).strip() for item in event_filter.get_complete_command_names()],
-                    [name],
-                    "指令名/别名必须原样保留（无别名、无改名）",
+                    [name, *aliases],
+                    "主指令原样保留，兼容别名明确登记",
                 )
                 has_admin = any(
                     isinstance(item, PermissionTypeFilter)
@@ -156,7 +166,7 @@ class CommandDescriptionTests(unittest.TestCase):
                 self.assertEqual(has_admin, name in admin_only, f"{name} 权限口径变了")
 
     def test_llm_tools_and_handlers_still_registered(self):
-        """LLM 工具与处理器数量不变：文档面改动不得影响既有注册面。"""
+        """既有 LLM 工具及处理器继续登记，同时暴露本地角色查询与节点开关。"""
         from astrbot.core.star.filter.command import CommandFilter
         from astrbot.core.star.filter.command_group import CommandGroupFilter
 
@@ -189,6 +199,8 @@ class CommandDescriptionTests(unittest.TestCase):
                 "summary_set",
                 "ref_upload",
                 "provider_primary",
+                "provider_enable",
+                "provider_disable",
             }
             <= command_handlers,
             f"处理器缺失: {sorted(command_handlers)}",
@@ -199,11 +211,12 @@ class CommandDescriptionTests(unittest.TestCase):
         }
         self.assertIn("generate_fusion_image", tool_names)
         self.assertIn("generate_fusion_persona_image", tool_names)
+        self.assertIn("list_local_persona", tool_names)
 
     def test_plugin_version_is_registered(self):
-        """版本号在主注册入口同步到 1.4.3（其余版本位点由发布任务统一核对）。"""
+        """版本号在主注册入口同步到 1.5.0（其余版本位点由发布任务统一核对）。"""
         source = (ROOT / "main.py").read_text(encoding="utf-8")
-        self.assertIn('"1.4.3"', source)
+        self.assertIn('"1.5.0"', source)
         self.assertNotIn('"1.4.2"', source)
         self.assertIsNotNone(plugin_main.ImagoFusion)
 
@@ -240,7 +253,7 @@ class HostSerializationTests(unittest.IsolatedAsyncioTestCase):
     面板最终看到的是 ``get_plugin_handler_components`` 的返回值
     （``_merge_command_components`` 已在内部调用）：重复指令组件会被按名字合并，
     说明只在"目标说明为空/无描述"时才被补上。因此只有断言**序列化后的结果**，
-    才能证明 19 条（含 quota）都带着我们写的中文说明出现在面板里。
+    才能证明 21 条主指令（含 quota）都带着我们写的中文说明出现在面板里。
 
     这里不复制宿主的构建逻辑：实例用 ``object.__new__`` 拿到方法，唯一手工设置的是
     构造器里那张事件类型翻译表（本用例不依赖具体译文）。
@@ -256,8 +269,8 @@ class HostSerializationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.rows = dict(_flatten_components(self.components))
 
-    async def test_serialized_commands_are_the_frozen_nineteen(self):
-        """序列化结果（含子指令组）恰好是 19 条，quota 的 6 条都在。"""
+    async def test_serialized_commands_match_canonical_names(self):
+        """序列化结果（含子指令组）恰好是 21 条主指令，quota 的 6 条都在。"""
 
         expected = set(CommandDescriptionTests.EXPECTED)
         self.assertEqual(set(self.rows), expected)

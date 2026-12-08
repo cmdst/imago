@@ -7,15 +7,104 @@ import re
 import secrets
 import shutil
 import stat as stat_module
+import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+from threading import RLock
 
-from ..core.errors import DuplicateImage
-from ..core.security import ensure_child, safe_component
+from ..core.errors import DuplicateImage, SummaryError
+from ..core.models import TaskState
+from ..core.security import redact_debug, safe_component, safe_label
 
 ALLOWED_MIME = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
+LOCAL_PERSONA_PREFIX = "local:"
+MAX_SUMMARY_CHARS = 1200
+_LOCAL_UNSAFE_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f-\x9f]')
+_OUTPUT_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}")
+_OUTPUT_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+_DELIVERED_STATES = (TaskState.SUCCEEDED.value, TaskState.PARTIAL_SUCCESS.value)
+
+
+def _directory_exists(path: Path) -> bool:
+    """Reject symlinks, including a direct link to a sibling directory."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat_module.S_ISDIR(mode):
+        raise NotADirectoryError(path.name)
+    return True
+
+
+def _regular_info(info: os.stat_result) -> bool:
+    return stat_module.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def _read_regular_at(directory_fd: int, filename: str, max_bytes: int | None = None) -> bytes:
+    expected = os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
+    if not _regular_info(expected):
+        raise FileNotFoundError(filename)
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    with os.fdopen(os.open(filename, flags, dir_fd=directory_fd), "rb") as stream:
+        actual = os.fstat(stream.fileno())
+        if not _regular_info(actual) or not _same_file(expected, actual):
+            raise FileNotFoundError(filename)
+        if max_bytes is None:
+            return stream.read()
+        if actual.st_size > max_bytes:
+            raise OverflowError("参考图超过读取上限")
+        data = stream.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise OverflowError("参考图超过读取上限")
+        return data
+
+
+def _same_file(left: os.stat_result, right: os.stat_result) -> bool:
+    return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+
+
+@contextmanager
+def _open_dir(name: str | Path, parent: int | None = None) -> Iterator[int]:
+    descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _manifest_int(value: object) -> int:
+    return value if type(value) is int and 0 <= value < 2**63 else 0
+
+
+def _manifest_label(value: object) -> str:
+    return safe_label(value, 64) if isinstance(value, str) else ""
+
+
+def _atomic_bytes(target: Path, data: bytes) -> None:
+    """Write a private same-directory temp and publish by one atomic replace."""
+    temporary = None
+    try:
+        # Use a short fixed prefix; the destination basename can be near NAME_MAX.
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".imago-", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _atomic_json(target: Path, value: dict) -> None:
+    _atomic_bytes(target, json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8"))
 
 #: 本机别名密钥：文件名、长度（字节）、权限。密钥只用于把 Persona 原始 ID
 #: 投影成不可枚举的观测别名（见 ``core.diagnostics.persona_alias``）。
@@ -146,11 +235,92 @@ class PersonaStore:
         self.summaries = root / "summaries.json"
         self.settings = root / "settings.json"
         self.references = root / "persona_references"
+        self.local_personas = root / "local_personas"
         self.task_cache = root / "task_cache"
         self._max_upload_bytes = max_upload_bytes
         self._alias_secret: bytes | None = None
-        self.references.mkdir(parents=True, exist_ok=True)
-        self.task_cache.mkdir(parents=True, exist_ok=True)
+        self._write_lock = RLock()
+
+    def _make_root(self) -> None:
+        if not _directory_exists(self.root):
+            self.root.mkdir(parents=True, exist_ok=True)
+        _directory_exists(self.root)
+
+    @staticmethod
+    def _local_name(name: str) -> str:
+        text = name.strip() if isinstance(name, str) else ""
+        if not text:
+            raise ValueError("角色名不能为空")
+        if len(text) > 60:
+            raise ValueError("角色名不能超过 60 字")
+        if (
+            _LOCAL_UNSAFE_NAME.search(text)
+            or text.startswith(".") or text.endswith(".")
+            or " ".join(text.split()) != text
+            or re.match(r"(?i)^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", text)
+        ):
+            raise ValueError("角色名包含不允许的字符、点或空白")
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ValueError("角色名不是有效的 Unicode 文本") from error
+        return text
+
+    @classmethod
+    def local_persona_id(cls, name: str) -> str:
+        """Map a visible name to a reserved storage ID, without I/O."""
+        return LOCAL_PERSONA_PREFIX + cls._local_name(name)
+
+    def _local_dir(self, persona_id: str) -> Path:
+        name = self._local_name(persona_id.removeprefix(LOCAL_PERSONA_PREFIX))
+        if self.local_persona_id(name) != persona_id:
+            raise ValueError("本地角色 ID 不安全")
+        return self.local_personas / name
+
+    def _local_exists(self, directory: Path) -> bool:
+        return all(_directory_exists(path) for path in (self.root, self.local_personas, directory))
+
+    def list_local_names(self) -> list[str]:
+        """List explicitly created local personas, never host pools or symlinks."""
+        if not all(_directory_exists(path) for path in (self.root, self.local_personas)):
+            return []
+        names = []
+        for path in self.local_personas.iterdir():
+            try:
+                if self._local_name(path.name) == path.name and _directory_exists(path):
+                    names.append(path.name)
+            except (ValueError, NotADirectoryError):
+                continue
+        return sorted(names)
+
+    def create_local_persona(self, name: str) -> dict[str, str | bool]:
+        """Create an empty local persona, idempotently; host-name checks belong to the caller."""
+        directory = self._local_dir(self.local_persona_id(name))
+        with self._write_lock:
+            self._make_root()
+            if not _directory_exists(self.local_personas):
+                self.local_personas.mkdir(exist_ok=True)
+            _directory_exists(self.local_personas)
+            try:
+                directory.mkdir()
+                created = True
+            except FileExistsError:
+                if not _directory_exists(directory):
+                    raise
+                created = False
+        return {"persona_id": directory.name, "created": created}
+
+    def delete_local_persona(self, name: str) -> None:
+        """Atomically remove a persona (including its refs and summary) from the live namespace."""
+        directory = self._local_dir(self.local_persona_id(name))
+        with self._write_lock:
+            if not self._local_exists(directory):
+                raise FileNotFoundError(directory.name)
+            # If its summary is damaged, save the original bytes and abort; do not erase evidence.
+            self._load_summaries(directory / "summaries.json")
+            tombstone = self.local_personas / f".deleted-{secrets.token_hex(16)}"
+            directory.rename(tombstone)
+            shutil.rmtree(tombstone)
 
     @property
     def max_upload_bytes(self) -> int:
@@ -165,56 +335,217 @@ class PersonaStore:
         return value
 
     def task_dir(self, task_id: str) -> Path:
-        return ensure_child(self.task_cache, self.task_cache / self._task_id(task_id))
+        directory = self.task_cache / self._task_id(task_id)
+        for path in (self.root, self.task_cache, directory):
+            if not _directory_exists(path):
+                break
+        return directory
 
-    def task_output_dir(self, task_id: str) -> Path:
-        path = self.task_dir(task_id) / "outputs"
-        path.mkdir(parents=True, exist_ok=True)
+    def _task_subdir(self, task_id: str, name: str) -> Path:
+        path = self.task_dir(task_id) / name
+        if not _directory_exists(path):
+            path.mkdir(parents=True, exist_ok=True)
+        _directory_exists(path)
         return path
 
+    def task_output_dir(self, task_id: str) -> Path:
+        return self._task_subdir(task_id, "outputs")
+
     def update_task_manifest(self, task_id: str, **fields) -> dict:
-        directory = self.task_dir(task_id)
-        directory.mkdir(parents=True, exist_ok=True)
-        target = directory / "task.json"
-        try:
-            value = json.loads(target.read_text("utf-8"))
-            value = value if isinstance(value, dict) else {}
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
-            value = {}
-        value.setdefault("task_id", self._task_id(task_id))
-        value.setdefault("created_at", int(time.time()))
-        value.update(fields)
-        value["updated_at"] = int(time.time())
-        temporary = target.with_suffix(".tmp")
-        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), "utf-8")
-        os.replace(temporary, target)
-        return value
+        with self._write_lock:
+            directory = self.task_dir(task_id)
+            directory.mkdir(parents=True, exist_ok=True)
+            target = directory / "task.json"
+            try:
+                if not _regular_info(target.lstat()):
+                    raise ValueError("任务清单不是普通文件")
+                value = json.loads(target.read_text("utf-8"))
+                value = value if isinstance(value, dict) else {}
+            except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+                value = {}
+            value.setdefault("created_at", int(time.time()))
+            value.update(fields)
+            value["task_id"] = self._task_id(task_id)
+            value["updated_at"] = int(time.time())
+            _atomic_json(target, value)
+            return value
 
     def persist_task_inputs(self, task_id: str, images) -> list[dict]:
-        directory = self.task_dir(task_id) / "inputs"
-        directory.mkdir(parents=True, exist_ok=True)
+        directory = self._task_subdir(task_id, "inputs")
         records = []
         suffixes = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
         for index, image in enumerate(images, start=1):
             digest = hashlib.sha256(image.data).hexdigest()
             suffix = suffixes.get(image.mime_type, ".bin")
             filename = f"{index:02d}_{digest[:16]}{suffix}"
-            target = ensure_child(directory, directory / filename)
-            target.write_bytes(image.data)
+            _atomic_bytes(directory / filename, image.data)
             records.append({"file": filename, "mime_type": image.mime_type, "size": len(image.data), "sha256": digest})
         self.update_task_manifest(task_id, inputs=records, input_count=len(records), input_bytes=sum(item["size"] for item in records))
         return records
 
     def record_task_outputs(self, task_id: str, paths: list[Path]) -> list[dict]:
+        directory = self.task_dir(task_id) / "outputs"
         records = []
-        for path in paths:
-            if not path.is_file() or path.is_symlink():
-                continue
-            records.append({"file": path.name, "size": path.stat().st_size})
+        names: set[str] = set()
+        if _directory_exists(directory):
+            for path in paths:
+                name = path.name
+                if not self._valid_output_name(name) or name in names or path.absolute() != (directory / name).absolute():
+                    continue
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if _regular_info(info) and info.st_size > 0:
+                    records.append({"file": name, "size": info.st_size})
+                    names.add(name)
         self.update_task_manifest(task_id, outputs=records, output_count=len(records), output_bytes=sum(item["size"] for item in records))
         return records
 
+    @staticmethod
+    def _valid_output_name(name: object) -> bool:
+        return isinstance(name, str) and bool(_OUTPUT_NAME.fullmatch(name)) and Path(name).suffix.lower() in _OUTPUT_SUFFIXES
+
+    @staticmethod
+    def _read_task_manifest(task_fd: int, task_id: str) -> dict:
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+        with os.fdopen(os.open("task.json", flags, dir_fd=task_fd), "rb") as stream:
+            if not _regular_info(os.fstat(stream.fileno())):
+                raise ValueError("任务清单不是普通文件")
+            raw = stream.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise ValueError("任务清单过大")
+            value = json.loads(raw.decode("utf-8"))
+        if not isinstance(value, dict) or value.get("task_id") != task_id:
+            raise ValueError("任务清单 ID 不匹配")
+        return value
+
+    @classmethod
+    def _delivered_outputs(cls, manifest: dict) -> Iterator[tuple[str, int]]:
+        delivery = manifest.get("image_delivery")
+        if (
+            manifest.get("state") not in _DELIVERED_STATES
+            or not isinstance(delivery, dict)
+            or delivery.get("attempted") is not True
+            or delivery.get("success") is not True
+        ):
+            return
+        outputs = manifest.get("outputs")
+        if not isinstance(outputs, list):
+            return
+        seen: set[str] = set()
+        for item in outputs:
+            if not isinstance(item, dict):
+                continue
+            name, size = item.get("file"), _manifest_int(item.get("size"))
+            if cls._valid_output_name(name) and size > 0 and name not in seen:
+                seen.add(name)
+                yield name, size
+
+    @staticmethod
+    def _output_info(output_fd: int, filename: str, size: int) -> os.stat_result:
+        info = os.stat(filename, dir_fd=output_fd, follow_symlinks=False)
+        if not _regular_info(info) or info.st_size != size:
+            raise FileNotFoundError(filename)
+        return info
+
+    @contextmanager
+    def _open_task_output(self, task_id: str, filename: str, *, max_bytes: int | None = None):
+        task_id = self._task_id(task_id)
+        if not self._valid_output_name(filename):
+            raise ValueError("文件名不安全")
+        with ExitStack() as stack:
+            try:
+                root_fd = stack.enter_context(_open_dir(self.root))
+                cache_fd = stack.enter_context(_open_dir(self.task_cache.name, root_fd))
+                task_fd = stack.enter_context(_open_dir(task_id, cache_fd))
+                manifest = self._read_task_manifest(task_fd, task_id)
+                size = next((size for name, size in self._delivered_outputs(manifest) if name == filename), 0)
+                if not size:
+                    raise FileNotFoundError(filename)
+                output_fd = stack.enter_context(_open_dir("outputs", task_fd))
+                expected = self._output_info(output_fd, filename, size)
+                if max_bytes is not None and size > max_bytes:
+                    raise OverflowError("任务图片超过读取上限")
+                flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+                stream = stack.enter_context(os.fdopen(os.open(filename, flags, dir_fd=output_fd), "rb"))
+                actual = os.fstat(stream.fileno())
+                if not _regular_info(actual) or actual.st_size != size or not _same_file(expected, actual):
+                    raise FileNotFoundError(filename)
+            except (OSError, ValueError, RecursionError) as error:
+                raise FileNotFoundError(filename) from error
+            yield stream, size
+
+    def task_output_file(self, task_id: str, filename: str) -> Path:
+        """Validate a delivered, manifest-listed image without creating any paths.
+
+        For serving bytes use ``read_task_output`` so checks and read share the same file descriptor.
+        """
+        with self._open_task_output(task_id, filename):
+            return self.task_cache / self._task_id(task_id) / "outputs" / filename
+
+    def read_task_output(self, task_id: str, filename: str, *, max_bytes: int | None = None) -> bytes:
+        with self._open_task_output(task_id, filename, max_bytes=max_bytes) as (stream, size):
+            data = stream.read(size + 1)
+            if len(data) != size:
+                raise FileNotFoundError(filename)
+            return data
+
+    def list_tasks(self, limit: int = 30) -> list[dict]:
+        """Project recent manifests; only confirmed delivered files contribute output fields."""
+        try:
+            limit = max(1, min(200, int(limit)))
+        except (TypeError, ValueError, OverflowError):
+            limit = 30
+        items: list[dict] = []
+        try:
+            with _open_dir(self.root) as root_fd, _open_dir(self.task_cache.name, root_fd) as cache_fd:
+                for task_id in os.listdir(cache_fd):
+                    if not re.fullmatch(r"[0-9a-f]{16,64}", task_id):
+                        continue
+                    try:
+                        with _open_dir(task_id, cache_fd) as task_fd:
+                            manifest = self._read_task_manifest(task_fd, task_id)
+                            outputs = []
+                            recorded = list(self._delivered_outputs(manifest))
+                            if recorded:
+                                try:
+                                    with _open_dir("outputs", task_fd) as output_fd:
+                                        for name, size in recorded:
+                                            try:
+                                                self._output_info(output_fd, name, size)
+                                            except OSError:
+                                                continue
+                                            outputs.append((name, size))
+                                except OSError:
+                                    pass
+                    except (OSError, ValueError, RecursionError):
+                        continue
+                    errors = manifest.get("errors")
+                    # Upstream exposes allocation labels, which may be raw persona names.
+                    # Keep the response field, but never export those labels from this projection.
+                    items.append({
+                        "task_id": task_id,
+                        "kind": _manifest_label(manifest.get("kind")),
+                        "state": _manifest_label(manifest.get("state")),
+                        "stage": _manifest_label(manifest.get("stage")),
+                        "created_at": _manifest_int(manifest.get("created_at")),
+                        "updated_at": _manifest_int(manifest.get("updated_at")),
+                        "input_count": _manifest_int(manifest.get("input_count")),
+                        "output_count": len(outputs),
+                        "output_bytes": sum(size for _, size in outputs),
+                        "output_name": outputs[0][0] if outputs else "",
+                        "errors": [safe_label(redact_debug(error), 96) for error in errors[:5] if isinstance(error, str)] if isinstance(errors, list) else [],
+                        "allocation": {},
+                    })
+        except OSError:
+            return []
+        items.sort(key=lambda item: (item["updated_at"], item["task_id"]), reverse=True)
+        return items[:limit]
+
     def prune_task_cache(self, max_bytes: int, protected: set[str] | None = None) -> None:
+        if not all(_directory_exists(path) for path in (self.root, self.task_cache)):
+            return
         limit = max(16 * 1024 * 1024, int(max_bytes))
         protected = {self._task_id(value) for value in (protected or set())}
         directories = [path for path in self.task_cache.iterdir() if path.is_dir() and path.name not in protected]
@@ -232,24 +563,58 @@ class PersonaStore:
     def prompt_hash(prompt: str) -> str:
         return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
-    def _load_summaries(self) -> dict[str, dict]:
-        try:
-            value = json.loads(self.summaries.read_text("utf-8"))
-            return value if isinstance(value, dict) else {}
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
-            return {}
+    def _summary_file(self, persona_id: str) -> Path:
+        if persona_id.strip().casefold().startswith(LOCAL_PERSONA_PREFIX):
+            directory = self._local_dir(persona_id)
+            if not self._local_exists(directory):
+                raise FileNotFoundError(directory.name)
+            return directory / "summaries.json"
+        _directory_exists(self.root)
+        return self.summaries
 
-    def _save_summaries(self, value: dict[str, dict]) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
-        temporary = self.summaries.with_suffix(".tmp")
+    @staticmethod
+    def _load_summaries(target: Path) -> dict[str, dict]:
         try:
-            temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), "utf-8")
-            os.replace(temporary, self.summaries)
-        finally:
+            if not _regular_info(target.lstat()):
+                raise ValueError("外观摘要不是独立普通文件")
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(target, flags), "rb") as stream:
+                if not _regular_info(os.fstat(stream.fileno())):
+                    raise ValueError("外观摘要不是独立普通文件")
+                raw = stream.read()
+        except FileNotFoundError:
+            return {}
+        except OSError as error:
+            raise ValueError(f"无法读取外观摘要文件：{type(error).__name__}") from error
+        try:
+            value = json.loads(raw.decode("utf-8"))
+            if not isinstance(value, dict) or any(not isinstance(item, dict) for item in value.values()):
+                raise ValueError("外观摘要文件应为摘要对象的映射")
+        except (ValueError, RecursionError) as error:
+            # Back up the exact bytes that failed, not a second read or a re-serialization.
             try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
+                backup = PersonaStore._backup_corrupt_summary(target, raw)
+            except OSError as backup_error:
+                raise SummaryError("外观摘要损坏，无法备份；原文件未改动") from backup_error
+            raise SummaryError(f"外观摘要文件损坏，原字节已备份至 {backup.name}") from error
+        return value
+
+    @staticmethod
+    def _backup_corrupt_summary(target: Path, raw: bytes) -> Path:
+        prefix = f"{target.name}.corrupt-"
+        with _open_dir(target.parent) as directory_fd:
+            for name in os.listdir(directory_fd):
+                if not name.startswith(prefix) or not re.fullmatch(r"\d{8}T\d{12}Z-[0-9a-f]{12}", name.removeprefix(prefix)):
+                    continue
+                try:
+                    if _read_regular_at(directory_fd, name, len(raw)) == raw:
+                        return target.with_name(name)
+                except (OSError, OverflowError):
+                    continue
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        backup = target.with_name(f"{prefix}{stamp}-{secrets.token_hex(6)}")
+        _atomic_bytes(backup, raw)
+        return backup
 
     def get_primary_provider_id(self) -> str:
         try:
@@ -277,27 +642,35 @@ class PersonaStore:
         Persona Prompt 变化或参考图增删都不会让它失效，避免「没动它就没了」。
         prompt 参数仅为兼容调用方签名（只在 set_summary 时记录 source_hash）。
         """
-        return self._load_summaries().get(persona_id)
+        with self._write_lock:
+            try:
+                target = self._summary_file(persona_id)
+            except FileNotFoundError:
+                return None
+            return self._load_summaries(target).get(persona_id)
 
     def set_summary(self, persona_id: str, prompt: str, summary: str, *, manual: bool, reference_names=None) -> dict:
         summary = " ".join(summary.split())
-        if not manual:
-            summary = summary[:220]
         if not summary:
             raise ValueError("外观摘要不能为空")
+        if len(summary) > MAX_SUMMARY_CHARS:
+            raise SummaryError(f"外观摘要过长（{len(summary)} 字），请精简到 {MAX_SUMMARY_CHARS} 字以内")
         reference_names = [str(value) for value in (reference_names or [])]
-        values = self._load_summaries()
-        values[persona_id] = item = {
-            "summary": summary,
-            "source_hash": self.prompt_hash(prompt),
-            "reference_hash": self.reference_fingerprint(persona_id, reference_names),
-            "reference_names": reference_names,
-            "uses_references": bool(reference_names),
-            "updated_at": int(time.time()),
-            "manual": bool(manual),
-        }
-        self._save_summaries(values)
-        return item
+        with self._write_lock:
+            target = self._summary_file(persona_id)
+            values = self._load_summaries(target)
+            values[persona_id] = item = {
+                "summary": summary,
+                "source_hash": self.prompt_hash(prompt),
+                "reference_hash": self.reference_fingerprint(persona_id, reference_names),
+                "reference_names": reference_names,
+                "uses_references": bool(reference_names),
+                "updated_at": int(time.time()),
+                "manual": bool(manual),
+            }
+            self._make_root()
+            _atomic_json(target, values)
+            return item
 
     def reference_fingerprint(self, persona_id: str, names=None) -> str:
         names = sorted(str(value) for value in (names if names is not None else [item["name"] for item in self.list_references(persona_id)]))
@@ -310,25 +683,40 @@ class PersonaStore:
         return hashlib.sha256("\n".join(names).encode("utf-8")).hexdigest() if names else ""
 
     def persona_dir(self, persona_id: str) -> Path:
+        if persona_id.strip().casefold().startswith(LOCAL_PERSONA_PREFIX):
+            return self._local_dir(persona_id) / "references"
         return self.references / safe_component(persona_id)
+
+    def _reference_parents(self, directory: Path) -> tuple[Path, ...]:
+        return tuple(reversed(directory.relative_to(self.root).parents))
+
+    def _reference_directory_exists(self, directory: Path) -> bool:
+        # Check each component without resolving it; same-root symlinks can cross persona pools.
+        return all(_directory_exists(self.root / path) for path in self._reference_parents(directory)) and _directory_exists(directory)
 
     def add_reference(self, persona_id: str, data: bytes, mime_type: str) -> dict[str, str | int]:
         if mime_type not in ALLOWED_MIME or not data or len(data) > self.max_upload_bytes:
             raise ValueError("图片格式或大小不符合要求")
         digest = hashlib.md5(data, usedforsecurity=False).hexdigest()
         directory = self.persona_dir(persona_id)
-        directory.mkdir(parents=True, exist_ok=True)
-        if any(path.name.startswith(digest + ".") for path in directory.iterdir()):
-            raise DuplicateImage("该 Persona 已有相同内容的图片")
-        target = directory / f"{digest}{ALLOWED_MIME[mime_type]}"
-        target.write_bytes(data)
-        return {"name": target.name, "md5": digest, "size": len(data), "mime_type": mime_type}
+        with self._write_lock:
+            if directory.parent.parent == self.local_personas:
+                if not self._local_exists(directory.parent):
+                    raise FileNotFoundError(directory.parent.name)
+            if not self._reference_directory_exists(directory):
+                directory.mkdir(parents=True, exist_ok=True)
+            self._reference_directory_exists(directory)
+            if any(path.name.startswith(digest + ".") for path in directory.iterdir()):
+                raise DuplicateImage("该 Persona 已有相同内容的图片")
+            target = directory / f"{digest}{ALLOWED_MIME[mime_type]}"
+            _atomic_bytes(target, data)
+            return {"name": target.name, "md5": digest, "size": len(data), "mime_type": mime_type}
 
     def list_references(self, persona_id: str) -> list[dict[str, int | str]]:
-        directory = self.persona_dir(persona_id)
-        if not directory.exists():
-            return []
-        return [{"name": p.name, "size": p.stat().st_size} for p in sorted(directory.iterdir()) if p.is_file() and not p.is_symlink()]
+        scan = self.scan_references(persona_id)
+        if scan.status == REFERENCE_STATUS_ERROR:
+            raise PersonaReferenceError(scan.reason)
+        return list(scan.entries)
 
     def scan_references(self, persona_id: str) -> ReferenceScan:
         """区分「目录不存在 / 库为空 / 枚举失败」，并给出可读条目。
@@ -341,11 +729,13 @@ class PersonaStore:
         """
         directory = self.persona_dir(persona_id)
         try:
-            if not directory.exists():
+            if not self._reference_directory_exists(directory):
+                if directory.parent.parent == self.local_personas and self._local_exists(directory.parent):
+                    return ReferenceScan(REFERENCE_STATUS_EMPTY)
                 return ReferenceScan(REFERENCE_STATUS_MISSING)
-            if not directory.is_dir():
-                return ReferenceScan(REFERENCE_STATUS_ERROR, reason="not_a_directory")
             children = sorted(directory.iterdir())
+        except NotADirectoryError:
+            return ReferenceScan(REFERENCE_STATUS_ERROR, reason="not_a_directory")
         except OSError as error:
             return ReferenceScan(
                 REFERENCE_STATUS_ERROR, reason=f"enum_failed:{type(error).__name__}"
@@ -360,7 +750,7 @@ class PersonaStore:
             # 真正的 lstat/stat 故障一律上抛成 ``error``，不再伪装成空库。
             try:
                 info = path.lstat()
-                if stat_module.S_ISLNK(info.st_mode) or not stat_module.S_ISREG(info.st_mode):
+                if not _regular_info(info):
                     skipped += 1
                     continue
                 size = int(path.stat().st_size)
@@ -401,8 +791,9 @@ class PersonaStore:
             if len(existing) >= ALIAS_SECRET_MIN_BYTES:
                 self._alias_secret = existing
                 return existing
+            self._make_root()
             secret = secrets.token_bytes(ALIAS_SECRET_BYTES)
-            handle = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, ALIAS_SECRET_MODE)
+            handle = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, ALIAS_SECRET_MODE)
             try:
                 written = 0
                 while written < len(secret):
@@ -419,12 +810,21 @@ class PersonaStore:
             self._alias_secret = b""
             return b""
 
-    def read_reference(self, persona_id: str, filename: str) -> bytes:
-        """读取一张参考图字节；任何 IO/路径问题统一转 :class:`PersonaReferenceError`。"""
+    @contextmanager
+    def _open_reference_dir(self, persona_id: str) -> Iterator[int]:
+        directory = self.persona_dir(persona_id)
+        with ExitStack() as stack:
+            descriptor = stack.enter_context(_open_dir(self.root))
+            for part in directory.relative_to(self.root).parts:
+                descriptor = stack.enter_context(_open_dir(part, descriptor))
+            yield descriptor
+
+    def read_reference(self, persona_id: str, filename: str, *, max_bytes: int | None = None) -> bytes:
+        """读取一张参考图字节；IO/路径问题统一转 :class:`PersonaReferenceError`。"""
         try:
-            return self.reference_path(persona_id, filename).read_bytes()
-        except PersonaReferenceError:
-            raise
+            self._validate_reference_name(filename)
+            with self._open_reference_dir(persona_id) as directory_fd:
+                return _read_regular_at(directory_fd, filename, max_bytes)
         except FileNotFoundError as error:
             raise PersonaReferenceError("read_missing") from error
         except OSError as error:
@@ -432,14 +832,24 @@ class PersonaStore:
         except ValueError as error:
             raise PersonaReferenceError("read_unsafe_name") from error
 
-    def reference_path(self, persona_id: str, filename: str) -> Path:
-        if Path(filename).name != filename:
+    @staticmethod
+    def _validate_reference_name(filename: str) -> None:
+        if (
+            not isinstance(filename, str) or filename in ("", ".", "..")
+            or "/" in filename or "\\" in filename or "\x00" in filename
+        ):
             raise ValueError("文件名不安全")
+
+    def reference_path(self, persona_id: str, filename: str) -> Path:
+        self._validate_reference_name(filename)
         directory = self.persona_dir(persona_id)
-        path = ensure_child(directory, directory / filename)
-        if path.is_symlink() or not path.is_file():
+        if not self._reference_directory_exists(directory):
+            raise FileNotFoundError(filename)
+        path = directory / filename
+        if not _regular_info(path.lstat()):
             raise FileNotFoundError(filename)
         return path
 
     def delete_reference(self, persona_id: str, filename: str) -> None:
-        self.reference_path(persona_id, filename).unlink()
+        with self._write_lock:
+            self.reference_path(persona_id, filename).unlink()

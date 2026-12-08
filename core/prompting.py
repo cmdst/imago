@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import re
+import json
+from collections.abc import Sequence
 
 from .models import DEFAULT_FALLBACK_CAPTION_PROMPT
 
@@ -164,18 +165,30 @@ def reference_caption_user_prompt(scene_request: str) -> str:
     )
 
 
-def caption_system_text(persona_prompt: str, has_images: bool) -> str:
+def caption_system_text(persona_prompt: str, has_images: bool, media: str = "") -> str:
     """配文 system prompt 正文：人设口吻 + 按结果区分图片说明。
 
     has_images=True（成功/部分成功）：说明图片会拼接在配文之后。
     has_images=False（失败/超时，无图）：明确禁止声称图片已准备好，
     否则与 user prompt 的失败结果矛盾，模型会被带偏输出成功口吻。
+    ``media``：animated、still 或 unknown；未提供时保留旧协议。
     """
     if has_images:
         image_note = (
             "你写的这句话会与随后发送的若干张图片一起送达用户，"
             "图片拼接在文字末尾，请据此自然地告知用户图片已准备好。"
         )
+        media_note = {
+            "animated": "本次有动图，可以自然地用「动图」来说，但不要说成视频。",
+            "still": "本次发送的是静态图片，不要说成动图或视频。",
+            "unknown": "无法确认结果是否会动，不要声称是静态图片或动图。",
+        }.get(media)
+        if media_note:
+            image_note += (
+                "产出可能是静态图片，也可能是动图（GIF/动态 WebP）：不要声称自己拍不出会动的，"
+                "也不要把结果限定成「照片」，用「图」「画面」这类中性说法即可。"
+                + media_note
+            )
     else:
         image_note = (
             "本次任务没有生成任何图片，请如实告知用户图片生成失败，"
@@ -285,6 +298,38 @@ def reference_relation_suffix(explicit_count: int, persona_count: int) -> str:
             "character identity references."
         )
     return "\n\n".join(parts)
+
+
+COLLAGE_REFERENCE_MARKER = "Reference image assignment (in attachment order):"
+
+
+def collage_reference_suffix(explicit_count: int, groups: Sequence[tuple[str, int]]) -> str:
+    """合照附件映射：使用节点的实发张数，正数角色组按实际顺序列出。"""
+    if not any(count > 0 for _, count in groups):
+        return reference_relation_suffix(explicit_count, 0) if explicit_count else ""
+    lines = [COLLAGE_REFERENCE_MARKER]
+    if explicit_count:
+        lines.append(
+            f"- First {explicit_count} attached image(s): user-provided references. Follow them "
+            "for the requested pose, outfit, style or composition; follow explicit user changes."
+        )
+    start = explicit_count + 1
+    for label, count in groups:
+        if count <= 0:
+            continue
+        last = start + count - 1
+        position = str(start) if start == last else f"{start}–{last}"
+        lines.append(
+            f"- Image(s) {position} ({count}): identity references only for "
+            f"{json.dumps(label, ensure_ascii=False)}."
+        )
+        start = last + 1
+    lines.append(
+        "Keep each person's identity separate. Do not copy identity-reference backgrounds, "
+        "framing or composition; compose the requested scene from the text and any user-provided references."
+    )
+    return "\n".join(lines)
+
 
 CAMERA_REQUEST_MARKER = "Camera request"
 
@@ -422,6 +467,36 @@ def persona_optimizer_input(summary: str, scene_request: str) -> str:
     )
 
 
+def collage_identity_text(
+    identities: Sequence[tuple[str, str]], *, summary_max_chars: int | None = None,
+) -> str:
+    """逐角色列出摘要；仅在显式指定每角色文字预算时缩写摘要正文。"""
+    return "\n".join(
+        f"- {json.dumps(label, ensure_ascii=False)}: "
+        + (text if summary_max_chars is None else clip_prompt_text(text, summary_max_chars))
+        for label, text in identities
+    )
+
+
+def collage_optimizer_input(
+    identities: Sequence[tuple[str, str]], scene_request: str, *, summary_max_chars: int | None = None,
+) -> str:
+    """逐角色提供只读外观资料，不裁掉摘要、角色标签或场景字段。"""
+    identity = collage_identity_text(identities, summary_max_chars=summary_max_chars)
+    return persona_optimizer_input(identity, scene_request)
+
+
+def collage_optimizer_system(base: str, style: str) -> str:
+    """保留 Persona 的风格规则，额外锁定合照角色与各自的动作关系。"""
+    return (
+        optimizer_system(base, style, persona=True)
+        + "\n\n这是多人合照。<identity_summary> 按角色分别给出只读外观资料；"
+        "输出中须保留每位角色的可见名，分别绑定到本轮的动作、位置和互动，"
+        "不要翻译角色名、合并角色、调换动作或添加未要求的主体。"
+        "稳定外观不重述，本轮未指定的身份、关系、动作与故事不编造。"
+    )
+
+
 def scene_optimizer_input(scene_request: str) -> str:
     """非 Persona 绘画走副脑时的输入：只给本轮画面需求，不注入外观摘要。"""
     return f"<scene_request>\n{scene_request}\n</scene_request>"
@@ -499,6 +574,34 @@ def compose_persona_prompt(
         if suffix:
             base = f"{base}\n\n{suffix}"
     return base
+
+
+def compose_collage_prompt(
+    identities: Sequence[tuple[str, str]],
+    dynamic_prompt: str,
+    style: str = "",
+    *,
+    fallback_suffix: bool = False,
+    summary_max_chars: int | None = None,
+) -> str:
+    """拼接合照角色约束与本轮画面，默认保留完整摘要。"""
+    identity = collage_identity_text(identities, summary_max_chars=summary_max_chars)
+    base = (
+        "Characters (stable identity; every listed character must appear and stay distinguishable):\n"
+        f"{identity}\nCurrent scene: {dynamic_prompt}"
+    ).strip()
+    if fallback_suffix:
+        return f"{base}\n\n{persona_prompt_suffix(style)}"
+    return base
+
+
+def clip_prompt_text(text: str, max_chars: int) -> str:
+    """只有明确给 prompt 文字预算时才切摘要内容，并在预算内保留省略号。"""
+    if max_chars < 1:
+        raise ValueError("提示词文字预算至少为 1 字")
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 1].rstrip() + "…"
 
 
 def merge_camera_request(action: str, camera: str) -> str:

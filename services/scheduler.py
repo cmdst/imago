@@ -6,7 +6,7 @@ import random
 import time
 import uuid
 from contextlib import asynccontextmanager
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -23,6 +23,7 @@ from ..core.models import (
     DEFAULT_FALLBACK_CAPTION_PROMPT,
     DrawTask,
     GenerationRequest,
+    ImageInput,
     ImageResult,
     TaskStage,
     TaskState,
@@ -99,6 +100,49 @@ REFERENCE_REASONS = (
 )
 
 
+def _split_persona_groups(
+    metadata: object, images: Sequence[ImageInput],
+) -> list[tuple[str, Sequence[ImageInput]]]:
+    """按有序角色计数切开平铺的实发素材；元数据失配时拒绝猜测归属。"""
+    if not isinstance(metadata, list) or not metadata:
+        raise ConfigurationError("合照参考图分组无效")
+    groups = []
+    start = 0
+    for item in metadata:
+        if not isinstance(item, tuple) or len(item) != 2:
+            raise ConfigurationError("合照参考图分组无效")
+        label, count = item
+        if not isinstance(label, str) or not label.strip() or type(count) is not int or count < 0:
+            raise ConfigurationError("合照参考图分组无效")
+        end = start + count
+        groups.append((label, images[start:end]))
+        start = end
+    if start != len(images):
+        raise ConfigurationError("合照分组张数与参考图不一致")
+    return groups
+
+
+def _sample_persona_groups(
+    groups: Sequence[tuple[str, Sequence[ImageInput]]], budget: int,
+) -> tuple[list[ImageInput], tuple[tuple[str, int], ...]]:
+    """名额逐轮分配，出站仍按组连续排列（组内图不足时不占下一组名额）。"""
+    quotas = [0] * len(groups)
+    remaining = min(budget, sum(len(images) for _, images in groups))
+    while remaining > 0:
+        for index, (_, images) in enumerate(groups):
+            if remaining <= 0:
+                break
+            if quotas[index] < len(images):
+                quotas[index] += 1
+                remaining -= 1
+    selected = []
+    for (_, images), quota in zip(groups, quotas):
+        if quota:
+            selected.extend(images if quota == len(images) else random.sample(images, quota))
+    sent = tuple((label, quota) for (label, _), quota in zip(groups, quotas))
+    return selected, sent
+
+
 @dataclass(frozen=True, slots=True)
 class ReferencePlan:
     """一次 adapter 调用的参考图**实发**计划（不可变，逐腿记录用）。
@@ -115,6 +159,8 @@ class ReferencePlan:
     reference_limit: int
     reason: str
     library_status: str = ""
+    # 内存传给文字腿作同节点归因；不进入 as_record/manifest（角色名不是诊断字段）。
+    persona_groups: tuple[tuple[str, int], ...] = ()
 
     @property
     def total(self) -> int:
@@ -300,8 +346,8 @@ class TaskScheduler:
     def _plan_attempt_request(task: DrawTask, provider, cfg) -> ReferencePlan:
         """算出**一次 adapter 调用**的参考图实发计划（显式优先 + 人格按限额补位）。
 
-        显式参考（用户指定/引用图）永远在前且**不被人格限额截断**；节点
-        ``reference_image_limit`` 只约束"显式之外还能补几张人格图"，``0`` 表示不限。
+        显式参考永远在前。单人/普通绘图保留不截显式图的兼容语义；合照遵守
+        节点总限额，先给显式图，再按角色顺序轮转剩余名额。``0`` 表示不限。
         """
         # v1.4.1 C-COMPRESS：主流程在 ``_prepare`` 末尾把"发往 provider 的副本"算好并
         # 放进 runtime（``send_references`` / ``send_persona_references``）。这里优先取
@@ -319,14 +365,20 @@ class TaskScheduler:
         )
         library_status = str(task.runtime.get("persona_library_status", "") or "")
         limit = max(0, int(getattr(provider, "reference_image_limit", 0) or 0))
-        if limit > 0:
-            persona_budget = max(0, limit - len(explicit_references))
+        collage = "persona_reference_groups" in task.runtime
+        if collage and limit > 0:
+            explicit_references = explicit_references[:limit]
+        persona_budget = max(0, limit - len(explicit_references)) if limit else len(persona_references)
+        persona_groups: tuple[tuple[str, int], ...] = ()
+        if collage:
+            groups = _split_persona_groups(task.runtime["persona_reference_groups"], persona_references)
+            selected_persona, persona_groups = _sample_persona_groups(groups, persona_budget)
+        elif limit > 0:
             selected_persona = random.sample(
                 persona_references,
                 min(persona_budget, len(persona_references)),
             ) if persona_budget else []
         else:
-            persona_budget = len(persona_references)
             selected_persona = persona_references
         # 实发原因：只解释"人格图为什么不是全量"，绝不把池大小当实发张数。
         # ``persona_pool`` 报的是**可读池**（原始张数，`_prepare` 落盘的那个），
@@ -353,18 +405,16 @@ class TaskScheduler:
             reason = REFERENCE_REASON_COVERS
         references = [*explicit_references, *selected_persona]
         prompt = task.request.prompt
-        # 注入开关（`task_config.inject_reference_note`，默认 True = 与 1.1.0 逐字节
-        # 等价）：关闭时**完全不追加** —— 最终 prompt 与 `task.request.prompt` 逐字节
-        # 相等（不删既有文本、不留空行）。`REFERENCE_RELATION_SUFFIX not in prompt`
-        # 仍是幂等守卫，但**不用它替代**开关判断（两者顺序无关、各自独立成立）。
-        if cfg.inject_reference_note and explicit_references and REFERENCE_RELATION_SUFFIX not in prompt:
-            # 低优先级关系声明按本节点实际采样数量追加：前 N 张是用户指定参考、
-            # 其余是人设固定图，避免模型在图片较多时默认跟随人设图（按全量池
-            # 计数会在 reference_image_limit 采样后数量虚高）。
-            prompt = (
-                f"{prompt}\n\n"
-                f"{reference_relation_suffix(len(explicit_references), len(selected_persona))}"
-            )
+        # 关闭时保留任务 prompt 的原始字节；开启时仅在当前节点的副本上写实际映射。
+        if cfg.inject_reference_note:
+            suffix = ""
+            if collage and selected_persona:
+                if prompting.COLLAGE_REFERENCE_MARKER not in prompt:
+                    suffix = prompting.collage_reference_suffix(len(explicit_references), persona_groups)
+            elif explicit_references and REFERENCE_RELATION_SUFFIX not in prompt:
+                suffix = reference_relation_suffix(len(explicit_references), len(selected_persona))
+            if suffix:
+                prompt = f"{prompt}\n\n{suffix}"
         task.runtime["current_explicit_reference_count"] = len(explicit_references)
         task.runtime["current_persona_reference_count"] = len(selected_persona)
         task.runtime["current_reference_count"] = len(references)
@@ -378,6 +428,7 @@ class TaskScheduler:
             reference_limit=limit,
             reason=reason,
             library_status=library_status,
+            persona_groups=persona_groups,
         )
 
     @staticmethod
@@ -906,6 +957,28 @@ class TaskScheduler:
         return selected[:CAPTION_MAX_IMAGES]
 
     @staticmethod
+    def _fallback_identity_text(
+        task: DrawTask, persona_count: int, persona_groups: Sequence[tuple[str, int]],
+    ) -> str:
+        """B 腿只用预验证身份，且只描述本节点随请求发送的角色。"""
+        if persona_count <= 0:
+            return ""
+        if "persona_reference_groups" not in task.runtime:
+            return persona_store.verified_identity_text(task)
+        verified = task.runtime.get("collage_identities")
+        if not isinstance(verified, tuple):
+            return ""
+        selected_names = {name for name, count in persona_groups if count > 0}
+        selected = []
+        for item in verified:
+            if not isinstance(item, tuple) or len(item) != 2:
+                continue
+            name, text = item
+            if isinstance(name, str) and name in selected_names and isinstance(text, str) and text.strip():
+                selected.append((name, text))
+        return prompting.collage_identity_text(selected)
+
+    @staticmethod
     def _caption_digest(images) -> str:
         """A 腿输入的稳定摘要：同一批图在任务内只识图一次（换节点也不重复花钱）。"""
         digest = hashlib.sha256()
@@ -943,6 +1016,7 @@ class TaskScheduler:
         route: dict | None = None,
         explicit_count: int = 0,
         persona_count: int = 0,
+        persona_groups: Sequence[tuple[str, int]] = (),
         stage_deadline: float | None = None,
     ) -> _TextStageOutcome:
         """单节点内的**一次**纯文字请求（v1.4.3 契约 §5）。
@@ -951,8 +1025,8 @@ class TaskScheduler:
 
         * **A**：专用提示词（``caption_prompt`` + 不可覆盖的安全规约）对**实际提交的
           显式用户参考图**做**一次**识图；同一批图在任务内复用缓存，不重复调用。
-        * **B**：``_prepare`` 写入并已校验的静态身份文本（``character_identity``），
-          零模型调用 —— 因此没有视觉 provider 也能降级。
+        * **B**：``_prepare`` 写入并已校验的静态身份文本（单人 ``character_identity``，
+          合照 ``collage_identities`` 与本腿实发角色的交集），无需模型调用。
 
         两者合成一段纯文字 prompt（``references=()``、无关系声明、无上一轮图片指令），
         每节点最多 ``text_quota`` 次真实生成调用，全程共用一个 ``deadline``。返回
@@ -1005,7 +1079,7 @@ class TaskScheduler:
         # 本轮已提交的那张人设图。没发人设图却拿身份文本当 B，既会把"用户图被拒"
         # 误说成"人设图被拒"，也会让本节点凭空多一次纯文字调用（§5.1 归因要求）。
         persona_sent = max(0, int(persona_count))
-        identity = persona_store.verified_identity_text(task) if persona_sent > 0 else ""
+        identity = self._fallback_identity_text(task, persona_sent, persona_groups)
         if not explicit_sources and not identity:
             # 两类附件都没真正发出去，或人设图发了但身份文本不可用：这次拒绝无法
             # 归因到"我们的附件"，一律不转文字。
@@ -1636,6 +1710,7 @@ class TaskScheduler:
                             route=route,
                             explicit_count=max(0, int(getattr(plan, "explicit_count", 0) or 0)),
                             persona_count=max(0, int(getattr(plan, "persona_count", 0) or 0)),
+                            persona_groups=plan.persona_groups,
                             stage_deadline=stage_deadline,
                         )
                         if text_outcome.results is not None:

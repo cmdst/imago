@@ -207,6 +207,7 @@ class CredentialBindings:
         self.load_error = ""
         # 未归一化的原始条目，flush 时原样带回：损坏/未知字段不因我们写别的节点而丢失。
         self._raw_nodes: dict[str, object] = {}
+        self._file_version = BINDING_VERSION
         # 本次进程里**真正被改过**的节点。只有它们会被重新序列化：尚未使用的
         # v1 记录必须保持原形状，否则"用一个节点"就会把兄弟节点的旧格式
         # 改写成半成品新格式（R4-L1）。
@@ -238,6 +239,7 @@ class CredentialBindings:
         self._raw_nodes = entries
         version = raw.get("version")
         file_version = version if isinstance(version, int) and not isinstance(version, bool) else 0
+        self._file_version = file_version
         for node_id, entry in entries.items():
             if not isinstance(node_id, str) or not node_id:
                 continue
@@ -359,7 +361,16 @@ class CredentialBindings:
                     # 否则下一次加载就再也证不出"同一原组"。
                     payload["key_fingerprint"] = group
             nodes[node_id] = payload
-        payload_doc = {"version": BINDING_VERSION, "nodes": nodes}
+        if not self._write_nodes(nodes, BINDING_VERSION):
+            return False
+        self._raw_nodes = nodes
+        self._file_version = BINDING_VERSION
+        self._dirty.clear()
+        self._legacy_v2_upgrade.clear()
+        return True
+
+    def _write_nodes(self, nodes: dict[str, object], version: int) -> bool:
+        payload_doc = {"version": version, "nodes": nodes}
         tmp_name = ""
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -373,10 +384,6 @@ class CredentialBindings:
             os.chmod(tmp_name, 0o600)
             os.replace(tmp_name, self.path)
             tmp_name = ""
-            # 落盘成功后，磁盘上的形状就是新基线：未改动的条目仍是原始对象。
-            self._raw_nodes = nodes
-            self._dirty.clear()
-            self._legacy_v2_upgrade.clear()
         except Exception:
             # 状态文件写不进去 ⇒ 这条归属没有证据：内存由 ``_commit`` 回滚，
             # 运行时按"未持久化"拒绝，绝不靠"当前进程里还记着"放行。
@@ -565,6 +572,33 @@ class CredentialBindings:
         if self._commit(node_id, previous, was_dirty=was_dirty):
             return True, ""
         return False, REASON_UNPERSISTED
+
+    def validate_rename(self, old_id: str, new_id: str) -> None:
+        """Preflight both identities without touching on-disk provenance."""
+        if not old_id or not new_id or old_id == new_id:
+            raise ValueError("节点标识无效")
+        if self.load_error or old_id in self.broken:
+            raise ValueError("原节点凭据归属不可读取")
+        if new_id in self._raw_nodes or new_id in self.entries or new_id in self.broken:
+            raise ValueError("目标节点标识已有凭据归属历史")
+
+    def rename(self, old_id: str, new_id: str) -> str:
+        """Atomically move persisted provenance without reauthorizing a key."""
+        self.validate_rename(old_id, new_id)
+        if old_id not in self.entries:
+            return "absent"
+
+        # 整条移动原始形状，保留旧版 opaque / 逐把及整组历史、未知字段；不做升级。
+        nodes = dict(self._raw_nodes)
+        nodes[new_id] = nodes.pop(old_id)
+        if not self._write_nodes(nodes, self._file_version):
+            raise OSError("节点凭据归属改名未落盘")
+        self._raw_nodes = nodes
+        self.entries[new_id] = self.entries.pop(old_id)
+        if old_id in self._legacy_v2_upgrade:
+            self._legacy_v2_upgrade.remove(old_id)
+            self._legacy_v2_upgrade.add(new_id)
+        return "renamed"
 
     def forget(self, node_id: str) -> tuple[str, str]:
         """删除一条节点绑定，返回 ``(状态, 原因码)``。
