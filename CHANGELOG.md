@@ -5,7 +5,7 @@
 基于 Fusion v1.4.3 R9 `5931f5d`，按功能吸收 [上游 IMAGO 至 `db76448`](https://github.com/W-Wolfycz/imago/tree/db76448208a8895eeb843f5b324b618560fdaa8f) 的选定改动，不合并上游历史。保留 `openai_chat`、`dashscope_multimodal`、xAI、AstrBot 原生节点和百度增强/放大（`baidu_config`），未采用上游删除渠道或恢复节点级 `custom_params` 的做法。
 
 - **AstrBot 4.29 / 4.30.3**：探测宿主 Persona 解析签名，保留会话配置优先级、人格来源追踪及图池快照；Pillow 允许 `>=10`。创建失败和从宿主配置回退会留下脱敏诊断；JSON 里的认证头、凭据和 Bearer 值纳入脱敏。
-- **角色与合照**：可管理插件本地角色。新增 `list_local_persona` 查询工具，`generate_fusion_persona_image` 接受 `companions`；主节点限制与 `persona_config.max_companions`（默认 3）共同限制客串名额。`/imago_fusion ref-upload [角色名]` 和 `/imago_fusion photo [角色名] <画面要求>` 支持指定角色（`/imago` 为兼容别名；`/f拍照` 仍用当前 Persona）。指定角色只影响出镜，配文仍取当前会话人格。显式参考图优先，各角色只从自己的图池取图；空池不借图，文字降级只使用实际发送且已验证的角色身份。
+- **角色与合照**：可管理插件本地角色。新增 `list_local_persona` 查询工具，`generate_fusion_persona_image` 接受 `companions`；主节点限制与 `persona_config.max_companions`（默认 2）共同限制客串名额。`/imago_fusion ref-upload [角色名]` 和 `/imago_fusion photo [角色名] <画面要求>` 支持指定角色（`/imago` 为兼容别名；`/f拍照` 仍用当前 Persona）。指定角色只影响出镜，配文仍取当前会话人格。显式参考图优先，各角色只从自己的图池取图；空池不借图，文字降级只使用实际发送且已验证的角色身份。
 - **外观摘要**：损坏的 `summaries.json` 按原字节备份为 `summaries.json.corrupt-<UTC 时间戳>-<后缀>` 后报错，不覆盖源文件；手工或自动摘要超过 1200 字明确要求精简，不再硬截断。
 - **插件管理台**：本地角色与上传、最近 30 条任务、并行加载最长边 360px 的缩略图、点击灯箱加载原图。结果预览只允许清单中确认交付且仍可验证的文件；保留跨人格预览/上传隔离。节点停用后仍可查看及删除；专用改名操作保留 Key 及主机绑定。可删除普通额度行，`/quota del` 报实际扣减量及触底原因。
 - **Fusion 行为**：保留并发群聊提及冻结、空 `@` 熔断、主图成功不受旁发失败影响、文字降级解耦、凭据主机绑定及 R9 删除回执。仍跳过停用节点；同步配文识别已交付静态/动图，预生成阶段不猜媒体类型；管理台只读接口不预建数据目录。
