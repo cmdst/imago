@@ -100,7 +100,7 @@ def _raw(**overrides):
 
 
 class SchemaShapeTests(unittest.TestCase):
-    def test_root_groups_are_frozen_v143_shape(self):
+    def test_root_groups_match_current_contract(self):
         self.assertEqual(
             list(SCHEMA),
             [
@@ -109,6 +109,7 @@ class SchemaShapeTests(unittest.TestCase):
                 "optimizer_config",
                 "quota_config",
                 "task_config",
+                "persona_config",
                 "storage_config",
                 "reference_fallback_config",
                 "reference_compress_config",

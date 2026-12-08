@@ -398,6 +398,7 @@ class RuntimeConfig:
     # 入站参考图压缩：默认**开启**（契约 §3，v1.4.1）。只压缩发往 provider 的副本，
     # 原素材与 ``inputs/`` 逐字节不变；关闭时六条零开销成立（见 compress 模块）。
     reference_compress: ReferenceCompressConfig = field(default_factory=ReferenceCompressConfig)
+    max_companions: int = 2
 
 
 @dataclass(slots=True)

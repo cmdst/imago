@@ -60,13 +60,13 @@ def _plugin(raw):
 
 
 class SchemaShapeTests(unittest.TestCase):
-    def test_c1_schema_groups_match_the_v143_surface(self):
+    def test_c1_schema_groups_match_the_fusion_surface(self):
         schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
         # v1.4.3：百度两能力合成 ``baidu_config``（共用凭据/超时/代理/容量），
-        # 组序固定 11 个。
+        # v1.5.0 新增 persona_config，保留既有组序。
         self.assertEqual(list(schema), [
             "log_with_bot_id", "providers", "optimizer_config", "quota_config",
-            "task_config", "storage_config", GROUP, "reference_compress_config",
+            "task_config", "persona_config", "storage_config", GROUP, "reference_compress_config",
             "baidu_config", "proxy_url", "template_override",
         ])
         compress_items = schema["reference_compress_config"]["items"]

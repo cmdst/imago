@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""IMAGO·FUSION v1.4.2 -> v1.4.3 configuration migrator.
+"""Migrate IMAGO·FUSION v1.4.1/v1.4.2 configs to the v1.4.3 format.
+
+The same migration format also applies to Fusion v1.5.0 and preserves valid
+v1.5.0 persona settings if present.
 
 This is an operations artifact for the release/fix lane, not a runtime reader:
 the plugin never imports this module and never reads retired keys at runtime.
@@ -59,9 +62,9 @@ TARGET_BAIDU_KEYS = (
     "max_image_mb",
 )
 
-# Frozen v1.4.3 target shape for object groups.  Any key outside these sets
-# would be erased by the host's ``check_config_integrity`` at load time, so a
-# value-bearing unknown leaf is a pre-write block rather than silent data
+# v1.4.3 target shape plus the optional v1.5.0 persona group.  Keys outside
+# these sets would be erased by the host's ``check_config_integrity`` at
+# load time, so unknown leaves are a pre-write block rather than silent data
 # loss.  ``providers`` is deliberately excluded: the host template-list
 # cleaner preserves inline row metadata, and the migrator must not recurse.
 _TARGET_OBJECT_KEYS = {
@@ -90,6 +93,7 @@ _TARGET_OBJECT_KEYS = {
         "enable", "max_edge", "jpeg_quality", "keep_alpha", "target_mb", "min_mb",
     }),
     "baidu_config": frozenset(TARGET_BAIDU_KEYS),
+    "persona_config": frozenset({"max_companions"}),
 }
 
 ENHANCE_KEYS = frozenset({
@@ -101,13 +105,10 @@ UPSCALE_KEYS = frozenset({
     "timeout_seconds", "enable_proxy",
 })
 
-# Frozen v1.4.3 root keys.  Anything else with a value would be erased by the
-# host's schema-integrity pass, so it is a pre-write block.
-_TARGET_ROOT_KEYS = frozenset({
-    "log_with_bot_id", "providers", "optimizer_config", "quota_config",
-    "task_config", "storage_config", "reference_fallback_config",
-    "reference_compress_config", "baidu_config", "proxy_url",
-    "template_override",
+# These root keys survive the host's schema-integrity pass.  Other keys with
+# a value are a pre-write block.
+_TARGET_ROOT_KEYS = frozenset(_TARGET_OBJECT_KEYS) | frozenset({
+    "log_with_bot_id", "providers", "proxy_url", "template_override",
 })
 
 # Keys that may be used verbatim in a diagnostic path.  Any other object key
@@ -1411,24 +1412,30 @@ def _validate_serializable(config: dict[str, Any]) -> None:
 
 
 def _validate_target_shape(work: dict[str, Any]) -> None:
-    """Reject value-bearing unknown keys in objects the host will clean.
+    """Reject unknown keys in retained objects the host will clean.
 
     The host's ``check_config_integrity`` silently removes keys outside the
-    frozen v1.4.3 schema.  For a retained object group that is data loss, so
-    the migrator blocks before writing.  Provider rows are exempt: inline row
+    target schema.  For a retained object group that is data loss, so the
+    migrator blocks before writing.  Provider rows are exempt: inline row
     metadata is preserved by the host template-list cleaner and must not be
-    recursed into.  Top-level unknown groups are also left untouched.
+    recursed into.
     """
 
     for name, allowed in _TARGET_OBJECT_KEYS.items():
-        if name not in work or work[name] is None:
+        if name not in work:
             continue
         group = work[name]
+        if group is None and name != "persona_config":
+            continue
         if not isinstance(group, dict):
             _fail(name, "not_object")
         for key in group:
             if key not in allowed:
                 _fail(name, "unknown_target_key")
+        # An omitted persona group/leaf stays omitted; the v1.5.0 schema
+        # supplies the default (2).  Do not coerce or clamp an explicit value.
+        if name == "persona_config" and "max_companions" in group:
+            _new_int(group["max_companions"], 0, 5, "persona_config.max_companions")
 
 
 def _has_value(value: Any) -> bool:
@@ -1440,10 +1447,10 @@ def _has_value(value: Any) -> bool:
 
 
 def _validate_root_shape(work: dict[str, Any]) -> None:
-    """Block value-bearing root keys the frozen host schema would erase.
+    """Block value-bearing root keys the target host schema would erase.
 
-    The host keeps only the v1.4.3 root keys.  An unknown root object with
-    data cannot be preserved, so the migration must stop before writing.  An
+    The host keeps only known root keys.  An unknown root object with data
+    cannot be preserved, so the migration must stop before writing.  An
     empty unknown container carries no data and is left for the host to drop.
     The key is never echoed: it may itself be sensitive.
     """
@@ -1924,12 +1931,16 @@ def migrate_file(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Migrate IMAGO·FUSION v1.4.2 configuration to v1.4.3. "
+            "Migrate IMAGO·FUSION v1.4.1/v1.4.2 configuration to the v1.4.3 format "
+            "(also applicable to Fusion v1.5.0). "
             "Dry-run by default; --apply writes a 0600 backup then replaces atomically."
         )
     )
     parser.add_argument("--config", required=True, help="path to imago_fusion_config.json")
-    parser.add_argument("--apply", action="store_true", help="write the migration")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", dest="apply", action="store_false", help="dry-run (default)")
+    mode.add_argument("--apply", action="store_true", help="write the migration")
+    parser.set_defaults(apply=False)
     parser.add_argument("--backup", default=None, help="optional backup path")
     parser.add_argument("--json", action="store_true", help="machine-readable report")
     return parser

@@ -302,6 +302,18 @@
       }
     }
   },
+  "persona_config": {
+    "description": "角色与合照",
+    "type": "object",
+    "items": {
+      "max_companions": {
+        "description": "合照最多客串角色数",
+        "type": "int",
+        "default": 2,
+        "hint": "范围 0–5；0 关闭合照，实际还受主节点参考图名额约束。"
+      }
+    }
+  },
   "storage_config": {
     "description": "图片存储与网络安全",
     "type": "object",

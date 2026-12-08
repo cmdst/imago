@@ -246,6 +246,7 @@ def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
     optimizer = _group(raw, "optimizer_config")
     quota_raw = _group(raw, "quota_config")
     tasks = _group(raw, "task_config")
+    persona = _group(raw, "persona_config")
     storage = _group(raw, "storage_config")
     baidu_raw = _group(raw, "baidu_config")
     reference_fallback_raw = _group(raw, "reference_fallback_config")
@@ -266,6 +267,7 @@ def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
     )
     return RuntimeConfig(
         providers=tuple(providers),
+        max_companions=max(0, min(5, _int_or_default(persona.get("max_companions"), 2))),
         quota=QuotaConfig(
             enabled=bool(quota_raw.get("enable_quota", False)),
             blacklist_ids=_ids(quota_raw.get("blacklist_ids", [])),
