@@ -2,9 +2,9 @@
 
 IMAGO·FUSION 是 **IMAGO·映相** 骨架与 **大香蕉（astrbot_plugin_big_banana）AstrBot 原生 Provider 桥接** 的融合插件：保留映相的提示词优化、Persona 出镜、绘图额度、多节点 fallback 与素材管理，新增「走 AstrBot 已配置 Provider（反代 / 网页端模型）出图」的原生路由。
 
-- 版本：`1.4.3`（`metadata.yaml` / `__init__.py` / `main.py` 的 `@register` / 本行**四处一致**；更新内容见 `CHANGELOG.md` 顶部的 1.4.3 节）
+- 版本：`1.5.0`（`metadata.yaml` / `__init__.py` / `main.py` 的 `@register` / 本行**四处一致**；更新内容见 `CHANGELOG.md` 顶部的 1.5.0 节）
 - AstrBot：`>=4.16,<5`
-- 依赖：`aiohttp>=3.9,<4`（**不新增依赖**：参考图压缩用的是 AstrBot 运行时已带的 Pillow，实测 12.2.0；缺失时自动降级为原图直发）
+- 依赖：`aiohttp>=3.9,<4`、`pillow>=10`（参考图压缩及 360px 缩略图使用 Pillow；压缩失败会保留原图）
 
 运行数据写入 AstrBot 分配的 `plugin_data/imago_fusion/`，**不读写** `plugin_data/imago/`（如需继承原插件的 Persona 素材，手工复制该目录）。
 
@@ -39,14 +39,14 @@ python "$PACKAGE_DIR/migrate_v143.py" --config "$CONFIG" --backup "$MIG_ORIGINAL
 
 | 项 | IMAGO·映相 (`imago`) | IMAGO·FUSION (`imago_fusion`) |
 | --- | --- | --- |
-| 命令组 | `/imago`、`/画`、`/拍照` | `/imago_fusion`、`/f画`、`/f拍照` |
-| LLM 工具 | `generate_image`、`generate_persona_image` | `generate_fusion_image`、`generate_fusion_persona_image` |
+| 命令组 | `/imago`、`/画`、`/拍照` | `/imago_fusion`、`/f画`、`/f拍照`（兼容 `/imago` 别名） |
+| LLM 工具 | `generate_image`、`generate_persona_image`、`list_local_persona` | `generate_fusion_image`、`generate_fusion_persona_image`、`list_local_persona` |
 | Web API | `/imago/*` | `/imago_fusion/*` |
 | 数据目录 | `plugin_data/imago/` | `plugin_data/imago_fusion/` |
-| 节点类型 | 5 种 HTTP 直连 | 5 种 HTTP 直连 + `astrbot_native`（原生 Provider） |
+| 节点类型 | HTTP 直连 | 6 种 HTTP 直连 + `astrbot_native`（原生 Provider） |
 | 出图路径 | HTTP 直连 | HTTP 直连 + AstrBot provider 路由（`llm_generate` / `text_chat_stream`） |
 
-两套命令、工具、路由、数据目录**全部不重名**，可以同时启用互不干扰；但两者语义高度重合，一般只需要启用其中一个。
+插件 Web 路由与运行数据相互独立，但从 1.5.0 起兼容 `/imago` 别名，且两者都有 `list_local_persona` 工具。避免同时启用两个插件，以免宿主发生命令或工具名冲突。
 
 ## 安装与升级（三种起点分开处理）
 
@@ -66,7 +66,7 @@ python "$PACKAGE_DIR/migrate_v143.py" --config "$CONFIG" --backup "$MIG_ORIGINAL
 4. 保留原有绑定文件；未改且已有可信原址记录的节点不重新登记。未登记的 HTTP 节点按下文核实原目标、实际重填 Key 并检查登记回执；**不要删状态文件**。
 5. 确认两个百度开关的实际状态与计费预期；先跑一次无费用合成检查，再放真实任务。
 
-### C. 从更早的 1.4.3 候选（含 R8）升级
+### C. 从更早的 1.4.3 候选（含 R8/R9）升级
 
 绑定文件按原字节保留；新候选**不会**把旧文件当作「未登记」清空，也不会因为一次重载自动登记。重载后只对本次确实改过地址/Key 的节点显式保存；未改动的节点沿用已校验的既有绑定。若状态文件读取失败，按下面「整个文件读不出来」的恢复路径处理，**不要删除**它。
 
@@ -300,15 +300,17 @@ L1 到期**不会**再被结算成"任务超时"（1.4.0 曾出现"单节点 117
 | --- | --- |
 | `/imago_fusion help` | 查看按用途和当前权限分组的帮助卡片 |
 | `/imago_fusion draw <提示词>`、`/f画 <提示词>` | 普通绘图 |
-| `/imago_fusion photo <画面要求>`、`/f拍照 <画面要求>` | 当前 Persona 出镜 |
+| `/imago_fusion photo [角色名] <画面要求>`、`/f拍照 <画面要求>` | 命令组可指定完整角色名；省略名称或用快捷命令则为当前 Persona 出镜 |
 | `/imago_fusion status` | 查看自己的任务 |
 | `/imago_fusion quota help/show/sign` | 查看、查询或签到 |
 | `/imago_fusion quota add/del/set <用户 ID> <整数>` | 管理员调额 |
-| `/imago_fusion ref-upload` | 上传 Persona 参考图 |
+| `/imago_fusion ref-upload [角色名]` | 管理员在同一条消息附图，为指定或当前 Persona 上传 |
 | `/imago_fusion summary-show/rebuild/set` | 查看、重建或设置外观摘要 |
 | `/imago_fusion provider-primary <节点 ID>` | 指定主节点（也可在 WebUI 设置） |
 
-LLM 工具：`generate_fusion_image`（普通绘图）、`generate_fusion_persona_image`（Persona 出镜）。
+LLM 工具：`generate_fusion_image`（普通绘图）、`generate_fusion_persona_image`（出镜；`companions` 接受以逗号分隔的完整角色名）、`list_local_persona`（查询角色、参考图与摘要状态及客串上限）。指定出镜角色不会切换会话人格或改变配文人格。
+
+管理台可创建本地角色、上传参考图及查看最近 30 条任务。宿主人格仍由 AstrBot 管理；删除本地角色只影响该角色自己的图池和摘要。每人只从自己的图池取图；空池不借图，显式附件优先占用名额。自动与手动外观摘要最多 1200 字，超过请精简；损坏 JSON 会先备份并报错，不会重置为空。
 
 ## 安全边界
 
