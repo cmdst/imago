@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +40,8 @@ try:  # aiohttp 在纯逻辑测试环境可能缺失
 except ImportError:  # pragma: no cover - 源码环境
     class _AiohttpClientError(Exception):  # type: ignore[too-many-ancestors]
         pass
+
+logger = logging.getLogger("astrbot")
 
 _HTTP_URL = re.compile(r"https?://[^\s<>\]\[()\"']+")
 _IMAGE_PLACEHOLDERS = ("[图片]", "[Image]", "[image]")
@@ -121,14 +124,16 @@ class ReferencePlanner:
                 path = Path(source).expanduser().resolve()
                 if path.is_file() and not path.is_symlink():
                     return path
-            except OSError:
+            except OSError as exc:
+                logger.debug("[ImagoFusion] 解析本地图片来源失败 type=%s", type(exc).__name__)
                 continue
         return None
 
     def _read_path(self, path: Path) -> ImageInput | None:
         try:
             path = Path(path).expanduser().resolve()
-        except OSError:
+        except OSError as exc:
+            logger.debug("[ImagoFusion] 解析参考图路径失败 type=%s", type(exc).__name__)
             return None
         if not path.is_file() or path.is_symlink():
             return None
@@ -153,13 +158,15 @@ class ReferencePlanner:
             return None
         try:
             value = await converter()
-        except Exception:
+        except Exception as exc:
+            logger.debug("[ImagoFusion] 组件参考图转换失败 type=%s", type(exc).__name__)
             return None
         if not value:
             return None
         try:
             return Path(str(value)).expanduser().resolve()
-        except OSError:
+        except OSError as exc:
+            logger.debug("[ImagoFusion] 解析组件参考图路径失败 type=%s", type(exc).__name__)
             return None
 
     async def plan(self, components) -> tuple[list[ImageInput], list[dict]]:
