@@ -82,6 +82,8 @@ class NativeAdapter(ProviderAdapter):
         # can return the same picture again.
         self._referenced: set[str] = set()
         self._last_reason: dict[str, str] = {}
+        # 可选只读观察器：调用点在宿主 API 边界，而不是整轮 generate 外层。
+        self.prompt_snapshot = None
         # BF-01：原生节点单次 generate 内部的子请求计数（≤4），与调度器的
         # adapter 调用计数分开统计；成功与失败都计数，供降级链路写入 runtime。
         self.subcalls = 0
@@ -213,6 +215,9 @@ class NativeAdapter(ProviderAdapter):
             provider = None
         _disable_provider_retries(provider)
         try:
+            # llm_generate 先解析 Provider 再发请求；已知未解析成功不记伪出站。
+            if provider is not None and self.prompt_snapshot is not None:
+                self.prompt_snapshot(prompt, provider)
             resp = await context.llm_generate(
                 chat_provider_id=provider_id,
                 prompt=prompt,
@@ -258,6 +263,8 @@ class NativeAdapter(ProviderAdapter):
             raise ProviderError(f"原生 Provider {provider_id} 不存在")
         _disable_provider_retries(provider)
         try:
+            if self.prompt_snapshot is not None:
+                self.prompt_snapshot(prompt, provider)
             frames: AsyncIterator[Any] = provider.text_chat_stream(
                 prompt=prompt,
                 image_urls=image_urls or None,

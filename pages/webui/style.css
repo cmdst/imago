@@ -188,6 +188,39 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:360px;overflow:auto;b
 .step-buttons button:first-child{border-radius:0 9px 0 0}
 .step-buttons button:last-child{border-radius:0 0 9px 0;border-top:0}
 .quota-footer{display:flex;justify-content:space-between;align-items:center;gap:12px;padding-top:16px;color:var(--muted);font-size:13px}
+/* 连接探测沿用节点表单的分隔线、白底与描边按钮。 */
+#tab-providers{grid-template-columns:minmax(0,1fr)}
+.provider-management,#provider-editor,.top-actions,#notice{min-width:0}
+.provider-intro p,.groups-head p{max-width:70ch}
+.provider-management,#notice,.provider-toast{overflow-wrap:anywhere}
+#add-provider{flex:none}
+.node-probe{padding:0 0 14px;margin-bottom:14px;border-bottom:1px solid var(--line);min-width:0}
+.probe-head,.probe-models li,.provider-footer{display:flex;align-items:center;justify-content:space-between;gap:10px 16px}
+.probe-head h4{margin-bottom:4px;color:var(--text);letter-spacing:0;font-size:14px}
+.probe-head p,.probe-empty,.probe-count,.provider-footer p{margin:0}
+.probe-head button,.probe-model-actions button,.provider-footer button{flex:none}
+.probe-status{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;margin:10px 0 0;color:var(--muted);font-size:13px}
+.probe-status[data-state="success"] strong{color:var(--text)}
+.probe-status[data-state="error"] strong{color:var(--danger)}
+[data-probe-elapsed]{font-variant-numeric:tabular-nums}
+.probe-message{flex-basis:100%;min-width:0}
+[data-probe-candidates]:not(:empty){margin-top:10px}
+.probe-filter{max-width:24rem}
+.probe-count{margin-top:10px;color:var(--muted);font-size:12px}
+.probe-models{list-style:none;margin:5px 0 0;padding:0;max-block-size:24rem;overflow-y:auto;overscroll-behavior:contain}
+.probe-models li{padding:7px 5px;border-top:1px solid var(--line);min-width:0}
+.probe-models code{min-width:0;color:var(--text);overflow-wrap:anywhere}
+.probe-model-actions{display:flex;flex-wrap:wrap;gap:6px}
+.probe-model-actions button{font-size:13px;padding:6px 9px}
+.provider-footer{margin-top:22px;padding-top:14px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}
+.provider-dirty .provider-footer p{color:var(--warn)}
+.provider-toast{position:fixed;z-index:2;bottom:16px;right:16px;max-width:min(26rem,calc(100% - 32px));margin:0;padding:12px 14px;color:var(--text);background:var(--surface);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow);font-size:14px;line-height:1.5;pointer-events:none}
+.provider-toast[data-kind="error"]{border-color:var(--danger);color:var(--danger)}
+button[aria-disabled="true"]{cursor:not-allowed;opacity:.72}
+input[aria-busy="true"]{opacity:.6;cursor:progress}
+.node-fields input[type="checkbox"],.group-fields input[type="checkbox"]{box-shadow:none;padding:0}
+.provider-management :is(input,summary):focus-visible,#provider-save-state:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.provider-management :is(input,textarea,select){min-width:0;max-width:100%}
 @media(min-width:1400px){.shell{max-width:none}}
 @media(max-width:760px){
   .shell{padding:16px}
@@ -199,6 +232,18 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:360px;overflow:auto;b
   header,.section-head,.provider-intro,.quota-intro{align-items:flex-start;flex-direction:column}
   .top-actions{width:100%;justify-content:space-between}
   .field-grid,.node-fields,.brain-selectors,.group-fields{grid-template-columns:1fr}
+  .node-fields,.group-fields{grid-template-columns:minmax(0,1fr)}
+  .provider-management{padding:12px}
+  .node-main,.provider-node.expanded .node-fields{padding:12px}
+  .provider-management button:not(.primary-toggle){min-height:44px}
+  .switch-label,.node-fields label.check-line,.group-fields label.check-line{min-height:44px}
+  .probe-head,.probe-models li,.provider-footer{align-items:stretch;flex-direction:column}
+  .probe-model-actions{gap:8px}
+  .probe-model-actions button{flex:1 1 auto}
+  .provider-management input:not([type="checkbox"]),.provider-management textarea{font-size:16px}
+  .provider-management .probe-models li{gap:6px}
+  .probe-models{max-block-size:19rem}
+  .provider-toast{right:12px;bottom:12px;max-width:calc(100% - 24px)}
   .node-main{grid-template-columns:32px minmax(0,1fr);row-gap:10px}
   .node-controls{grid-column:1/-1;justify-content:space-between}
   .actions{align-items:flex-start;flex-direction:column}
@@ -211,3 +256,5 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:360px;overflow:auto;b
   .node-advanced{padding:10px}
   .task-item{grid-template-columns:72px minmax(0,1fr);gap:10px}
 }
+
+@media(prefers-reduced-motion:reduce){.expand-button svg{transition:none}button.is-loading::before{animation-duration:2s}}

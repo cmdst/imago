@@ -47,9 +47,13 @@ async def test_no_available_nodes_rejected_before_queue_and_quota(make_plugin):
     plugin.scheduler.bindings = type("Bindings", (), {"check": lambda self, p: (False, "credential_binding_unregistered")})()
     before = _balance(plugin, "1001")
     result = await plugin.generate_fusion_image(Event(), "画一只猫")
-    assert _balance(plugin, "1001") == before
+    assert "暂时画不出来" in result and "尚未登记" not in result and "test-node" not in result
+    assert [part async for part in plugin.draw_command(Event(), "画一只猫")] == ["这次没能画出来，等会儿再试试好吗？"]
+    plugin.raw_config["task_config"]["debug_mode"] = True
+    result = await plugin.generate_fusion_image(Event(), "画一只猫")
     assert "当前没有可用节点" in result and "尚未登记" in result
     assert "已创建" not in result and "请稍后再试" not in result
+    assert _balance(plugin, "1001") == before
     assert not plugin.scheduler.tasks and not plugin.context.outbound and not plugin.session.calls
     await plugin.scheduler.close()
 
@@ -141,22 +145,56 @@ async def test_multi_node_failure_attribution(case, make_plugin, monkeypatch):
 
 
 class FailureTextTests(unittest.IsolatedAsyncioTestCase):
-    async def test_group_failure_never_calls_caption_or_echoes_technical_error(self):
+    async def run_failure(self, *, debug=False, status=404, reply="今天的灵感跑去躲雨啦，晚点再画给你。"):
+        provider_error = wire._mods()["sched"].ProviderError
+
         async def response(conf, request):
-            raise RuntimeError("ProviderError: upstream technical details SECRET_TEST")
+            raise provider_error("upstream SECRET_TEST https://user:URL_SECRET@example.invalid", status=status)
 
         with TemporaryDirectory() as directory, wire._Rig(Path(directory), response) as rig:
-            rig.plugin.raw_config["task_config"]["llm_caption"] = True
-            captions = []
+            rig.plugin.raw_config["task_config"].update(debug_mode=debug, llm_caption=False)
+            from unittest.mock import AsyncMock
+            from types import SimpleNamespace
 
-            async def caption(*args, **kwargs):
-                captions.append(True)
-                return "ProviderError: upstream technical details SECRET_TEST"
-
-            rig.plugin._build_caption = caption
-            task = await rig.done(await rig.draw(rig.event(wire.USER_A), "画一只猫"))
+            lookup = AsyncMock(return_value="current-session-chat")
+            persona = AsyncMock(return_value="你是说话俏皮的会话人设。")
+            rig.context.get_current_chat_provider_id = lookup
+            rig.plugin._session_persona_prompt = persona
+            chat = AsyncMock(side_effect=reply if isinstance(reply, Exception) else None,
+                             return_value=SimpleNamespace(completion_text=reply))
+            rig.context.llm_generate = chat
+            task = await rig.done(await rig.draw(rig.event(wire.USER_A), "画一只猫 ORIGINAL_SCENE"))
             self.assertEqual(task.state.value, "failed")
-            self.assertEqual(captions, [])
             self.assertEqual(len(rig.bot.out), 1)
             self.assertEqual(rig.bot.out[0].at, (wire.USER_A,))
-            self.assertEqual(rig.bot.out[0].text, ("绘制失败，请稍后再试。",))
+            return rig.bot.out[0].text[0], chat, lookup, persona, task.umo
+
+    async def test_group_failure_uses_session_persona_even_with_success_caption_off(self):
+        text, chat, lookup, persona, umo = await self.run_failure()
+        self.assertEqual(text, "今天的灵感跑去躲雨啦，晚点再画给你。")
+        lookup.assert_awaited_once_with(umo)
+        persona.assert_awaited_once()
+        chat.assert_awaited_once()
+        request = chat.await_args.kwargs
+        self.assertEqual(request["chat_provider_id"], "current-session-chat")
+        self.assertIn("俏皮的会话人设", request["system_prompt"])
+        self.assertIn("暂时画不出来", request["prompt"])
+        for forbidden in ("SECRET_TEST", "URL_SECRET", "wire-node", "404", "ORIGINAL_SCENE"):
+            self.assertNotIn(forbidden, str(request))
+
+    async def test_group_failure_uses_plain_fallback_for_timeout_and_technical_completion(self):
+        for reply in (TimeoutError(), RuntimeError("SECRET_TEST"), "模型 404 鉴权失败", "wire-node 不可用", ""):
+            with self.subTest(reply=type(reply).__name__):
+                text, chat, _, _, _ = await self.run_failure(reply=reply)
+                chat.assert_awaited_once()
+                self.assertEqual(text, "这次没能画出来，等会儿再试试好吗？")
+
+    async def test_debug_failure_uses_structured_node_and_cause_without_upstream_secrets(self):
+        for status, reason in ((404, "模型或接口不存在"), (403, "鉴权失败"), (408, "超时"), (503, "上游")):
+            with self.subTest(status=status):
+                text, chat, _, _, _ = await self.run_failure(debug=True, status=status)
+                chat.assert_not_awaited()
+                self.assertIn("wire-node", text)
+                self.assertIn(reason, text)
+                for forbidden in ("SECRET_TEST", "URL_SECRET", "example.invalid", "WIRE_FAKE_KEY"):
+                    self.assertNotIn(forbidden, text)

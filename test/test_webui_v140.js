@@ -618,7 +618,11 @@ async function waitReady() {
       const liveByValue = {};
       for (const entry of live.api_types) liveByValue[entry.value] = entry;
       assert.deepStrictEqual(CATALOG.api_types.map(item => item.value), live.api_types.map(item => item.value));
-      assert.deepStrictEqual(live.groups.map(group => group.key), CATALOG.groups.map(group => group.key));
+      assert.deepStrictEqual(live.groups.map(group => group.key), [...CATALOG.groups.map(group => group.key), 'task_config']);
+      const task = live.groups.find(group => group.key === 'task_config');
+      assert.strictEqual(task.payload, 'task');
+      assert.deepStrictEqual(task.fields.map(({ key, control, type, default: initial }) => [key, control, type, initial]),
+        [['debug_mode', 'switch', 'bool', false]]);
       for (const entry of CATALOG.api_types) {
         const real = liveByValue[entry.value];
         assert.ok(real, '真实 catalog 缺少 ' + entry.value);

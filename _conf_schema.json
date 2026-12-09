@@ -276,11 +276,17 @@
         "default": 2,
         "hint": "同时运行的完整任务数，最小 1；修改后动态生效，降低时不取消已运行任务。"
       },
+      "debug_mode": {
+        "description": "调试模式",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后，群聊绘图失败时发送脱敏诊断，并在日志记录完整的脱敏出站提示词和参考图占位符。日常建议关闭。"
+      },
       "llm_caption": {
         "description": "主动 LLM 配文",
         "type": "bool",
         "default": false,
-        "hint": "出图成功或失败后，用会话 Chat Provider 按当前人设生成一句简短配文与结果一起发送；LLM 调用失败或时间预算不足时自动回退固定文案。"
+        "hint": "出图成功后用会话 Chat Provider 生成简短配文；不影响关闭调试模式时的群聊失败圆场。"
       },
       "llm_caption_pregen": {
         "description": "预生成成功版配文",
@@ -332,10 +338,10 @@
         "hint": "仅限制插件产生的临时图片，不含 Persona 固定图；最小 16 MB。"
       },
       "block_private_networks": {
-        "description": "阻止私网图片 URL",
+        "description": "阻止图片下载和节点探测访问私网",
         "type": "bool",
         "default": true,
-        "hint": "拒绝 localhost、回环、局域网等非公网地址；仅在确需内网图片时关闭。注意：本开关只约束参考图/结果图的下载，不影响节点 base_url（本地反代仍可用）。"
+        "hint": "图片下载和 WebUI 模型列表探测拒绝 localhost、回环和其他非公网目标；不改变已配置生图节点的请求规则。"
       }
     }
   },

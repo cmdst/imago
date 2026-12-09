@@ -482,6 +482,7 @@ async def test_collage_routes_each_gallery_and_keeps_explicit_first(make_plugin,
 async def test_collage_rejects_unavailable_or_over_capacity_before_dispatch(reason, make_plugin):
     plugin, _ = make_plugin(slots=2 if reason == "node-capacity" else 0,
                             max_companions={"collage-disabled": 0, "config-capacity": 1}.get(reason, 2))
+    plugin.raw_config.setdefault("task_config", {})["debug_mode"] = True
     plugin.context.disabled = reason == "persona-disabled"
     capacity = {"persona-disabled": 2, "collage-disabled": 0}.get(reason, 1)
     listing = await plugin.list_local_persona(Event())
@@ -585,6 +586,7 @@ async def test_photo_matches_longest_exact_name_even_with_whitespace(make_plugin
 ])
 async def test_collage_rejects_main_as_companion_and_suggests_typo(companion, expected, make_plugin):
     plugin, _ = make_plugin()
+    plugin.raw_config.setdefault("task_config", {})["debug_mode"] = True
     reply = await plugin.generate_fusion_persona_image(Event(), "在码头合照", companions=companion)
     assert "未能创建" in reply and expected in reply, reply
     assert _balance(plugin, "1001") == 5

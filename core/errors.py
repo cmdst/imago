@@ -197,12 +197,32 @@ def is_permanent_failure(exc: BaseException) -> bool:
     return isinstance(exc, ProviderError) and isinstance(status, int) and 400 <= status < 500 and status not in (408, 429)
 
 
-def failure_notice(exc: BaseException, node: str = "") -> str:
+def failure_notice(exc: BaseException, node: str = "", *, debug: bool = False) -> str:
     """只使用异常类型及结构化状态码生成公开文案，绝不拼接上游正文。"""
     label = f"节点 {public_node_id(node)}" if node else "绘图节点"
+    status = getattr(exc, "status", None)
+    if debug:
+        if isinstance(exc, (TimeoutError, ProviderTimeout)) or status in (408, 504):
+            return f"绘制失败：{label}请求超时，未在时限内收到可用结果。"
+        if status == 429:
+            return f"绘制失败：{label}被上游限流（HTTP 429），请稍后再试。"
+        if type(status) is int and 500 <= status <= 599:
+            return f"绘制失败：{label}上游服务异常（HTTP {status}）。"
+        if isinstance(exc, ProviderError):
+            if exc.code in ("model_not_found", "model_not_available", "native_provider_not_found"):
+                return f"绘制失败：{label}找不到配置的模型或服务，请检查节点配置。"
+            if status is None:
+                finish = str(exc.finish_reason).upper()
+                block = str(exc.block_reason).upper()
+                if finish in ("SAFETY", "IMAGE_SAFETY", "CONTENT_FILTER") or block in (
+                    "SAFETY", "IMAGE_SAFETY", "PROHIBITED_CONTENT",
+                ):
+                    return f"绘制失败：{label}被上游内容策略拒绝。"
+                if isinstance(exc, NoOutputError):
+                    return f"绘制失败：{label}未返回可用图片。"
+                return f"绘制失败：{label}连接失败或未能完成请求，请检查后台诊断。"
     if isinstance(exc, ConfigurationError):
         return f"绘制失败：{label}配置不完整或不可用，请检查插件管理台的节点配置。"
-    status = getattr(exc, "status", None)
     if isinstance(exc, ProviderError) and isinstance(status, int) and 400 <= status < 500 and status not in (408, 429):
         if status in (401, 403):
             reason = "鉴权失败或无权访问，请检查节点凭据和权限"

@@ -2,11 +2,17 @@
 
 IMAGO·FUSION 是 **IMAGO·映相** 骨架与 **大香蕉（astrbot_plugin_big_banana）AstrBot 原生 Provider 桥接** 的融合插件：保留映相的提示词优化、Persona 出镜、绘图额度、多节点 fallback 与素材管理，新增「走 AstrBot 已配置 Provider（反代 / 网页端模型）出图」的原生路由。
 
-- 版本：`1.5.2`（`metadata.yaml` / `__init__.py` / `main.py` 的 `@register` / 本行**四处一致**；更新内容见 `CHANGELOG.md` 顶部的 1.5.2 节）
+- 版本：`1.5.3`（`metadata.yaml` / `__init__.py` / `main.py` 的 `@register` / 本行**四处一致**；更新内容见 `CHANGELOG.md` 顶部的 1.5.3 节）
 - AstrBot：`>=4.16,<5`
 - 依赖：`aiohttp>=3.9,<4`、`pillow>=10`（参考图压缩及 360px 缩略图使用 Pillow；压缩失败会保留原图）
 
 运行数据写入 AstrBot 分配的 `plugin_data/imago_fusion/`，**不读写** `plugin_data/imago/`（如需继承原插件的 Persona 素材，手工复制该目录）。
+
+## 1.5.3：测试模型与调试模式
+
+- 在管理台的节点编辑表单里点「测试连接并获取模型」。OpenAI 图像／对话、Gemini 和 xAI 只请求标准模型列表，不触发生图，也不保证列表里的每个模型都支持生图。更改主机后必须本次明确填入新 Key 才能探测；探测不保存地址、Key 或绑定。已有节点和既有配置的拨动开关即时保存，其他修改（包括新节点）使用顶部或底部保存按钮。
+- `task_config.debug_mode` 默认关闭。群聊生图失败时，会话 Chat Provider 只接收抽象失败信号并按会话人设圆场；失败时的这次调用独立于成功配文，可能产生文本模型用量。开启调试后，群聊改发脱敏诊断，日志也会记录脱敏后的完整出站提示词（仅以占位符表示参考图）。调试完建议关闭，避免日志长期保留画面描述。
+- 从 1.5.2 升级不需要重跑迁移器；缺少 `debug_mode` 时自动按关闭处理。
 
 ## v1.4.2 的三处修复（默认不加配置）
 
@@ -196,7 +202,7 @@ python "$PACKAGE_DIR/migrate_v143.py" --config "$CONFIG" --backup "$MIG_ORIGINAL
 
 **结果分类**：全部被拦 → `NO_OUTPUT` + `no_change`，用户收到固定文案「这次没有生成新图，模型把参考图原样送了回来。请重试或换个节点。」；部分被拦 → `PARTIAL_SUCCESS`，只发有效图；未命中 → 照旧。**不自动重试、不额外调用节点**——闸门本身不产生新的绘图请求，被拦的 provider 原件保留在 `outputs/`（但不进 `task.json` 的 `outputs[]`）。
 
-> 费用口径：全部被拦时**不会发起后置配文**（`ECHO_BLOCKED_TEXT` 是冻结文案，也不会被配文覆盖）。但如果开了 `task_config.llm_caption_pregen`，配文预生成可能在参考图准备阶段就已经发起，命中后被取消——**取消不等于没花过**。所以这里只承诺"闸门不新增调用"，不承诺"整个任务零配文费用"。
+> 费用口径：全部被拦时不生成成功配文。群聊日常模式仍可能调用一次会话 Chat Provider 圆场；调试模式和私聊不为全回吐额外调用。若启用 `task_config.llm_caption_pregen`，此前启动的预生成将被取消，但**取消不等于未产生用量**。
 
 **诊断**：INFO `回吐闸 检查=<n> 拦下=<m> 放行=<k> 未知=<j>`（纯文字降级这种"这一轮没发参考图"的情况另打 `references_sent=0`，与"闸门没跑"区分开）；`task.json` 的 `echo_guard` 记 `checked / blocked / passed / unknown / references_sent / no_change` 与被拦文件的相对名（不含图片内容）。
 
@@ -313,7 +319,7 @@ LLM 工具：`generate_fusion_image`（普通绘图）、`generate_fusion_person
 
 ## 安全边界
 
-- **参考图与结果图的下载**统一经 `core/network.py`：手动逐跳重定向（≤5 跳）、逐跳私网校验、体积上限、魔数校验。`storage_config.block_private_networks` 只约束这里，**不**约束节点 `base_url`，所以本地反代仍然可用。
+- **参考图与结果图的下载**统一经 `core/network.py`：手动逐跳重定向（≤5 跳）、逐跳私网校验、体积上限、魔数校验。`storage_config.block_private_networks` 同时约束 WebUI 节点模型列表探测，但不改变已配置生图节点的连接规则。
 - 日志与用户可见文案统一经 `core/security.py` 脱敏：`api_key=`、裸 `key=`、`?key=` / `?apiKey=` 查询参数、`data:image/...` 载荷、完整 URL、长数字标识都会被掩码或替换。
 - 原生适配器不下载 provider 返回的引用，因此不存在「把宿主任意文件提交给上游」的路径。
 - **`baidu_config.api_key` / `secret_key` 是明文存在插件配置里的**（与 `providers[].api_keys` 同等待遇，AstrBot 的 schema 没有 password 类型）：禁止贴群、贴日志或截图；插件侧日志与任务记录永不打印这两个值、`access_token`、base64 载荷与代理地址，`access_token` 的缓存键是 `sha256(api_key + NUL + secret_key)` 的前 16 位（不拿密钥当字典键）。

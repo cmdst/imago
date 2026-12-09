@@ -37,9 +37,10 @@ from ..core.prompting import (
     reference_caption_user_prompt,
     reference_relation_suffix,
 )
+from ..core.prompt_snapshot import configured_secrets, format_snapshot, native_secrets
 from ..core.references import CAPTION_MAX_IMAGES, classify_rejection
-from ..core.security import redact_debug, safe_label
-from ..providers import ADAPTERS
+from ..core.security import safe_label
+from ..providers import ADAPTERS, NativeAdapter
 from . import persona_store
 
 
@@ -262,6 +263,22 @@ class _ProxySession:
         return self.session.post(url, **kwargs)
 
 
+class _SnapshotSession:
+    """Observe POST after the HTTP adapter has built its wire payload."""
+
+    def __init__(self, session, snapshot):
+        self._session = session
+        self._snapshot = snapshot
+
+    def __getattr__(self, name):
+        return getattr(self._session, name)
+
+    def post(self, url, **kwargs):
+        outgoing = self._session.post(url, **kwargs)
+        self._snapshot()
+        return outgoing
+
+
 class TaskScheduler:
     def __init__(
         self,
@@ -275,6 +292,7 @@ class TaskScheduler:
         info=None,
         warn=None,
         bindings=None,
+        prompt_log=None,
     ):
         self.config_getter = config_getter
         self.session = session
@@ -288,6 +306,8 @@ class TaskScheduler:
         self.captioner = captioner
         self.info = info or (lambda *args, **kwargs: None)
         self.warn = warn or (lambda *args, **kwargs: None)
+        # 专用 INFO 接口不二次清洗已经脱敏的完整正文；保留旧调用方的 INFO hook 兼容。
+        self.prompt_log = prompt_log or (lambda task, snapshot: self.info(task, "%s", snapshot))
         # v1.4.3（T8-F2）：凭据与目标主机的绑定。宿主管理页保存不走插件 WebAPI，
         # 所以"换域必须重填 Key"的保护必须落在**真正使用凭据之前**；绑定对象由
         # main 注入（持有 plugin_data 目录），缺失时退化为不干预。
@@ -744,20 +764,50 @@ class TaskScheduler:
             "cause_type": diagnostics.exception_type(exc),
         }
 
+    def _snapshot_for_attempt(self, task, attempt, plan: ReferencePlan, config):
+        def observe(prompt: str = plan.request.prompt, native_provider=None) -> None:
+            try:
+                secrets = configured_secrets(config)
+                model = attempt.model
+                if native_provider is not None:
+                    secrets.update(native_secrets(getattr(native_provider, "provider_config", None)))
+                    get_model = getattr(native_provider, "get_model", None)
+                    if callable(get_model):
+                        model = get_model() or model
+                groups = plan.persona_groups or ((task.persona_id, plan.persona_count),)
+                snapshot = format_snapshot(
+                    task_id=task.id, node=attempt.id, model=model, protocol=attempt.api_type,
+                    prompt=prompt, explicit_count=plan.explicit_count,
+                    persona_groups=groups, secrets=secrets,
+                )
+                self.prompt_log(task, snapshot)
+            except Exception:  # 观测失败不得改变绘图流程，更不能回退打印原始正文。
+                return
+
+        return observe
+
     async def _call_attempt(
-        self, task, attempt, adapter, request, key, proxy_url, trace, *,
+        self, task, attempt, adapter, plan: ReferencePlan, key, config, trace, *,
         deadline: float, budget: float, budget_kind: str = "node_budget",
     ):
         """保留兼容的 ProviderTimeout 回退语义，但预算只归给实际到期的一层。"""
         scope = asyncio.timeout(budget)
         try:
             async with scope:
-                return await adapter.generate(
+                proxy_url = config.proxy_url
+                session = (
                     _ProxySession(self.session, proxy_url)
-                    if attempt.enable_proxy and proxy_url else self.session,
-                    request,
-                    key,
+                    if attempt.enable_proxy and proxy_url else self.session
                 )
+                if config.debug_mode:
+                    observe = self._snapshot_for_attempt(task, attempt, plan, config)
+                    if isinstance(adapter, NativeAdapter):
+                        adapter.prompt_snapshot = observe
+                    else:
+                        # HTTP 协议只编码图像或调整文字/图片块位置，不改 prompt 或图片相对顺序。
+                        # 在 POST 到达后记录，不预跑 adapter、不解析 JSON/表单，也不接触底层凭据。
+                        session = _SnapshotSession(session, observe)
+                return await adapter.generate(session, plan.request, key)
         except asyncio.CancelledError as exc:
             # 外层总时钟或用户取消都会先表现为取消。只留脱敏事实，交给外层确证；
             # 用户取消绝不变成超时，也不触发下一腿。
@@ -796,16 +846,12 @@ class TaskScheduler:
     def _record_failure(self, task: DrawTask, exc: BaseException) -> None:
         """普通失败结算（异常路径的唯一入口，TIMED_OUT 不走这里）。"""
         task.errors.append(type(exc).__name__)
-        # 仅供内部排障：脱敏 + 截断；普通群通知单独使用结构化 failure_notice。
-        task.runtime["last_provider_error"] = (
-            diagnostics.exception_type(exc) if isinstance(exc, TimeoutError)
-            else redact_debug(str(exc))[:200] or type(exc).__name__
-        )
-        task.runtime["failure_notice"] = (
-            task.runtime.get("no_nodes_notice")
-            or task.runtime.get("permanent_failure_notice")
-            or failure_notice(exc, task.runtime.get("failure_node_id", ""))
-        )
+        # 不把上游正文留下来：HTTP 或原生 Provider 可能在错误里回显凭据和请求体。
+        task.runtime["last_provider_error"] = diagnostics.exception_type(exc)
+        known_notice = task.runtime.get("no_nodes_notice") or task.runtime.get("permanent_failure_notice")
+        node = task.runtime.get("failure_node_id", "")
+        task.runtime["failure_notice"] = known_notice or failure_notice(exc, node)
+        task.runtime["debug_failure_notice"] = known_notice or failure_notice(exc, node, debug=True)
         # 节点超时是"有事实可查"的失败原因，和异常类型一起进 errors。
         self._append_timeout_markers(task)
         if task.runtime.get("generation_success"):
@@ -887,15 +933,19 @@ class TaskScheduler:
             return
         runtime = task.runtime
         if "reference_rejection" not in runtime:
+            # 判据仍读取原 verdict；这里只保留判据来源类别，不持久化上游任意字段值。
+            evidence = str(verdict.evidence or "").partition(":")[0]
+            if evidence not in {"code", "finish", "block", "source", "status", "transport", "structured", "text", "param"}:
+                evidence = "unknown"
             runtime["reference_rejection"] = {
                 "provider_id": attempt.id,
                 "model": attempt.model,
                 "api_type": attempt.api_type,
-                "status": status,
+                "status": status if type(status) is int and 100 <= status <= 599 else None,
                 "kind": verdict.kind,
                 "convertible": bool(verdict.convertible),
-                "evidence": str(verdict.evidence or "")[:120],
-                "reason": str(verdict.detail or "")[:200],
+                "evidence": evidence,
+                "reason": verdict.kind,
             }
 
     @staticmethod
@@ -1319,7 +1369,7 @@ class TaskScheduler:
                     kind="text_fallback", route=route,
                 )
                 results = await self._call_attempt(
-                    task, attempt, adapter, text_request, key, config.proxy_url, text_trace,
+                    task, attempt, adapter, text_plan, key, config, text_trace,
                     deadline=deadline, budget=min(float(attempt.timeout), remaining),
                     budget_kind="text_stage_budget",
                 )
@@ -1376,15 +1426,15 @@ class TaskScheduler:
                         task, provider_id=attempt.id, model=model, phase=text_trace.phase(exc),
                         elapsed=text_trace.elapsed, up_bytes=text_trace.up_bytes if text_trace.chunks else None,
                         timeout=min(float(attempt.timeout), remaining), error_type=type(exc).__name__,
-                        status=getattr(exc, "status", None), detail=str(exc),
+                        status=getattr(exc, "status", None),
                     )
                 self.debug(
                     task,
-                    "task=%s 绘图模型失败 node=%s model=%s references=%d persona_refs=%d explicit=%d reason=%s error_type=%s detail=%s",
+                    "task=%s 绘图模型失败 node=%s model=%s references=%d persona_refs=%d explicit=%d reason=%s error_type=%s",
                     task.id[:8], attempt.id, model,
                     len(text_request.references),
                     text_plan.persona_count, text_plan.explicit_count, text_plan.reason,
-                    type(exc).__name__, str(exc),
+                    type(exc).__name__,
                 )
                 self.logger(attempt, exc, task)
                 if self._text_failure_retryable(exc):
@@ -1405,11 +1455,11 @@ class TaskScheduler:
                 )
                 self.debug(
                     task,
-                    "task=%s 绘图模型失败 node=%s model=%s references=%d persona_refs=%d explicit=%d reason=%s error_type=%s detail=%s",
+                    "task=%s 绘图模型失败 node=%s model=%s references=%d persona_refs=%d explicit=%d reason=%s error_type=%s",
                     task.id[:8], attempt.id, model,
                     len(text_request.references),
                     text_plan.persona_count, text_plan.explicit_count, text_plan.reason,
-                    type(wrapped).__name__, str(wrapped),
+                    type(wrapped).__name__,
                 )
                 self.logger(attempt, wrapped, task)
                 # 文字阶段的网络失败同样留一份脱敏诊断：阶段按异常类型定，判不出来
@@ -1427,7 +1477,6 @@ class TaskScheduler:
                     up_bytes=observed_up,
                     timeout=budget,
                     error_type=type(exc).__name__,
-                    detail=str(exc),
                 )
                 self.warn(
                     diagnostics.log_line(
@@ -1438,7 +1487,6 @@ class TaskScheduler:
                         up_bytes=observed_up,
                         timeout=budget,
                         error_type=type(exc).__name__,
-                        detail=str(exc),
                     )
                 )
                 stop_reason = "text_failed"
@@ -1503,7 +1551,6 @@ class TaskScheduler:
             max(0, min(3, int(getattr(fallback, "max_retries_per_node", 0) or 0)))
             if fallback is not None else 0
         )
-        proxy_url = config.proxy_url
         # v1.3.0 F1：停用节点完全不参与路由；"完整"口径与 load_config 一致。
         providers = available_providers(config)
         # v1.4.3（T8-F2）：宿主管理页可以只改地址就保存，插件 WebAPI 的换域拦截
@@ -1620,7 +1667,7 @@ class TaskScheduler:
                         task, plan, node=attempt.id, model=model, route=route
                     )
                     results = await self._call_attempt(
-                        task, attempt, adapter, attempt_request, key, proxy_url, trace,
+                        task, attempt, adapter, plan, key, config, trace,
                         deadline=deadline, budget=attempt.timeout,
                     )
                     if not results:
@@ -1678,11 +1725,11 @@ class TaskScheduler:
                     task.runtime.setdefault("attempt_errors", []).append(f"{attempt.id}:{model}:{type(exc).__name__}")
                     self.debug(
                         task,
-                        "task=%s 绘图模型失败 node=%s model=%s references=%d persona_refs=%d explicit=%d reason=%s error_type=%s detail=%s",
+                        "task=%s 绘图模型失败 node=%s model=%s references=%d persona_refs=%d explicit=%d reason=%s error_type=%s",
                         task.id[:8], attempt.id, model,
                         len(attempt_request.references),
                         plan.persona_count, plan.explicit_count, plan.reason,
-                        type(exc).__name__, str(exc),
+                        type(exc).__name__,
                     )
                     verdict = classify_rejection(exc, api_type=attempt.api_type, model=model)
                     self._record_rejection(
@@ -1761,7 +1808,6 @@ class TaskScheduler:
                         up_bytes=observed_up,
                         timeout=attempt.timeout,
                         error_type=type(exc).__name__,
-                        detail=str(exc),
                     )
                     self.warn(
                         diagnostics.log_line(
@@ -1772,7 +1818,6 @@ class TaskScheduler:
                             up_bytes=observed_up,
                             timeout=attempt.timeout,
                             error_type=type(exc).__name__,
-                            detail=str(exc),
                         )
                     )
                     wrapped = ProviderError(f"网络请求失败 ({type(exc).__name__})")
@@ -1783,11 +1828,11 @@ class TaskScheduler:
                     )
                     self.debug(
                         task,
-                        "task=%s 绘图模型失败 node=%s model=%s references=%d persona_refs=%d explicit=%d reason=%s error_type=%s detail=%s",
+                        "task=%s 绘图模型失败 node=%s model=%s references=%d persona_refs=%d explicit=%d reason=%s error_type=%s",
                         task.id[:8], attempt.id, model,
                         len(attempt_request.references),
                         plan.persona_count, plan.explicit_count, plan.reason,
-                        type(wrapped).__name__, str(wrapped),
+                        type(wrapped).__name__,
                     )
                     self.logger(attempt, wrapped, task)
                 finally:

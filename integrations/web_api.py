@@ -5,16 +5,20 @@ import base64
 import copy
 import io
 from collections.abc import Mapping
+from time import monotonic
+from types import SimpleNamespace
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from quart import jsonify, request
 
 from ..core.config import API_TYPES, load_config
+from ..core.credential_binding import CredentialBindings, group_fingerprint, origin_of
 from ..core.errors import DuplicateImage, SummaryError, safe_creation_error_message
 from ..core.models import DEFAULT_FALLBACK_CAPTION_PROMPT
 from ..core.provider_defaults import PROVIDER_TYPE_DEFAULTS, provider_type_defaults
 from ..services.persona_store import ALLOWED_MIME, PersonaReferenceError
+from . import node_probe
 
 # v1.4.3（R7-F1b）：保存响应要如实说明"归属没落盘"的恢复路径（不含任何 Key 信息）。
 _BINDING_FAILURE_HINTS_DEFAULT = (
@@ -208,7 +212,7 @@ RETIRED_GROUP_KEYS: dict[str, frozenset[str]] = {
 #: 真实密钥永不出现在任何响应里（连长度也不暴露）。
 MASKED_SECRET = "********"
 
-# 三组配置的展示/校验描述。字段表是 WebUI 与 Web API 的唯一形状源
+# 组配置的展示/校验描述。字段表是 WebUI 与 Web API 的唯一形状源
 # （``catalog.groups`` 由它生成），前端不复制任何字段名。
 GROUP_DEFS: dict[str, dict[str, Any]] = {
     "reference_fallback_config": {
@@ -449,6 +453,21 @@ GROUP_DEFS: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "task_config": {
+        "payload": "task",
+        "label": "后台任务",
+        "description": "后台任务诊断设置。",
+        "fields": [
+            {
+                "key": "debug_mode",
+                "label": "记录最终出站提示词",
+                "control": "switch",
+                "type": "bool",
+                "default": False,
+                "help": "开启后向服务端日志记录最终发给绘图节点的提示词，可能包含对话或人设信息。",
+            },
+        ],
+    },
 }
 
 
@@ -526,6 +545,7 @@ def _catalog() -> dict[str, Any]:
             "requires_base_url": item.requires_base_url,
             "requires_api_keys": item.requires_api_keys,
             "requires_provider_id": item.requires_provider_id,
+            "supports_model_probe": item.api_type in node_probe.SUPPORTED_TYPES,
             "thinking": (
                 core_params.thinking_carrier(item.api_type) if core_params is not None else ""
             ) or "none",
@@ -720,8 +740,10 @@ def _provider_enabled(item: Mapping[str, Any]) -> bool:
 
 
 class PageAPI:
-    def __init__(self, plugin):
+    def __init__(self, plugin, *, probe_session_factory=None, probe_resolver=None):
         self.plugin = plugin
+        self._probe_session_factory = probe_session_factory
+        self._probe_resolver = probe_resolver
 
     # ------------------------------------------------------------------ 人设
     async def _host_persona_ids(self) -> set[str]:
@@ -1091,6 +1113,227 @@ class PageAPI:
         except Exception:
             return _err("读取节点配置失败，请重试。", 500, code="provider_snapshot_failed")
         return _snapshot_ok(snapshot)
+
+    @staticmethod
+    def _stored_node(rows, node_id: str):
+        matches = [
+            (index, row) for index, row in enumerate(rows) if isinstance(row, Mapping)
+            and isinstance(row.get("id"), str) and row["id"].strip() == node_id
+        ] if isinstance(rows, list) else []
+        if len(matches) > 1:
+            raise _PageInputError("节点 ID 重复，无法确认身份。", 409, "duplicate_id")
+        if not matches:
+            raise _PageInputError("没有找到已保存的节点。", 404, "node_not_found")
+        return matches[0]
+
+    @staticmethod
+    def _request_node_id(value: Any) -> str:
+        if not isinstance(value, str):
+            raise _PageInputError("节点 ID 无效。", code="invalid_id")
+        value = value.strip()
+        if not value or len(value) > 128 or not value.isprintable():
+            raise _PageInputError("节点 ID 无效。", code="invalid_id")
+        return value
+
+    def _probe_keys(self, body, api_type: str, base_url: str) -> tuple[list[str], set[str]]:
+        raw_keys = body.get("api_keys", [])
+        if not isinstance(raw_keys, list) or len(raw_keys) > 32 or not all(isinstance(k, str) for k in raw_keys):
+            raise _PageInputError("API Key 必须是文本列表。", code="invalid_api_keys")
+        keys = [key for value in raw_keys if (key := value.strip()) and key != MASKED_SECRET]
+        node_id = self._request_node_id(body["id"]) if "id" in body else ""
+        rows = self.plugin.raw_config.get("providers", [])
+        old = self._stored_node(rows, node_id)[1] if node_id else {}
+        origin = origin_of(base_url)
+        cross_host = "已保存的 API Key 不会发送到新地址，请填写该地址的新 API Key。"
+
+        # Refresh persisted evidence read-only so a missing/damaged file can't be masked by
+        # a previously loaded registry. Never remember, adopt or otherwise write a binding.
+        bindings = getattr(self.plugin, "bindings", None)
+        if not isinstance(bindings, CredentialBindings):
+            raise _PageInputError("无法确认凭据归属，未发送测试请求。", code="credential_binding_unreadable")
+        persisted = CredentialBindings(bindings.path.parent)
+        if persisted.load_error or node_id in persisted.broken:
+            raise _PageInputError("无法确认凭据归属，未发送测试请求。", code="credential_binding_unreadable")
+
+        if not keys:
+            if not node_id:
+                raise _PageInputError("请输入 API Key。", code="api_keys_required")
+            old_url = node_probe.checked_base_url(_text(old.get("base_url")))
+            if origin_of(old_url) != origin:
+                raise _PageInputError(cross_host, code="cross_host_requires_keys")
+            if _text(old.get("api_type")).strip() != api_type:
+                raise _PageInputError("接口类型已变更，请填写新 API Key。", code="protocol_changed_requires_keys")
+            keys = [key for key in _line_items(old.get("api_keys")) if key != MASKED_SECRET]
+            if not keys:
+                raise _PageInputError("请输入 API Key。", code="api_keys_required")
+
+        if any(len(key) > 4096 or not key.isascii() or not key.isprintable() or any(c.isspace() for c in key) for key in keys):
+            raise _PageInputError("API Key 格式无效。", code="invalid_api_keys")
+
+        # Explicit input is not a new credential if it still appears in saved config.
+        # Includes a different node (or omission of id), so it can't bypass provenance.
+        saved_secrets: set[str] = set()
+        for row in (rows if isinstance(rows, list) else []):
+            if not isinstance(row, Mapping):
+                continue
+            saved_keys = _line_items(row.get("api_keys"))
+            saved_secrets.update(saved_keys)
+            if not set(saved_keys).intersection(keys):
+                continue
+            saved_type = _text(row.get("api_type")).strip()
+            saved_url = node_probe.checked_base_url(_text(row.get("base_url")))
+            if origin_of(saved_url) != origin:
+                raise _PageInputError(cross_host, code="cross_host_requires_keys")
+            if saved_type != api_type:
+                raise _PageInputError("接口类型已变更，请填写新 API Key。", code="protocol_changed_requires_keys")
+            provider = SimpleNamespace(
+                id=self._request_node_id(row.get("id")), api_type=saved_type,
+                base_url=saved_url, api_keys=saved_keys,
+            )
+            allowed, reason = persisted.check(provider)
+            if not allowed:
+                raise _PageInputError(
+                    "无法确认已保存 API Key 的凭据归属，请核对地址并在管理台重新保存凭据。",
+                    code=reason,
+                )
+
+        # Also honor history for rotated keys no longer present in raw config. A legacy
+        # opaque record can't establish per-key equality outside its original node.
+        fingerprints = {group_fingerprint(keys), *(group_fingerprint([key]) for key in keys)}
+        for bound_id, entry in persisted.entries.items():
+            groups = entry.get("groups") or {}
+            if any(groups.get(fingerprint, origin) != origin for fingerprint in fingerprints):
+                raise _PageInputError(cross_host, code="cross_host_requires_keys")
+            if entry.get("opaque") and bound_id != node_id:
+                continue
+            if persisted.origin_change_blocked(bound_id, base_url, keys):
+                raise _PageInputError(cross_host, code="cross_host_requires_keys")
+        return keys, saved_secrets
+
+    async def test_provider(self):
+        start = monotonic()
+
+        def result(success: bool, message: str, models: list[str], code: str = ""):
+            payload = {
+                "success": success, "message": message, "models": models,
+                "elapsed_ms": int((monotonic() - start) * 1000),
+            }
+            if code:
+                payload["code"] = code
+            return jsonify({**payload, "data": payload})
+
+        try:
+            body = await _json_object()
+            if (
+                set(body) - {"id", "api_type", "base_url", "api_keys", "enable_proxy"}
+                or not isinstance(body.get("api_type"), str) or not isinstance(body.get("base_url"), str)
+                or not isinstance(body.get("enable_proxy"), bool)
+            ):
+                raise _PageInputError("连接测试参数无效。")
+            api_type = body["api_type"].strip()
+            if api_type not in API_TYPES:
+                raise _PageInputError("接口类型无效。", code="invalid_api_type")
+            if api_type not in node_probe.SUPPORTED_TYPES:
+                return result(False, "该协议没有可探测的标准模型列表，请手动填写模型。", [], "unsupported")
+            base_url = node_probe.checked_base_url(body["base_url"])
+            keys, saved_secrets = self._probe_keys(body, api_type, base_url)
+            raw = self.plugin.raw_config
+            for name, definition in GROUP_DEFS.items():
+                values = raw.get(name)
+                if isinstance(values, Mapping):
+                    saved_secrets.update(
+                        _text(values.get(field["key"])).strip()
+                        for field in definition["fields"] if field.get("secret")
+                    )
+            proxy_url = _text(raw.get("proxy_url")).strip()
+            try:
+                proxy_password = urlsplit(proxy_url).password or ""
+                saved_secrets.update((proxy_password, unquote(proxy_password)))
+            except ValueError:
+                pass
+            saved_secrets.discard("")
+            saved_secrets.discard(MASKED_SECRET)
+            storage = raw.get("storage_config")
+            # Match load_config without parsing unrelated, possibly broken drawing settings.
+            block_private = bool(storage.get("block_private_networks", True)) if isinstance(storage, Mapping) else True
+            models = await node_probe.discover_models(
+                api_type, base_url, keys, proxy_url=proxy_url if body["enable_proxy"] else "",
+                block_private=block_private, redact_secrets=saved_secrets,
+                session_factory=self._probe_session_factory, resolver=self._probe_resolver,
+            )
+            return result(True, "已获取模型列表。" if models else "连接成功，上游未列出模型。", models)
+        except (_PageInputError, node_probe.ProbeError) as exc:
+            return result(False, str(exc), [], exc.code)
+        except Exception:
+            return result(False, "连接测试失败，请检查配置后重试。", [], "probe_failed")
+
+    async def toggle_setting(self):
+        """Persist one boolean without applying defaults or submitting any local drafts."""
+        try:
+            body = await _json_object()
+            shape = set(body)
+            field = body.get("field")
+            value = body.get("value")
+            if (
+                shape not in ({"id", "field", "value"}, {"group", "field", "value"})
+                or not isinstance(field, str) or not isinstance(value, bool)
+            ):
+                raise _PageInputError("开关请求格式无效，value 必须是布尔值。")
+
+            # As with save_providers and rename_provider, all config reads/writes and
+            # rollback below are synchronous in one event-loop turn after reading JSON.
+            raw = self.plugin.raw_config
+            if "id" in body:
+                node_id = self._request_node_id(body["id"])
+                if field not in {"enabled", "enable_proxy", "stream"}:
+                    raise _PageInputError("不支持该节点开关。", code="invalid_field")
+                key = "providers"
+                before = raw.get(key)
+                index, row = self._stored_node(before, node_id)
+                api_type = _text(row.get("api_type")).strip()
+                if field == "stream" and value and api_type != "astrbot_native":
+                    raise _PageInputError("仅 AstrBot 原生节点支持流式输出。", code="stream_unsupported")
+                if field == "enabled" and value and (api_type not in API_TYPES or not _provider_complete(row)):
+                    raise _PageInputError("节点配置不完整，无法启用。", code="node_incomplete")
+                after = list(before)
+                after[index] = {**row, field: value}
+            else:
+                group = body["group"]
+                key, definition = _group_by_payload(group) if isinstance(group, str) else (None, None)
+                if definition is None or not any(
+                    item["key"] == field and item["type"] == "bool" and not item.get("secret")
+                    for item in definition["fields"]
+                ):
+                    raise _PageInputError("不支持该设置开关。", code="invalid_field")
+                before = raw.get(key, _MISSING)
+                if before is not _MISSING and before is not None and not isinstance(before, Mapping):
+                    raise _PageInputError("已有设置格式无效，无法单独保存开关。", code="invalid_group")
+                after = {**(before if isinstance(before, Mapping) else {}), field: value}
+        except _PageInputError as exc:
+            return _input_error(exc)
+
+        save = getattr(raw, "save_config", None)
+        if not callable(save):
+            return _err("当前 AstrBot 配置对象不支持持久化", 500, code="config_unsupported")
+        try:
+            raw[key] = after
+            save()
+            stored = raw[key][index][field] if key == "providers" else raw[key][field]
+            if stored is not value:
+                raise ValueError("configuration did not retain the requested boolean")
+        except Exception:
+            if before is _MISSING:
+                raw.pop(key, None)
+            else:
+                raw[key] = before
+            try:
+                save()
+            except Exception:
+                return _err("开关保存失败；回滚未完全成功，请人工核对配置。", 500,
+                            code="config_write_failed", rollback="failed", config_restored=False)
+            return _err("开关保存失败；已恢复原状态。", 500,
+                        code="config_write_failed", rollback="ok", config_restored=True)
+        return _snapshot_ok({}, "开关已保存", field=field, value=stored)
 
     async def rename_provider(self):
         """只移动节点身份和已有归属证据；不接受地址、凭据或其他配置。"""

@@ -399,6 +399,7 @@ class RuntimeConfig:
     # 原素材与 ``inputs/`` 逐字节不变；关闭时六条零开销成立（见 compress 模块）。
     reference_compress: ReferenceCompressConfig = field(default_factory=ReferenceCompressConfig)
     max_companions: int = 2
+    debug_mode: bool = False
 
 
 @dataclass(slots=True)

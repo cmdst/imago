@@ -338,14 +338,24 @@ class ConfigTests(unittest.TestCase):
             load_config({"task_config": {"inject_reference_note": False}}).inject_reference_note,
             False,
         )
-        # task_config 由 7 键变 8 键：新增的正是这一键，其余键名一个没动
         self.assertEqual(
             set(schema["task_config"]["items"]),
             {
                 "generation_timeout", "llm_retry", "max_concurrent_tasks", "llm_caption",
-                "llm_caption_pregen", "at_trigger_user", "inject_reference_note",
+                "llm_caption_pregen", "at_trigger_user", "inject_reference_note", "debug_mode",
             },
         )
+
+    def test_debug_mode_defaults_off_without_migration(self):
+        from imago_fusion.core.models import RuntimeConfig
+
+        item = json.loads((ROOT / "_conf_schema.json").read_text("utf-8"))["task_config"]["items"]["debug_mode"]
+        self.assertEqual(item["type"], "bool")
+        self.assertIs(item["default"], False)
+        self.assertIs(RuntimeConfig(providers=()).debug_mode, False)
+        self.assertIs(load_config({"task_config": {"llm_caption": True}}).debug_mode, False)
+        self.assertIs(load_config({"task_config": {"debug_mode": True}}).debug_mode, True)
+        self.assertIs(load_config({"task_config": {"debug_mode": "false"}}).debug_mode, False)
 
 
 class SecurityTests(unittest.TestCase):

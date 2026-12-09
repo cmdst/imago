@@ -1,0 +1,186 @@
+'use strict';
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { test } = require('node:test');
+const { runInNewContext } = require('node:vm');
+
+const source = readFileSync(join(__dirname, '../pages/webui/app.js'), 'utf8');
+const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
+const json = value => JSON.parse(JSON.stringify(value));
+const double = payload => ({ ...payload, data: payload });
+const probe = (models, extra = {}) => double({ success: true, message: 'fixture', models, elapsed_ms: 17, ...extra });
+const receipt = (field, value) => double({ success: true, field, value, message: '开关已保存' });
+
+function boot(post) {
+  const calls = [], selectors = new Map();
+  function element() {
+    return {
+      dataset: {}, style: {}, value: '', textContent: '', listeners: {}, attributes: {}, children: new Map(),
+      classList: { toggle() {} },
+      setAttribute(name, value) { this.attributes[name] = value; },
+      addEventListener(name, callback) { this.listeners[name] = callback; },
+      querySelector(selector) { return this.children.get(selector); },
+      querySelectorAll() { return []; },
+      get innerHTML() { return this.markup ?? this.textContent.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'); },
+      set innerHTML(value) { this.markup = value; },
+    };
+  }
+  const el = selector => {
+    if (!selectors.has(selector)) selectors.set(selector, element());
+    return selectors.get(selector);
+  };
+  const window = { addEventListener() {}, AstrBotPluginPage: {
+    ready() { return new Promise(() => {}); },
+    apiPost(endpoint, data) { calls.push([endpoint, json(data)]); return post(endpoint, data); },
+  } };
+  const document = { querySelector: el, querySelectorAll: () => [], createElement: element, body: element(), addEventListener() {} };
+  runInNewContext(source, { window, document, URL, setTimeout() {}, clearTimeout() {} });
+  const ui = window.__imagoWebui;
+  const rows = ['alpha', 'beta'].map((id, index) => ({
+    id, api_type: 'openai_image', base_url: 'https://fixture.invalid/v1', api_keys_configured: true,
+    complete: true, enabled: true, enable_proxy: false, model: `before-${id}`, fallback_order: index,
+    primary: index === 0,
+  }));
+  ui.applySnapshot({ providers: rows, chat_providers: [], primary_provider_id: 'alpha', stored_primary_provider_id: 'alpha',
+    task: { debug_mode: false, limit: 10 },
+    catalog: { api_types: [
+      { value: 'openai_image', supports_model_probe: true },
+      { value: 'openai_chat', supports_model_probe: true },
+      { value: 'astrbot_native', supports_model_probe: false },
+    ], groups: [{ key: 'task_config', payload: 'task', fields: [
+      { key: 'debug_mode', type: 'bool', control: 'switch' }, { key: 'limit', type: 'int' },
+    ] }] },
+  });
+  function node(index) {
+    const row = el(`#provider-list [data-index="${index}"]`);
+    row.dataset.index = String(index);
+    return row;
+  }
+  function nodeField(index, field, props) {
+    const row = node(index);
+    const control = Object.assign(element(), { dataset: { field }, closest: () => row }, props);
+    row.children.set(`[data-field="${field}"]`, control);
+    return control;
+  }
+  function probeView(index = 0) {
+    const row = node(index);
+    const status = element(), elapsed = element(), candidates = element();
+    status.children.set('strong', element());
+    status.children.set('[data-probe-elapsed]', elapsed);
+    status.children.set('.probe-message', element());
+    row.children.set('[data-probe-status]', status);
+    row.children.set('[data-probe-candidates]', candidates);
+    return { row, status, elapsed, candidates };
+  }
+  function groupField(field, props) {
+    const card = Object.assign(element(), { dataset: { payload: 'task' } });
+    return Object.assign(element(), { dataset: { groupField: field }, closest: () => card }, props);
+  }
+  return { ui, calls, el, node, nodeField, probeView, groupField };
+}
+
+test('探测只携带约定字段；改主机/协议必须明确输入新 Key；草稿不冒用已存 ID', async () => {
+  const { ui, calls, node, nodeField, probeView } = boot(() => probe([]));
+  const item = ui.state.providers[0];
+  const { status } = probeView();
+  assert.deepEqual(json(ui.buildProbePayload(item)), { id: 'alpha', api_type: 'openai_image', base_url: 'https://fixture.invalid/v1', enable_proxy: false });
+  ui.syncProviderField(nodeField(0, 'base_url', { value: 'https://new.invalid/v1' }));
+  await ui.testProvider(node(0), item);
+  assert.equal(status.dataset.state, 'error');
+  assert.match(status.children.get('.probe-message').textContent, /重新填写 API Key/);
+  ui.syncProviderField(nodeField(0, 'api_keys', { value: '********\n  sample-new-key\n' }));
+  await ui.testProvider(node(0), item);
+  assert.deepEqual(calls[0], ['providers/test', { id: 'alpha', api_type: 'openai_image', base_url: 'https://new.invalid/v1', enable_proxy: false, api_keys: ['sample-new-key'] }]);
+  ui.syncProviderField(nodeField(0, 'base_url', { value: 'https://fixture.invalid/v2' }));
+  ui.syncProviderField(nodeField(0, 'api_keys', { value: '' }));
+  ui.syncProviderField(nodeField(0, 'api_type', { value: 'openai_chat' }));
+  await ui.testProvider(node(0), item);
+  assert.equal(calls.length, 1);
+  assert.equal(status.dataset.state, 'error');
+  const draft = ui.normalizeProvider({ ...item, id: 'new', isNew: true });
+  assert.equal(Object.hasOwn(ui.buildProbePayload(draft), 'id'), false);
+});
+
+test('探测去重、显式业务失败；A→B→A 不恢复第一代测试结果', async () => {
+  const first = deferred();
+  let request = 0;
+  const { ui, calls, nodeField, probeView } = boot(() => {
+    if (++request === 1) return first.promise;
+    if (request === 2) return probe(['fresh', 'fresh', '<model>']);
+    return probe([], { success: false, code: 'unsupported', message: 'fixture 不支持' });
+  });
+  const item = ui.state.providers[0];
+  const view = probeView();
+  const pending = ui.testProvider(view.row, item);
+  await ui.testProvider(view.row, item);
+  assert.equal(calls.length, 1);
+  assert.equal(view.status.dataset.state, 'pending');
+  for (const value of ['https://fixture.invalid/v2', 'https://fixture.invalid/v1']) {
+    ui.syncProviderField(nodeField(0, 'base_url', { value }));
+    assert.equal(view.status.dataset.state, 'idle');
+  }
+  await ui.testProvider(view.row, item);
+  assert.equal(view.status.dataset.state, 'success');
+  assert.equal(view.elapsed.textContent, '17 ms');
+  assert.match(view.candidates.innerHTML, /2 个模型/);
+  assert.match(view.candidates.innerHTML, /&lt;model&gt;/);
+  first.resolve(probe(['stale']));
+  await pending;
+  assert.doesNotMatch(view.candidates.innerHTML, /stale/);
+  await ui.testProvider(view.row, item);
+  assert.equal(view.status.dataset.state, 'unsupported');
+  assert.equal(view.candidates.innerHTML, '');
+});
+
+test('即时开关只写一项；保留地址、Key、其他节点和组草稿；按回执建立回滚基线', async () => {
+  const pending = deferred();
+  let count = 0;
+  const { ui, calls, el, nodeField, groupField } = boot((_, data) => {
+    if (++count === 1) return pending.promise;
+    if (count === 2) throw new Error('真实失败');
+    return receipt(data.field, data.value);
+  });
+  ui.syncProviderField(nodeField(0, 'base_url', { value: 'https://new.invalid/v2' }));
+  ui.syncProviderField(nodeField(0, 'api_keys', { value: 'sample-new-key' }));
+  ui.syncProviderField(nodeField(1, 'model', { value: 'unsaved-beta' }));
+  ui.syncGroupField(groupField('limit', { value: '42', type: 'number' }));
+  const control = nodeField(0, 'enabled', { checked: false, type: 'checkbox' });
+  const saving = ui.toggleProviderField(control);
+  assert.equal(control.attributes['aria-busy'], 'true');
+  assert.equal(el('[data-provider-save]').attributes['aria-disabled'], 'true');
+  control.checked = true;
+  await ui.toggleProviderField(control);
+  assert.deepEqual(calls, [['providers/toggle', { id: 'alpha', field: 'enabled', value: false }]]);
+  assert.equal(control.checked, false);
+  pending.resolve(receipt('enabled', false));
+  await saving;
+  assert.equal(ui.state.primary, 'beta');
+  assert.equal(ui.state.dirty, true);
+  control.checked = true;
+  await ui.toggleProviderField(control);
+  assert.equal(control.checked, false);
+  assert.equal(control.attributes['aria-checked'], 'false');
+  assert.equal(control.attributes['aria-busy'], 'false');
+  assert.equal(el('#notice').textContent, '真实失败');
+  const debug = groupField('debug_mode', { checked: true, type: 'checkbox' });
+  await ui.toggleGroupField(debug);
+  assert.deepEqual(calls.at(-1), ['providers/toggle', { group: 'task', field: 'debug_mode', value: true }]);
+  const body = json(ui.buildProviderPayload());
+  assert.equal(body.providers[0].base_url, 'https://new.invalid/v2');
+  assert.deepEqual(body.providers[0].api_keys, ['sample-new-key']);
+  assert.equal(body.providers[0].enabled, false);
+  assert.equal(body.providers[1].model, 'unsaved-beta');
+  assert.deepEqual(body.task, { debug_mode: true, limit: 42 });
+});
+
+test('草稿开关只改本地；仅即时开关成功不会标记整页未保存', async () => {
+  const { ui, calls, nodeField, groupField } = boot((_, data) => receipt(data.field, data.value));
+  await ui.toggleGroupField(groupField('debug_mode', { checked: true, type: 'checkbox' }));
+  assert.equal(ui.state.dirty, false);
+  ui.state.providers.push(ui.normalizeProvider({ id: 'draft', isNew: true, api_type: 'openai_image' }));
+  await ui.toggleProviderField(nodeField(2, 'enabled', { checked: false, type: 'checkbox' }));
+  assert.equal(ui.state.dirty, true);
+  assert.equal(ui.state.providers[2].enabled, false);
+  assert.equal(calls.length, 1);
+});

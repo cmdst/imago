@@ -8,6 +8,7 @@ import json
 import logging
 import socket
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -15,8 +16,10 @@ from types import SimpleNamespace
 from hypercorn.asyncio import serve
 from hypercorn.config import Config as ServerConfig
 from PIL import Image
-from quart import Quart, Response
+from quart import Quart, Response, jsonify
 from markupsafe import escape
+
+from dashboard_contract import load_dashboard_contract
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
@@ -40,13 +43,80 @@ from imago_fusion.services.quota_store import QuotaStore
 PREFIX = "/api/v1/plugins/extensions/imago_fusion/"
 
 
+def changed_paths(baseline, current, prefix=()):
+    """Return config paths only, so no config values OR credentials reach the runner."""
+    if isinstance(baseline, dict) and isinstance(current, dict):
+        shared = baseline.keys() & current.keys()
+        for key in baseline.keys() ^ current.keys():
+            yield (*prefix, key)
+        for key in shared:
+            yield from changed_paths(baseline[key], current[key], (*prefix, key))
+    elif isinstance(baseline, list) and isinstance(current, list) and len(baseline) == len(current):
+        for index, (old, new) in enumerate(zip(baseline, current)):
+            yield from changed_paths(old, new, (*prefix, str(index)))
+    elif type(baseline) is not type(current) or baseline != current:
+        yield prefix
+
+
 class FixtureConfig(dict):
-    def __init__(self, path, values):
+    def __init__(self, path, values, *, fail_once=False):
         super().__init__(values)
         self.path = path
+        self.writes = 0
+        self.fail_once = fail_once
+        self._write()
+
+    def _write(self):
+        self.path.write_text(json.dumps(self), encoding="utf-8")
 
     def save_config(self):
-        self.path.write_text(json.dumps(self), encoding="utf-8")
+        self._write()
+        self.writes += 1
+        if self.fail_once:
+            self.fail_once = False
+            raise OSError("fixture failure after first disk write")
+
+
+class FakeProbeUpstream:
+    def __init__(self, scenario):
+        self.scenario = scenario
+        self.resolves = 0
+        self.requests = 0
+        self.valid_requests = 0
+
+    async def resolve(self, url, *, block_private):
+        # This substitution never performs DNS; production policy remains in node_probe.
+        self.resolves += 1
+        return url, None
+
+    def session(self, **_options):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        pass
+
+    def get(self, url, *, headers, allow_redirects, **options):
+        self.requests += 1
+        valid = (
+            url == "https://fixture.invalid/v1/models" and not allow_redirects and not options
+            and headers.get("Authorization") == "Bearer synthetic-fixture-only"
+        )
+        self.valid_requests += int(valid)
+        return self._respond(valid)
+
+    @staticmethod
+    async def _body(_size):
+        yield json.dumps({"data": [{"id": name} for name in (
+            "aurora-v1", "aurora-v2", "nebula-v1", "aurora-v2",
+        )]}).encode()
+
+    @asynccontextmanager
+    async def _respond(self, valid):
+        status = 200 if valid and self.scenario != "probe-rejected" else 401
+        yield SimpleNamespace(status=status, content_length=None, content=SimpleNamespace(iter_chunked=self._body))
 
 
 class ProviderFixture:
@@ -71,11 +141,12 @@ class FixturePlugin:
         self.quota_store = QuotaStore(root, today_provider=lambda: "2026-01-01")
         self.bindings = CredentialBindings(root)
         self.scenario = scenario
+        self.upstream = FakeProbeUpstream(scenario)
         self.context = SimpleNamespace(get_all_providers=self.get_all_providers)
         providers = [
             {"id": "fixture-node", "api_type": "astrbot_native", "astrbot_provider_id": "fixture-provider"}
         ] if scenario != "empty" else []
-        if scenario == "writes":
+        if scenario in {"writes", "probe", "probe-rejected", "toggle", "toggle-fail"}:
             host = "https://fixture.invalid/v1"
             keys = ["synthetic-fixture-only"]
             providers.append({"id": "fixture-http", "api_type": "openai_image", "base_url": host, "api_keys": keys})
@@ -95,7 +166,33 @@ class FixturePlugin:
                 outputs=[{"file": name, "size": len(image)}],
                 image_delivery={"attempted": True, "success": True},
             )
-        self.raw_config = FixtureConfig(root / "config.json", {"providers": providers})
+        config = {"providers": providers}
+        if scenario in {"toggle", "toggle-fail"}:
+            providers[0].update(enabled=True, stream=False)
+            providers[1].update(enabled=True, enable_proxy=False, model="saved-http-model")
+            config["task_config"] = {"debug_mode": False, "max_concurrent_tasks": 3}
+            config["reference_compress_config"] = {"enable": True, "max_edge": 1536}
+        self.raw_config = FixtureConfig(root / "config.json", config, fail_once=scenario == "toggle-fail")
+        self.initial_config = json.loads(self.raw_config.path.read_bytes())
+        self.initial_bindings = self._binding_bytes()
+
+    def _binding_bytes(self):
+        # Equality stays local; no binding metadata is sent to Chromium.
+        path = self.bindings.path
+        return path.read_bytes() if path.is_file() else None
+
+    def observations(self):
+        raw = self.raw_config
+        disk = json.loads(raw.path.read_bytes())
+        return {
+            "changedConfigPaths": sorted("/".join(path) for path in changed_paths(self.initial_config, disk)),
+            "diskMatchesMemory": disk == raw,
+            "bindingsChanged": self.initial_bindings != self._binding_bytes(),
+            "writes": raw.writes,
+            "probeResolves": self.upstream.resolves,
+            "probeRequests": self.upstream.requests,
+            "validProbeRequests": self.upstream.valid_requests,
+        }
 
     def get_all_providers(self):
         if self.scenario == "error":
@@ -118,14 +215,16 @@ class FixturePlugin:
         return item["summary"]
 
 
-def create_app(plugin, sdk):
-    api = PageAPI(plugin)
+def create_app(plugin, sdk, dashboard):
+    api = PageAPI(plugin, probe_session_factory=plugin.upstream.session, probe_resolver=plugin.upstream.resolve)
     app = Quart(__name__)
     app.logger.disabled = True
     for route, method, handler in (
         ("providers", "GET", api.providers),
         ("providers/save", "POST", api.save_providers),
         ("providers/rename", "POST", api.rename_provider),
+        ("providers/test", "POST", api.test_provider),
+        ("providers/toggle", "POST", api.toggle_setting),
         ("quotas", "GET", api.quotas),
         ("quotas/save", "POST", api.save_quotas),
         ("personas", "GET", api.personas),
@@ -142,29 +241,37 @@ def create_app(plugin, sdk):
     ):
         app.add_url_rule(PREFIX + route, route, handler, methods=[method])
 
+    @app.get("/fixture-observations")
+    async def observations():
+        return jsonify(plugin.observations())
+
     @app.get("/")
     async def parent_page():
         title = escape(json.loads((WEBUI / "_page.json").read_text(encoding="utf-8"))["title"])
         return Response(
             '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             '<style>html,body{margin:0;height:100%}iframe{display:block;border:0;width:100%;height:100%}</style>'
-            f'<iframe title="{title}" referrerpolicy="no-referrer" sandbox="allow-scripts allow-forms allow-downloads"></iframe>'
-            '<script src="/host.js"></script>',
+            f'<iframe title="{title}" referrerpolicy="{escape(dashboard.referrer_policy)}" '
+            f'sandbox="{escape(dashboard.sandbox)}"></iframe><script src="/host.js"></script>',
             content_type="text/html; charset=utf-8",
         )
 
     @app.get("/host.js")
     async def parent_bridge():
-        return Response((HERE / "host.js").read_bytes(), content_type="text/javascript; charset=utf-8")
+        host = (HERE / "host.js").read_text(encoding="utf-8")
+        script = host.replace("// @fixture:dashboard-contract", dashboard.script, 1)
+        return Response(script, content_type="text/javascript; charset=utf-8")
 
-    @app.get("/sdk.js")
+    @app.get("/api/plugin/page/bridge-sdk.js")
     async def child_bridge():
         return Response(sdk, content_type="text/javascript; charset=utf-8")
 
     @app.get("/pages/index.html")
     async def child_page():
         html = (WEBUI / "index.html").read_text(encoding="utf-8")
-        html = html.replace("</head>", '<script src="/sdk.js"></script></head>', 1)
+        sdk_url = "/api/plugin/page/bridge-sdk.js"
+        if sdk_url not in html:
+            html = html.replace("</body>", f'<script src="{sdk_url}"></script></body>', 1)
         return Response(html, content_type="text/html; charset=utf-8")
 
     @app.get("/pages/<name>")
@@ -178,11 +285,13 @@ def create_app(plugin, sdk):
 
 
 def run():
-    sdk = Path(sys.argv[1]).read_bytes()
+    sdk_path, scenario, dashboard_path = sys.argv[1:4]
+    sdk = Path(sdk_path).read_bytes()
+    dashboard = load_dashboard_contract(Path(dashboard_path))
     with TemporaryDirectory(prefix="imago-browser-data-") as temporary, socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
-        app = create_app(FixturePlugin(Path(temporary), sys.argv[2]), sdk)
+        app = create_app(FixturePlugin(Path(temporary), scenario), sdk, dashboard)
         config = ServerConfig()
         # Inherit the already bound ephemeral listener, avoiding a port-selection race.
         config.bind = [f"fd://{listener.fileno()}"]

@@ -11,7 +11,7 @@
   <main class="shell">
     <header>
       <div><p class="eyebrow">IMAGO·FUSION</p><h1>素材、任务、节点与额度管理</h1></div>
-      <div class="top-actions"><p id="notice" role="status"></p><button id="save-config" disabled>保存配置</button></div>
+      <div class="top-actions"><p id="notice" role="status" tabindex="-1"></p><button id="save-config" type="button" disabled>保存配置</button></div>
     </header>
     <nav class="tabs" aria-label="管理分类">
       <button class="tab active" data-tab="personas" aria-current="true">人设审阅</button>
@@ -56,20 +56,24 @@
 
     <section id="tab-providers" class="panel">
       <div class="provider-management">
-        <div class="provider-intro">
-          <div>
-            <p class="eyebrow">节点管理</p>
-            <h2>渠道、顺序与参考图策略</h2>
-            <p>点击节点左侧图标设置主节点（⭐）；停用节点不参与调用，配置会保留。主节点失效时，自动按回退顺序选择第一个启用且完整的节点。</p>
-            <p class="hint">接口类型只翻译显示名（OpenAI 图像 / OpenAI 对话 / Gemini 官方 / 百炼多模态 / 自定义 JSON / AstrBot 原生 / xAI 图像），保存的仍是稳定的英文协议 ID。切换接口时，地址框只会回填「空地址」或「没手改过的上一协议默认值」；手填地址、出站代理与原生服务一律保持不动。把地址改到另一个主机时，已保存的 Key 不会跟着发过去：页面要求重填，服务端也会整单拒绝。节点级自定义参数（custom_params）已在 v1.4.3 退役——本页没有原文框，也不再写回配置。</p>
+        <div id="provider-editor">
+          <div class="provider-intro">
+            <div>
+              <h2>渠道、顺序与参考图策略</h2>
+              <p>主节点失效时，平台按回退顺序选择启用且配置完整的节点。已保存的节点开关立即生效；地址、模型与新建节点需保存配置。</p>
+            </div>
+            <button id="add-provider" type="button" disabled>新建节点</button>
           </div>
-          <button id="add-provider" type="button" disabled>新建节点</button>
+          <p id="provider-load-status" role="alert"></p>
+          <div id="provider-summary" class="provider-summary" role="status"></div>
+          <div id="provider-warnings" class="provider-warnings" aria-live="polite"></div>
+          <div id="provider-list" class="provider-list"><p class="empty">正在读取节点……</p></div>
+          <div id="config-groups" class="config-groups"></div>
         </div>
-        <p id="provider-load-status" role="alert"></p>
-        <div id="provider-summary" class="provider-summary" role="status"></div>
-        <div id="provider-warnings" class="provider-warnings" aria-live="polite"></div>
-        <div id="provider-list" class="provider-list"><p class="empty">正在读取节点……</p></div>
-        <div id="config-groups" class="config-groups"></div>
+        <footer class="provider-footer">
+          <p id="provider-save-state" tabindex="-1">没有待保存的配置更改。</p>
+          <button type="button" data-provider-save disabled>保存配置</button>
+        </footer>
       </div>
     </section>
 
@@ -88,6 +92,7 @@
       </div>
     </section>
   </main>
+  <p id="provider-toast" class="provider-toast" aria-hidden="true" hidden></p>
   <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
     <h2 id="confirm-title">确认操作</h2>
     <p id="confirm-message"></p>

@@ -1,12 +1,15 @@
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
-const { existsSync } = require('node:fs');
+const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
-const { join } = require('node:path');
+const { dirname, join } = require('node:path');
 const { createInterface } = require('node:readline');
 
 const use = (name, fallback) => process.env[name] || (existsSync(fallback) ? fallback : undefined);
 const sdk = process.env.ASTRBOT_PAGE_SDK;
+const dashboardFrame = process.env.ASTRBOT_PLUGIN_VIEW_FRAME || (sdk && join(
+  dirname(sdk), '../../dashboard/src/components/plugins/PluginViewFrame.vue',
+));
 const python = process.env.IMAGO_BROWSER_PYTHON || 'python3';
 const chromiumPath = use('IMAGO_BROWSER_CHROMIUM', join(homedir(), '.cache/ms-playwright/chromium-1228/chrome-linux64/chrome'));
 const pwPath = use('IMAGO_BROWSER_PLAYWRIGHT', '/opt/pw-mcp/node_modules/playwright-core') || 'playwright-core';
@@ -23,8 +26,13 @@ async function check(label, action) {
 }
 
 async function fixture(scenario, options, test, respond = () => undefined) {
-  const env = { PATH: process.env.PATH, LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1' };
-  const server = spawn(python, ['-B', join(__dirname, 'loopback.py'), sdk, scenario], {env, stdio: ['ignore', 'pipe', 'ignore']});
+  const env = {
+    PATH: process.env.PATH, LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1',
+    HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, ASTRBOT_ROOT: process.env.ASTRBOT_ROOT,
+  };
+  const server = spawn(python, ['-B', join(__dirname, 'loopback.py'), sdk, scenario, dashboardFrame], {
+    env, stdio: ['ignore', 'pipe', 'ignore'],
+  });
   const exit = new Promise(resolve => {
     server.once('exit', resolve);
     server.once('error', resolve);
@@ -56,17 +64,23 @@ async function fixture(scenario, options, test, respond = () => undefined) {
     let dialogs = 0;
     page.on('pageerror', () => errors++);
     page.on('dialog', dialog => { dialogs++; void dialog.dismiss(); });
-    await page.goto(url, {waitUntil: 'domcontentloaded', timeout: 10000});
+    const [, sdkResponse] = await Promise.all([
+      page.goto(url, {waitUntil: 'domcontentloaded', timeout: 10000}),
+      page.waitForResponse(response => response.url() === `${url}api/plugin/page/bridge-sdk.js`, {timeout: 5000}),
+    ]);
+    verify(sdkResponse.ok() && (await sdkResponse.body()).equals(readFileSync(sdk)), 'iframe-uses-unmodified-sdk-bytes');
     verify(await page.locator('iframe').getAttribute('sandbox') === 'allow-scripts allow-forms allow-downloads', 'host-sandbox');
+    verify(await page.locator('iframe').getAttribute('referrerpolicy') === 'no-referrer', 'host-referrer-policy');
     verify(await page.locator('iframe').getAttribute('title') === 'IMAGO·FUSION 管理台', 'host-frame-title');
     await check('opaque-frame-handshake', () => page.waitForFunction(() => window.fixtureOpaque?.(), null, {timeout: 5000}));
     const frame = page.frameLocator('iframe');
     const el = selector => frame.locator(selector);
+    const observations = () => page.evaluate(async () => (await fetch('/fixture-observations')).json());
     const count = (method, endpoint, status = 200) => page.evaluate(([m, e, s]) => window.fixtureCount(m, e, s), [method, endpoint, status]);
     const waitCount = (method, endpoint, status = 200, minimum = 1) => page.waitForFunction(
       ([m, e, s, n]) => window.fixtureCount(m, e, s) >= n, [method, endpoint, status, minimum], {timeout: 5000},
     );
-    await test({page, el, count, waitCount});
+    await test({page, el, observations, count, waitCount});
     verify(errors === 0 && dialogs === 0);
   } finally {
     try {
@@ -233,6 +247,210 @@ async function providersWrite(ui) {
   await el('#save-config').click();
   await notice(ui, '目标主机已变更');
   verify(await count('POST', 'providers/save', 0) === priorSaves, 'recreated-node-host-change-is-blocked');
+}
+
+async function configObservation(ui, paths, writes, label) {
+  const result = await ui.observations();
+  verify(result.diskMatchesMemory && !result.bindingsChanged, `${label}-memory-and-bindings`);
+  verify(result.writes === writes &&
+    JSON.stringify(result.changedConfigPaths) === JSON.stringify([...paths].sort()), `${label}-persisted-fields`);
+  return result;
+}
+
+const providerField = (row, field) => row.locator(`[data-field="${field}"]`);
+const groupField = (ui, group, field) => ui.el(`[data-payload="${group}"] [data-group-field="${field}"]`);
+const probeStatus = (row, state) => row.locator(`[data-probe-status][data-state="${state}"]`);
+const providerSave = ui => ui.el('[data-provider-save]');
+const equalInput = async (input, expected, label) => verify(await input.inputValue() === expected, label);
+const saveButtonSettled = ui => ui.el('[data-provider-save]:disabled').waitFor();
+
+async function openProviders(ui, id, touch = false) {
+  const activate = locator => touch ? locator.tap() : locator.click();
+  await activate(tab(ui, 'providers'));
+  const row = node(ui, id);
+  await row.waitFor();
+  await activate(row.locator('[data-expand]'));
+  return row;
+}
+
+async function modelProbe(ui, width, touch) {
+  const activate = locator => touch ? locator.tap() : locator.click();
+  const row = await openProviders(ui, 'fixture-http', touch);
+  const probe = row.locator('[data-provider-test]');
+  await activate(probe);
+  await check('probe-success', () => probeStatus(row, 'success').waitFor());
+  await ui.waitCount('POST', 'providers/test');
+  const initial = await configObservation(ui, [], 0, 'probe-is-read-only');
+  verify(initial.probeResolves === 1 && initial.probeRequests === 1 && initial.validProbeRequests === 1,
+    'one-model-list-get-with-saved-key');
+  verify(/^\d+ ms$/.test(await row.locator('[data-probe-elapsed]').textContent()), 'probe-elapsed');
+  verify(await row.locator('[data-probe-model]').count() === 3, 'model-list-deduplicated');
+  verify(await row.evaluate((_, expected) => (
+    innerWidth === expected.width &&
+    (navigator.maxTouchPoints > 0) === expected.touch &&
+    document.documentElement.scrollWidth <= innerWidth
+  ), {width, touch}), 'probe-viewport-no-horizontal-overflow');
+  verify(await providerSave(ui).isDisabled(), 'probe-does-not-dirty-form');
+
+  const filter = row.locator('[data-probe-filter]');
+  await filter.fill('nothing-matching');
+  verify(await row.locator('[data-probe-model]').count() === 0, 'probe-filter-no-match');
+  await filter.fill('AURORA');
+  verify(await row.locator('[data-probe-model]').count() === 2, 'probe-search-filters-case-insensitively');
+  verify(await filter.evaluate(input => input === document.activeElement), 'probe-filter-stable-focus');
+  await activate(row.locator('[data-probe-use="aurora-v2"]'));
+  await activate(row.locator('[data-probe-add="aurora-v1"]'));
+  await equalInput(providerField(row, 'model'), 'aurora-v2', 'probe-selects-primary-model');
+  await equalInput(providerField(row, 'available_models'), 'aurora-v1', 'probe-appends-fallback-model');
+  verify(await row.locator('[data-probe-add="aurora-v1"]').getAttribute('aria-disabled') === 'true',
+    'probe-prevents-duplicate-fallback');
+  verify(await ui.count('POST', 'providers/save', 0) === 0 && await ui.count('POST', 'providers/toggle', 0) === 0,
+    'model-picks-are-drafts');
+  await configObservation(ui, [], 0, 'draft-models');
+
+  verify(await providerSave(ui).evaluate(button => Boolean(
+    document.querySelector('#config-groups').compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING,
+  )), 'bottom-save-follows-config-groups');
+  await activate(providerSave(ui));
+  await ui.waitCount('POST', 'providers/save');
+  await notice(ui, '节点配置已保存');
+  await saveButtonSettled(ui);
+  await ui.page.reload({waitUntil: 'domcontentloaded'});
+  const saved = await openProviders(ui, 'fixture-http', touch);
+  await equalInput(providerField(saved, 'model'), 'aurora-v2', 'saved-primary-model-after-reload');
+  await equalInput(providerField(saved, 'available_models'), 'aurora-v1', 'saved-fallback-model-after-reload');
+}
+
+async function probeFailure(ui) {
+  const row = await openProviders(ui, 'fixture-http');
+  await row.locator('[data-provider-test]').click();
+  await check('auth-failure-inline', () => has(probeStatus(row, 'error'), '上游拒绝鉴权'));
+  await ui.waitCount('POST', 'providers/test');
+  verify(await row.locator('[data-probe-model]').count() === 0, 'failed-probe-has-no-candidates');
+  const result = await configObservation(ui, [], 0, 'failed-probe');
+  verify(result.probeResolves === 1 && result.probeRequests === 1 && result.validProbeRequests === 1,
+    'failed-probe-no-retry');
+}
+
+async function probeUnsupportedAndChangedOrigin(ui) {
+  const native = await openProviders(ui, 'fixture-node');
+  await native.locator('[data-provider-test]').click();
+  await check('unsupported-inline', () => has(probeStatus(native, 'unsupported'), '手动填写模型'));
+  const afterUnsupported = await configObservation(ui, [], 0, 'unsupported-probe');
+  verify(await ui.count('POST', 'providers/test') === 1 && afterUnsupported.probeResolves === 0 &&
+    afterUnsupported.probeRequests === 0, 'unsupported-reaches-page-api-only');
+
+  const row = node(ui, 'fixture-http');
+  await expand(row);
+  const changedOrigin = 'https://changed.invalid/v1';
+  await providerField(row, 'base_url').fill(changedOrigin);
+  await equalInput(providerField(row, 'api_keys'), '', 'stored-key-never-refilled');
+  await row.locator('[data-provider-test]').click();
+  await check('changed-origin-inline', () => has(probeStatus(row, 'error'), '请重新填写 API Key'));
+  verify(await ui.count('POST', 'providers/test', 0) === 1, 'changed-origin-ui-never-posts');
+  // Also exercise defense in depth by invoking the immutable SDK directly from
+  // this same opaque iframe; hit PageAPI without the UI preflight.
+  const refused = await row.evaluate(async (_, baseUrl) => {
+    const result = await window.AstrBotPluginPage.apiPost('providers/test', {
+      id: 'fixture-http', api_type: 'openai_image', base_url: baseUrl, enable_proxy: false,
+    });
+    return result.success === false && result.code === 'cross_host_requires_keys' && result.models.length === 0;
+  }, changedOrigin);
+  verify(refused, 'real-page-api-refuses-cross-origin-saved-key');
+  verify(await ui.count('POST', 'providers/test') === 2, 'direct-sdk-request-reaches-page-api');
+  const result = await configObservation(ui, [], 0, 'blocked-probes');
+  verify(result.probeResolves === 0 && result.probeRequests === 0, 'blocked-probes-never-leave-backend');
+}
+
+async function toggle(ui, control, value, requestIndex, paths) {
+  const focus = await control.elementHandle();
+  try {
+    verify(await control.isChecked() !== value, 'switch-changes-actual-value');
+    await control.click();
+    await ui.waitCount('POST', 'providers/toggle', 200, requestIndex);
+    await notice(ui, '开关已保存');
+    await control.locator(':scope[aria-busy="false"]').waitFor();
+    verify(await control.isChecked() === value, 'switch-reflects-persisted-value');
+    verify(await focus.evaluate(input => input.isConnected && input === document.activeElement), 'switch-retains-focus');
+    verify(await ui.count('POST', 'providers/toggle', 0) === requestIndex, 'one-toggle-post-per-change');
+    verify(await ui.count('POST', 'providers/save', 0) === 0, 'switch-never-posts-form-save');
+    await configObservation(ui, paths, requestIndex, 'switch-only-updates-requested-field');
+  } finally {
+    await focus.dispose();
+  }
+}
+
+async function immediateToggles(ui) {
+  const native = await openProviders(ui, 'fixture-node');
+  const http = node(ui, 'fixture-http');
+  await expand(http);
+  const model = providerField(http, 'model');
+  const compressSize = groupField(ui, 'reference_compress', 'max_edge');
+  const debug = groupField(ui, 'task', 'debug_mode');
+  const paths = [];
+  // Unrelated unsaved controls must not hitchhike on any of the immediate writes.
+  await model.fill('draft-http-model');
+  await compressSize.fill('2048');
+  await configObservation(ui, [], 0, 'draft-fields');
+  await toggle(ui, providerField(native, 'enabled'), false, 1, paths.concat('providers/0/enabled'));
+  paths.push('providers/0/enabled');
+  await toggle(ui, providerField(native, 'stream'), true, 2, paths.concat('providers/0/stream'));
+  paths.push('providers/0/stream');
+  await toggle(ui, providerField(http, 'enable_proxy'), true, 3, paths.concat('providers/1/enable_proxy'));
+  paths.push('providers/1/enable_proxy');
+  await toggle(ui, groupField(ui, 'reference_compress', 'enable'), false, 4, paths.concat('reference_compress_config/enable'));
+  paths.push('reference_compress_config/enable');
+  await toggle(ui, debug, true, 5, paths.concat('task_config/debug_mode'));
+  await equalInput(model, 'draft-http-model', 'provider-draft-survives-toggles');
+  await equalInput(compressSize, '2048', 'config-group-draft-survives-toggles');
+  verify(await providerSave(ui).isEnabled(), 'toggle-does-not-clear-form-dirty');
+
+  await ui.page.reload({waitUntil: 'domcontentloaded'});
+  const reloaded = await openProviders(ui, 'fixture-node');
+  await expand(http);
+  verify(!(await providerField(reloaded, 'enabled').isChecked()) && await providerField(reloaded, 'stream').isChecked() &&
+    await providerField(http, 'enable_proxy').isChecked() && await debug.isChecked() &&
+    !(await groupField(ui, 'reference_compress', 'enable').isChecked()), 'five-switch-states-survive-reload');
+  await equalInput(model, 'saved-http-model', 'provider-draft-never-persisted');
+  await equalInput(compressSize, '1536', 'group-draft-never-persisted');
+  verify(await providerSave(ui).isDisabled(), 'no-dirty-form-on-reload');
+
+  await ui.el('#add-provider').click();
+  const fresh = ui.el('.provider-node').filter({has: ui.el('[data-field="id"]:not([readonly])')});
+  await providerField(fresh, 'id').fill('fixture-local-draft');
+  const enabled = providerField(fresh, 'enabled');
+  await enabled.setChecked(!(await enabled.isChecked()));
+  const proxy = providerField(fresh, 'enable_proxy');
+  await proxy.setChecked(!(await proxy.isChecked()));
+  verify(await ui.count('POST', 'providers/toggle', 0) === 0 && await ui.count('POST', 'providers/save', 0) === 0,
+    'new-node-switches-are-draft-only');
+  await configObservation(ui, paths.concat('task_config/debug_mode'), 5, 'new-node-no-backend-write');
+}
+
+async function toggleRollback(ui) {
+  const row = await openProviders(ui, 'fixture-http');
+  const model = providerField(row, 'model');
+  const proxy = providerField(row, 'enable_proxy');
+  await model.fill('draft-after-failure');
+  verify(!(await proxy.isChecked()), 'rollback-starts-off');
+  await proxy.click();
+  await ui.waitCount('POST', 'providers/toggle', 500);
+  await notice(ui, '已恢复原状态');
+  await proxy.locator(':scope[aria-busy="false"]').waitFor();
+  verify(!(await proxy.isChecked()) && await proxy.getAttribute('aria-checked') === 'false', 'switch-ui-rolled-back');
+  await equalInput(model, 'draft-after-failure', 'failed-toggle-keeps-draft');
+  verify(await providerSave(ui).isEnabled(), 'failed-toggle-keeps-form-dirty');
+  await configObservation(ui, [], 2, 'toggle-failure-disk-rollback');
+  const focus = await proxy.elementHandle();
+  try {
+    verify(await focus.evaluate(input => input === document.activeElement), 'rollback-keeps-switch-focus');
+  } finally {
+    await focus.dispose();
+  }
+  await ui.page.reload({waitUntil: 'domcontentloaded'});
+  const saved = await openProviders(ui, 'fixture-http');
+  verify(!(await providerField(saved, 'enable_proxy').isChecked()), 'failed-switch-remains-off-after-reload');
+  await equalInput(providerField(saved, 'model'), 'saved-http-model', 'rollback-draft-not-persisted');
 }
 
 async function confirm(ui, button, text, choice, method, endpoint, before = 0) {
@@ -409,6 +627,12 @@ async function responsive(ui, touch) {
   verify(await el('[data-fallback-vision]').inputValue() === 'fixture-aux', 'vision-reverse-sync');
 }
 
+const desktop = {viewport: {width: 1280, height: 900}};
+const android = width => ({
+  viewport: {width, height: 873}, deviceScaleFactor: 2.75, isMobile: true, hasTouch: true,
+  userAgent: 'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36',
+});
+
 const cases = {
   'providers-get': ['normal', {}, providersGet],
   'providers-empty': ['empty', {}, providersEmpty],
@@ -428,16 +652,21 @@ const cases = {
   'providers-writes': ['writes', {}, providersWrite],
   confirmations: ['confirmations', {}, confirmations],
   'personas-and-media': ['media', {}, personasAndMedia],
-  'desktop-controls': ['normal', {viewport: {width: 1280, height: 900}}, ui => responsive(ui, false)],
-  'android-touch-controls': ['normal', {
-    viewport: {width: 393, height: 873}, deviceScaleFactor: 2.75, isMobile: true, hasTouch: true,
-    userAgent: 'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36',
-  }, ui => responsive(ui, true)],
+  'desktop-controls': ['normal', desktop, ui => responsive(ui, false)],
+  'android-touch-controls': ['normal', android(393), ui => responsive(ui, true)],
+  'providers-probe-desktop': ['probe', desktop, ui => modelProbe(ui, 1280, false)],
+  'providers-probe-touch-360': ['probe', android(360), ui => modelProbe(ui, 360, true)],
+  'providers-probe-touch-393': ['probe', android(393), ui => modelProbe(ui, 393, true)],
+  'providers-probe-auth-failure': ['probe-rejected', desktop, probeFailure],
+  'providers-probe-unsupported-and-cross-origin': ['probe', desktop, probeUnsupportedAndChangedOrigin],
+  'providers-immediate-toggles-and-drafts': ['toggle', desktop, immediateToggles],
+  'providers-toggle-rollback': ['toggle-fail', desktop, toggleRollback],
 };
 
 async function run() {
   const requested = process.argv.slice(2);
-  if (!sdk || requested.some(name => !Object.hasOwn(cases, name))) {
+  if (!sdk || !existsSync(sdk) || !dashboardFrame || !existsSync(dashboardFrame) ||
+      requested.some(name => !Object.hasOwn(cases, name))) {
     console.error('FAIL fixture-configuration');
     process.exitCode = 1;
     return;

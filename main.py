@@ -39,7 +39,7 @@ from .core.config import (
 from .core.dedup import DEDUPE_WINDOW_SECONDS, is_duplicate_request, request_fingerprint
 from .core.errors import (
     CharacterSelectionError, ConfigurationError, DuplicateRequest, NoAvailableNodes, QuotaError, SummaryError,
-    credential_failure_text, safe_creation_error_message,
+    credential_failure_text, failure_notice, public_node_id, safe_creation_error_message,
 )
 from .core.models import (
     DrawTask,
@@ -52,8 +52,10 @@ from .core.models import (
 from .core import compress as reference_compress
 from .core import diagnostics as attempt_diagnostics
 from .core import echo as echo_guard
+from .core import failure_reply
 from .core.images import caption_media
 from .core.network import fetch_reference, materialize_result
+from .core.prompt_snapshot import configured_secrets, redact_snapshot_text
 from .core.persona_lookup import companion_capacity, match_personas, split_photo_target, suggest_personas
 from .core.persona_resolve import persona_prompt, resolve_persona, runner_persona_id
 from .core.references import ReferencePlanner, quoted_reply_missing_images
@@ -115,7 +117,7 @@ def _persona_image_mime(filename: str) -> str:
     return {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}.get(Path(filename).suffix.lower(), "image/png")
 
 
-@register("imago_fusion", "Wolfycz", "IMAGO·FUSION：映相骨架 + AstrBot 原生 Provider（反代网页端）绘图", "1.5.2")
+@register("imago_fusion", "Wolfycz", "IMAGO·FUSION：映相骨架 + AstrBot 原生 Provider（反代网页端）绘图", "1.5.3")
 class ImagoFusion(Star):
     _STAGE_LABELS = {
         TaskStage.QUEUED: "排队中",
@@ -243,6 +245,7 @@ class ImagoFusion(Star):
             captioner=self._fallback_caption,
             info=self._scheduler_info,
             bindings=self.bindings,
+            prompt_log=self._scheduler_prompt_log,
         )
         api = PageAPI(self)
         for route, handler, methods, desc in (
@@ -261,6 +264,8 @@ class ImagoFusion(Star):
             ("/imago_fusion/providers", api.providers, ["GET"], "获取图片节点与当前主节点"),
             ("/imago_fusion/providers/primary", api.set_primary_provider, ["POST"], "设置主图片生成节点"),
             ("/imago_fusion/providers/save", api.save_providers, ["POST"], "保存图片节点配置"),
+            ("/imago_fusion/providers/test", api.test_provider, ["POST"], "测试节点并拉取模型"),
+            ("/imago_fusion/providers/toggle", api.toggle_setting, ["POST"], "即时保存配置开关"),
             ("/imago_fusion/quotas", api.quotas, ["GET"], "获取绘图额度列表"),
             ("/imago_fusion/quotas/save", api.save_quotas, ["POST"], "保存绘图额度列表"),
         ):
@@ -343,6 +348,10 @@ class ImagoFusion(Star):
             *safe_args,
         )
 
+    def _scheduler_prompt_log(self, task, snapshot: str) -> None:
+        # 调度器在出站边界完成逐字段脱敏；这里不截断或重写快照。
+        logger.info("%s %s", self._log_prefix(task.runtime.get("source_event")), snapshot)
+
     def _enhance_warning(self, message, *args):
         # 增强相关的 WARNING：只允许常量与错误码，绝不放 key / token / URL / 代理地址。
         logger.warning("[ImagoFusion] " + message, *args)
@@ -373,7 +382,16 @@ class ImagoFusion(Star):
         # ``TypeError``，否则真实失败原因会被「上报失败」吞掉，``attempt_errors``
         # 永远为空（终态日志 ``attempts=-``），多节点 fallback 也会被整段跳过。
         event = task.runtime.get("source_event") if task is not None else None
-        logger.warning("%s 模型失败 type=%s node=%s model=%s status=%s detail=%s", self._log_prefix(event), type(exc).__name__, provider.id, provider.model, getattr(exc, "status", None), redact(str(exc)))
+        secrets = configured_secrets(load_config(self.raw_config))
+        status = getattr(exc, "status", None)
+        node = safe_label(redact_snapshot_text(provider.id, secrets))
+        logger.warning(
+            "%s 模型失败 type=%s node=%s model=%s status=%s detail=%s",
+            self._log_prefix(event), type(exc).__name__, node,
+            safe_label(redact_snapshot_text(provider.model, secrets)),
+            status if type(status) is int else None,
+            failure_notice(exc, node, debug=True),
+        )
 
     def _decorate_error(self, message, exc):
         logger.error("[ImagoFusion] %s: %s", message, redact(str(exc)))
@@ -382,6 +400,9 @@ class ImagoFusion(Star):
     def _safe_creation_error(exc: Exception) -> str:
         """只向用户和主 LLM 返回任务创建阶段的可公开原因（逻辑在 core/errors.py）。"""
         return safe_creation_error_message(exc)
+
+    def _immersive_failure(self, identity: RouteIdentity) -> bool:
+        return identity.is_group and not load_config(self.raw_config).debug_mode
 
     def _log_creation_failure(self, event, exc: Exception) -> None:
         logger.warning("%s 创建绘图任务失败 type=%s", self._log_prefix(event), type(exc).__name__)
@@ -1445,14 +1466,6 @@ class ImagoFusion(Star):
         self._apply_reference_compression(task, cfg)
         # 显式参考图的关系声明改在 scheduler._request_for_attempt 按本节点实际
         # 采样数量追加（reference_image_limit 采样后数量才准确，避免虚高）。
-        self._debug(
-            "%s task=%s 最终生成请求 kind=%s prompt=%s params=%s",
-            self._log_prefix(task.runtime.get("source_event")),
-            task.id[:8],
-            task.kind,
-            redact_debug(task.request.prompt),
-            redact_debug(task.request.extra_params),
-        )
         logger.info(
             "%s task=%s 参考图准备完成 explicit_count=%d persona_pool=%d bytes=%d",
             self._log_prefix(task.runtime.get("source_event")),
@@ -1710,6 +1723,50 @@ class ImagoFusion(Star):
             self._debug("%s task=%s 预生成配文 caption=%s", self._log_prefix(task.runtime.get("source_event")), task.id[:8], redact_debug(caption))
         return caption
 
+    async def _group_failure_reply(self, task: DrawTask, cfg) -> str:
+        """单次独立圆场，不带原请求、引用图、节点事实或历史。"""
+        remaining = cfg.generation_timeout - (time.monotonic() - task.created_at)
+        # 总预算已经由调度器结算的任务，给最后的主动通知一小段独立预算。
+        timeout = 4.0 if task.state == TaskState.TIMED_OUT else min(8.0, remaining - 2.0)
+        if timeout <= 0:
+            return failure_reply.FALLBACK
+        try:
+            async with asyncio.timeout(timeout):
+                provider_id = await self._caption_provider_id(task)
+                if not provider_id:
+                    return failure_reply.FALLBACK
+                persona = await self._session_persona_prompt(task)
+                system = f"{persona}\n\n{failure_reply.INSTRUCTIONS}" if persona else failure_reply.INSTRUCTIONS
+                response = await self.context.llm_generate(
+                    chat_provider_id=provider_id,
+                    system_prompt=system,
+                    prompt=failure_reply.SIGNAL,
+                    request_max_retries=1,
+                )
+        except Exception as exc:
+            self._debug("%s task=%s 圆场配文不可用 type=%s", self._log_prefix(task.runtime.get("source_event")), task.id[:8], type(exc).__name__)
+            return failure_reply.FALLBACK
+        identifiers = configured_secrets(cfg)
+        identifiers.add(provider_id)
+        identifiers.update(value for node in cfg.providers for value in (node.id, node.model, *node.available_models))
+        return failure_reply.safe_completion(getattr(response, "completion_text", ""), identifiers) or failure_reply.FALLBACK
+
+    @staticmethod
+    def _debug_failure_reply(task: DrawTask, *, echo_all_blocked: bool) -> str:
+        runtime = task.runtime
+        if task.state == TaskState.TIMED_OUT:
+            attempt = next((item for item in reversed(runtime.get("attempt_diagnostics", ()))
+                            if item.get("timeout_kind") == "task_budget"), {})
+            node = public_node_id(attempt.get("provider_id"))
+            return f"绘制超时：节点 {node}，任务总时限已到。"
+        if echo_all_blocked:
+            node = public_node_id(runtime.get("succeeded", {}).get("provider_id"))
+            return f"绘制失败：节点 {node} 返回的图片与参考图相同，未生成新图。"
+        if runtime.get("debug_failure_notice"):
+            return runtime["debug_failure_notice"]
+        node = public_node_id(runtime.get("succeeded", {}).get("provider_id"))
+        return f"绘制失败：节点 {node}，没有可发送的图片，请检查后台诊断。"
+
     async def _build_caption(self, task: DrawTask, generation_success: bool, image_count: int) -> str:
         """按当前人设用会话 Chat Provider 生成简短结果配文；失败返回空串回退固定文案。
 
@@ -1907,67 +1964,49 @@ class ImagoFusion(Star):
         echo_all_blocked = bool(
             echo_blocked and echo_guard.blocked_all(echo_state, len(results))
         )
+        pregen_task = task.runtime.get("caption_pregen_task")
+        if silent_image_only or not generation_success:
+            if pregen_task is not None and not pregen_task.done():
+                pregen_task.cancel()
         if not generation_success:
-            if echo_all_blocked:
-                # 全部成品图都是回吐：给冻结文案，不要误导成"绘制失败"（§4.7）。
-                chain.append(Plain(echo_guard.ECHO_BLOCKED_TEXT))
+            if cfg.debug_mode:
+                notice = self._debug_failure_reply(task, echo_all_blocked=echo_all_blocked)
+            elif identity.is_group:
+                notice = await self._group_failure_reply(task, cfg)
+            elif echo_all_blocked:
+                # 私聊保留原有回吐通知及零额外配文调用。
+                notice = echo_guard.ECHO_BLOCKED_TEXT
             else:
-                chain.append(Plain("绘制超时，请稍后再试。" if task.state == TaskState.TIMED_OUT else task.runtime.get("failure_notice", "绘制失败，请稍后再试。")))
-        elif task.errors and not silent_image_only:
-            chain.append(Plain("部分图片绘制失败。"))
-        if silent_image_only:
-            # 严格纯图：源头就不组装/不等待回包配文（含预生成），避免任何文字
-            # 与提及进入这条回包；预生成协程取消，不留悬挂任务。
-            pregen_pending = task.runtime.get("caption_pregen_task")
-            if pregen_pending is not None and not pregen_pending.done():
-                pregen_pending.cancel()
-        elif not generation_success:
-            # 失败通知使用固定文案，不能让自由生成的配文泄漏技术文本或篡改结论。
-            # 全回吐同样保留其冻结文案；丢弃可能尚在运行的成功预生成配文。
-            pregen_pending = task.runtime.get("caption_pregen_task")
-            if pregen_pending is not None and not pregen_pending.done():
-                pregen_pending.cancel()
-        elif cfg.llm_caption:
-            caption = ""
-            pregen_task = task.runtime.get("caption_pregen_task")
-            if generation_success and cfg.llm_caption_pregen and pregen_task is not None:
-                # 出图成功：优先用并行预生成的“成功版”配文（通常已就绪）；
-                # 等待超时或失败则回退固定文案，不再二次同步生成。
-                remaining = cfg.generation_timeout - (time.monotonic() - task.created_at)
-                if remaining <= 20:
-                    # 预算不足：不等待预生成，直接回退固定文案，避免等待把任务
-                    # 拖出总预算（图片已生成却被判 TIMED_OUT 且不发送）。
-                    caption = ""
-                else:
-                    timeout = min(45.0, max(5.0, remaining - 15))
-                    try:
-                        caption = await asyncio.wait_for(pregen_task, timeout=timeout)
-                    except Exception as exc:
-                        self._debug("%s task=%s 预生成配文不可用，回退固定文案 type=%s", self._log_prefix(event), task.id[:8], type(exc).__name__)
-                        caption = ""
-            else:
-                # 失败路径：预生成结果无效，取消之；失败/部分通知仍同步生成。
-                if pregen_task is not None and not pregen_task.done():
-                    pregen_task.cancel()
-            if not caption and not (generation_success and cfg.llm_caption_pregen):
-                # 同步配文：失败场景始终生成失败版；成功且未启用预生成时生成成功版。
-                if output_paths:
-                    task.runtime["caption_media"] = await asyncio.to_thread(caption_media, output_paths)
-                caption = await self._build_caption(task, generation_success, usable_output_count)
-            if caption:
-                if generation_success:
-                    if task.errors and chain and isinstance(chain[-1], Plain):
-                        # 部分成功：配文（已含部分失败信息）替换末尾固定说明，图片在前。
+                notice = "绘制超时，请稍后再试。" if task.state == TaskState.TIMED_OUT else task.runtime.get(
+                    "failure_notice", "绘制失败，请稍后再试。",
+                )
+            chain.append(Plain(notice))
+        elif not silent_image_only:
+            partial = bool(task.errors)
+            # 部分结果仍送图；日常群聊不附带技术类失败说明。
+            natural_partial = partial and identity.is_group and not cfg.debug_mode
+            if partial:
+                chain.append(Plain("这次先给你这些，剩下的下次再画吧。" if natural_partial else "部分图片绘制失败。"))
+            if cfg.llm_caption and not natural_partial:
+                caption = ""
+                if cfg.llm_caption_pregen and pregen_task is not None:
+                    remaining = cfg.generation_timeout - (time.monotonic() - task.created_at)
+                    if remaining > 20:
+                        timeout = min(45.0, max(5.0, remaining - 15))
+                        try:
+                            caption = await asyncio.wait_for(pregen_task, timeout=timeout)
+                        except Exception as exc:
+                            self._debug("%s task=%s 预生成配文不可用，回退固定文案 type=%s", self._log_prefix(event), task.id[:8], type(exc).__name__)
+                if not caption and not cfg.llm_caption_pregen:
+                    if output_paths:
+                        task.runtime["caption_media"] = await asyncio.to_thread(caption_media, output_paths)
+                    caption = await self._build_caption(task, True, usable_output_count)
+                if caption:
+                    if partial:
                         chain[-1] = Plain(caption)
                     else:
-                        # 图片永远拼在配文之后。
                         chain.insert(0, Plain(caption))
-                elif chain and isinstance(chain[-1], Plain):
-                    # 失败/部分失败：配文替换末尾固定文案（Reply 引用保留在最前）。
-                    chain[-1] = Plain(caption)
-                else:
-                    chain.append(Plain(caption))
-                task.runtime["caption_applied"] = True
+                    task.runtime["caption_applied"] = True
         fallback_info = task.runtime.get("reference_fallback") or {}
         notice = self._fallback_notice(
             cfg.reference_fallback, str(fallback_info.get("notice", "") or "").strip(),
@@ -2627,7 +2666,10 @@ class ImagoFusion(Star):
             yield event.plain_result(PENDING_DRAW)
         except Exception as exc:
             self._log_creation_failure(event, exc)
-            yield event.plain_result(f"无法创建任务：{self._safe_creation_error(exc)}")
+            yield event.plain_result(
+                failure_reply.FALLBACK if self._immersive_failure(identity)
+                else f"无法创建任务：{self._safe_creation_error(exc)}"
+            )
 
     @imago_fusion_group.command("photo", desc=COMMAND_DESCRIPTIONS["imago_fusion photo"])
     async def photo_command(self, event: AstrMessageEvent, action: GreedyStr):
@@ -2650,7 +2692,10 @@ class ImagoFusion(Star):
                 yield event.plain_result(PENDING_PHOTO.format(persona=resolved[0]))
         except Exception as exc:
             self._log_creation_failure(event, exc)
-            yield event.plain_result(f"无法创建任务：{self._safe_creation_error(exc)}")
+            yield event.plain_result(
+                failure_reply.FALLBACK if self._immersive_failure(identity)
+                else f"无法创建任务：{self._safe_creation_error(exc)}"
+            )
 
     @filter.command("f画", desc=COMMAND_DESCRIPTIONS["f画"])
     async def draw_shortcut(self, event: AstrMessageEvent, prompt: GreedyStr):
@@ -2817,8 +2862,8 @@ class ImagoFusion(Star):
             extra_params(string): 只能填写用户明确提供的 --key value 参数；用户没有指定时留空。
             style(string): 仅在能明显判断成图由什么材质构成时填写：realistic(真人实拍)、real3d(照片级三维渲染：产品商品/静物/手办潮玩/模型/数字人等)、cg3d(风格化三维渲染：三维动画、游戏 CG)、illustration(手绘插画)、pixel(像素阵列)、logo(LOGO 设计：扁平矢量标志/标识)；无法明显判断时传 auto 或留空，不要猜。学派（日系/美漫/厚涂/水墨）、题材（赛博朋克/国风等）、效果（朦胧/胶片/黑白等）、形态（商品展示/分镜/贴纸，以及聊天记录/报纸/海报这类载体画面）不要塞进本参数，直接写进 prompt。
         """
+        identity = freeze_route_identity(event)
         try:
-            identity = freeze_route_identity(event)
             await self._submit(event, prompt, count=count, aspect_ratio=aspect_ratio, size=size, extra_params=extra_params, style=style, plain_draw_tool=True, identity=identity)
             return ("后台绘图任务已创建并在处理中，图片完成后插件会另行发送，"
                     "你无需等待结果。同一条用户消息只会创建一个绘图任务：再次调用本工具"
@@ -2831,6 +2876,8 @@ class ImagoFusion(Star):
                     "现在请直接以当前 Persona 的语气简短回复用户。")
         except Exception as exc:
             self._log_creation_failure(event, exc)
+            if self._immersive_failure(identity):
+                return failure_reply.SIGNAL + failure_reply.INSTRUCTIONS + "不要再次调用绘图工具。"
             return f"后台绘图任务未能创建。可告知用户的原因：{self._safe_creation_error(exc)}。请以当前 Persona 的语气简短说明失败，不要虚构任务已开始或图片已生成。"
 
     @filter.llm_tool(name="generate_fusion_persona_image")
@@ -2860,8 +2907,8 @@ class ImagoFusion(Star):
             companions(string): 其他角色完整名称，逗号分隔。先用 list_local_persona 确认，不填主角。
         """
         action = merge_camera_request(action, camera)
+        identity = freeze_route_identity(event)
         try:
-            identity = freeze_route_identity(event)
             await self._submit(event, action, persona=True, count=count, aspect_ratio=aspect_ratio, size=size, extra_params=extra_params, style=style, identity=identity, companions=companions)
             return ("后台 Persona 图片任务已创建并在处理中，图片完成后插件会另行发送，"
                     "你无需等待结果。同一条用户消息只会创建一个绘图任务：再次调用本工具"
@@ -2874,6 +2921,8 @@ class ImagoFusion(Star):
                     "现在请直接以当前 Persona 的语气简短回复用户。")
         except Exception as exc:
             self._log_creation_failure(event, exc)
+            if self._immersive_failure(identity):
+                return failure_reply.SIGNAL + failure_reply.INSTRUCTIONS + "不要再次调用绘图工具。"
             return f"后台 Persona 图片任务未能创建。可告知用户的原因：{self._safe_creation_error(exc)}。请以当前 Persona 的语气简短说明失败，不要虚构任务已开始、正在拍摄或图片已经生成。"
 
     async def terminate(self):

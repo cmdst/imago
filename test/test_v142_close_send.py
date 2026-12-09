@@ -227,7 +227,7 @@ class NoticeMentionTests(unittest.IsolatedAsyncioTestCase):
             main, side = rig.bot.out
             # 既有语义：无图终态主通知仍然 @ 发起人（不变）。
             self.assertEqual(main.at, (wire.USER_A,))
-            self.assertTrue(any("绘制失败" in text for text in main.text))
+            self.assertEqual(main.text, ("这次没能画出来，等会儿再试试好吗？",))
             # 旁发是纯文本：不能继承主通知的豁免凭空补一个只含提醒的 @。
             self.assertEqual(side.at, ())
             self.assertEqual(side.text, ("side text",))

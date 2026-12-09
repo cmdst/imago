@@ -288,6 +288,7 @@ def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
         generation_timeout=max(30, _int_or_default(tasks.get("generation_timeout"), 300)),
         max_concurrent_tasks=max(1, _int_or_default(tasks.get("max_concurrent_tasks"), 2)),
         llm_retry=max(1, min(5, int(tasks.get("llm_retry", 1) or 1))),
+        debug_mode=_bool_or_default(tasks.get("debug_mode"), False),
         llm_caption=bool(tasks.get("llm_caption", False)),
         llm_caption_pregen=bool(tasks.get("llm_caption_pregen", False)),
         at_trigger_user=bool(tasks.get("at_trigger_user", True)),

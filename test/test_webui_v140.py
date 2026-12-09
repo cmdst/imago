@@ -260,17 +260,17 @@ class TestProvidersRead:
             assert set(entry) == {
                 "value", "label", "default_base_url",
                 "requires_base_url", "requires_api_keys", "requires_provider_id",
-                "thinking",
+                "thinking", "supports_model_probe",
             }, entry["value"]
             assert "fields" not in entry and "capabilities" not in entry
         # 协议目录自身不含 quality 字样（压缩组的 jpeg_quality 属于另一个域）。
         assert "quality" not in json.dumps(catalog["api_types"], ensure_ascii=False)
 
-    def test_catalog_groups_are_the_three_v143_groups(self, env):
+    def test_catalog_retains_the_three_v143_groups_and_appends_task(self, env):
         groups = {group["key"]: group for group in get_state(env)["catalog"]["groups"]}
-        # v1.4.3：「参考图与成品图」三组 —— 文字降级、参考图压缩、百度共享配置。
-        assert [group["key"] for group in get_state(env)["catalog"]["groups"]] == [
-            "reference_fallback_config", "reference_compress_config", "baidu_config",
+        # v1.5.3 在三组参考图/百度配置之后追加任务开关。
+        assert list(groups) == [
+            "reference_fallback_config", "reference_compress_config", "baidu_config", "task_config",
         ]
         group = groups["reference_fallback_config"]
         assert [field["key"] for field in group["fields"]] == [
@@ -1214,7 +1214,7 @@ class TestV140Contract:
         # 旧快照（后端已删组）里多出的键不得被当作组定义，也不得进 payload。
         assert "experimental_reference_config" not in GROUP_DEFS
         assert set(GROUP_DEFS) == {
-            "reference_fallback_config", "reference_compress_config", "baidu_config",
+            "reference_fallback_config", "reference_compress_config", "baidu_config", "task_config",
         }
         status, payload = save(env, {"providers": [], "experimental_reference": {"enable": True}})
         assert status == 200, payload

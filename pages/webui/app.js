@@ -28,11 +28,25 @@ const state={
   optimizerProviderId:'',visionProviderId:'',
   dirty:false,quotaDirty:false,quotaSaving:false,quotas:[],quotaPolicy:{},deletedQuotaIds:new Set(),quotaSort:{key:'user_id',direction:'asc'},
   rebuilding:false,selectedReferences:new Set(),expanded:new Set(),warnings:[],bindings:null,providersLoaded:false,
-  personaDetail:null,galleryPersona:''
+  personaDetail:null,galleryPersona:'',
+  providerConfirming:false,providerBaselines:new Map(),groupBaselines:new Map(),pendingToggles:new Map()
 };
+const providerProbes=new WeakMap();
+const NODE_TOGGLE_FIELDS=new Set(['enabled','enable_proxy','stream']);
 
 /* ---------------------------------------------------------------- 基础工具 */
+let providerToastTimer;
 function notify(message,error=false){const el=$('#notice');el.textContent=message||'';el.style.color=error?'var(--danger)':'var(--primary)'}
+function notifyProvider(message,error=false){
+  notify(message,error);
+  const toast=$('#provider-toast');
+  if(!toast)return;
+  toast.textContent=message;
+  toast.dataset.kind=error?'error':'success';
+  toast.hidden=false;
+  clearTimeout(providerToastTimer);
+  providerToastTimer=setTimeout(()=>{toast.hidden=true},error?8000:4500);
+}
 // HTML dialog is page UI, not a sandbox-restricted browser prompt.
 function confirmAction(message,action='确认删除'){
   const dialog=$('#confirm-dialog');
@@ -50,7 +64,21 @@ function attr(value){return escapeHtml(value).replace(/"/g,'&quot;')}
 function lineList(value){const values=Array.isArray(value)?value:String(value||'').split(/\r?\n/);return values.map(item=>String(item).trim()).filter(Boolean)}
 function hasApiKeys(item){return lineList(item.api_keys).length>0||Boolean(item.api_keys_configured)}
 function updateDirtyClass(){document.body.classList.toggle('provider-dirty',state.dirty);document.body.classList.toggle('quota-dirty',state.quotaDirty)}
-function setDirty(value=true){state.dirty=value;$('#save-config').disabled=!value||state.providerSaving||state.providerRenaming;updateDirtyClass()}
+function providerWriteBusy(){return state.providerSaving||state.providerRenaming||state.providerConfirming}
+function setDirty(value=true){
+  state.dirty=value;
+  const disabled=!value||providerWriteBusy()||state.pendingToggles.size>0;
+  const focusableBusy=value&&(state.providerSaving||state.providerConfirming||state.pendingToggles.size>0);
+  for(const button of [$('#save-config'),$('[data-provider-save]')]){
+    if(!button)continue;
+    // Keep an already-focused Save in the tab order while its request runs.
+    button.disabled=disabled&&!focusableBusy;
+    button.setAttribute('aria-disabled',String(disabled));
+    button.setAttribute('aria-busy',String(state.providerSaving));
+    button.textContent=state.providerSaving?'正在保存…':'保存配置';
+  }
+  updateDirtyClass();
+}
 function setQuotaDirty(value=true){state.quotaDirty=value;$('#save-quotas').disabled=!value||state.quotaSaving;updateDirtyClass()}
 
 /* ---------------------------------------------------------------- 共享目录 catalog */
@@ -431,11 +459,171 @@ function providerMeta(item,index){
   if(keysNeedReentry(item))parts.push('目标主机已变更');
   return parts.map(part=>escapeHtml(part)).join(' · ');
 }
+function switchAttrs(value,pending=false){
+  return `role="switch" aria-checked="${Boolean(value)}" ${value?'checked':''} ${pending?'aria-disabled="true" aria-busy="true"':''}`;
+}
+function toggleKey(identity,field){return JSON.stringify([identity,field])}
+function nodeToggleKey(item,field){return toggleKey(['provider',item.id],field)}
+function groupToggleKey(payload,field){return toggleKey(['group',payload],field)}
+function nodeToggleAttrs(item,field){
+  const pending=item.isNew?null:state.pendingToggles.get(nodeToggleKey(item,field));
+  return switchAttrs(pending?.value??item[field],Boolean(pending));
+}
+function isGroupToggle(field){return field&&(field.type==='bool'||field.control==='switch')}
+function probeButtonLabel(item){return protocolOf(item.api_type).supports_model_probe===false?'测试连接':'测试连接并获取模型'}
+function probeKindText(kind){return {idle:'尚未测试',pending:'正在测试…',success:'连接成功',error:'连接失败',unsupported:'不支持模型查询'}[kind]}
+function probeResultMarkup(probe){
+  const kind=probe?.kind||'idle';
+  return `<p class="probe-status" role="status" aria-atomic="true" data-probe-status data-state="${kind}">
+    <strong>${probeKindText(kind)}</strong> <span data-probe-elapsed ${Number.isFinite(probe?.elapsed)?'':'hidden'}>${Number.isFinite(probe?.elapsed)?`${probe.elapsed} ms`:''}</span>
+    <span class="probe-message" ${probe?.message?'':'hidden'}>${escapeHtml(probe?.message||'')}</span>
+  </p>`;
+}
+function probeRowsMarkup(item,probe){
+  const filter=probe.filter.trim().toLowerCase();
+  const models=probe.models.filter(model=>!filter||model.toLowerCase().includes(filter));
+  const existing=new Set(lineList(item.available_models));
+  return `<p class="probe-count" role="status">${filter?`${models.length} / `:''}${probe.models.length} 个模型</p>${models.length?`
+    <ul class="probe-models">${models.map(model=>`<li data-probe-model="${attr(model)}"><code>${escapeHtml(model)}</code><div class="probe-model-actions">
+      <button type="button" class="quiet-button" data-probe-use="${attr(model)}">设为主模型</button>
+      <button type="button" class="quiet-button" data-probe-add="${attr(model)}" ${existing.has(model)?'aria-disabled="true"':''}>${existing.has(model)?'已在备用模型':'加入备用模型'}</button>
+    </div></li>`).join('')}</ul>`:'<p class="hint">没有匹配的模型；可修改筛选词。</p>'}`;
+}
+function probeCandidatesMarkup(item,probe){
+  if(probe?.kind!=='success')return '';
+  if(!probe.models.length)return '<p class="hint probe-empty">本次未返回模型候选，可手动填写模型名称。</p>';
+  return `<label class="probe-filter">筛选模型<input type="search" data-probe-filter value="${attr(probe.filter)}" placeholder="输入模型名称"></label>
+    <div data-probe-rows>${probeRowsMarkup(item,probe)}</div>`;
+}
+function renderProbe(item,index){
+  const probe=providerProbes.get(item);
+  const busy=probe?.kind==='pending';
+  const proxyBusy=state.pendingToggles.has(nodeToggleKey(item,'enable_proxy'));
+  const supported=protocolOf(item.api_type).supports_model_probe!==false;
+  return `<div class="node-probe" data-provider-probe>
+    <div class="probe-head">
+      <div><h4>连接与模型</h4><p class="hint" data-probe-help>${supported?'使用当前接口设置查询可用模型，不出图、不保存。':'当前接口不提供模型查询，可手动填写模型名称。'}</p></div>
+      <button type="button" class="quiet-button" data-provider-test aria-controls="probe-result-${index}" aria-busy="${busy}" aria-disabled="${busy||proxyBusy}">${busy?'正在测试…':probeButtonLabel(item)}</button>
+    </div>
+    <div id="probe-result-${index}" data-probe-result>${probeResultMarkup(probe)}<div data-probe-candidates>${probeCandidatesMarkup(item,probe)}</div></div>
+  </div>`;
+}
+function providerNode(item){
+  const index=state.providers.indexOf(item);
+  return index<0?null:$(`#provider-list [data-index="${index}"]`);
+}
+function showProbe(node,item){
+  const button=node?.querySelector('[data-provider-test]');
+  const status=node?.querySelector('[data-probe-status]');
+  const candidates=node?.querySelector('[data-probe-candidates]');
+  const help=node?.querySelector('[data-probe-help]');
+  const probe=providerProbes.get(item);
+  const kind=probe?.kind||'idle';
+  const busy=kind==='pending';
+  if(button){
+    button.textContent=busy?'正在测试…':probeButtonLabel(item);
+    button.setAttribute('aria-busy',String(busy));
+    button.setAttribute('aria-disabled',String(busy||state.pendingToggles.has(nodeToggleKey(item,'enable_proxy'))));
+  }
+  if(status){
+    status.dataset.state=kind;
+    // Keep the live region and the test button mounted so focus and announcements survive.
+    status.querySelector('strong').textContent=probeKindText(kind);
+    const elapsed=status.querySelector('[data-probe-elapsed]');
+    elapsed.hidden=!Number.isFinite(probe?.elapsed);
+    elapsed.textContent=elapsed.hidden?'':`${probe.elapsed} ms`;
+    const message=status.querySelector('.probe-message');
+    message.hidden=!probe?.message;
+    message.textContent=probe?.message||'';
+  }
+  if(help)help.textContent=protocolOf(item.api_type).supports_model_probe===false
+    ?'当前接口不提供模型查询，可手动填写模型名称。':'使用当前接口设置查询可用模型，不出图、不保存。';
+  if(candidates)candidates.innerHTML=probeCandidatesMarkup(item,probe);
+}
+function invalidateProbe(item,node){
+  providerProbes.delete(item);
+  showProbe(node,item);
+}
+function buildProbePayload(item){
+  const payload={api_type:item.api_type,base_url:String(item.base_url||'').trim(),enable_proxy:Boolean(item.enable_proxy)};
+  if(!item.isNew)payload.id=item.id;
+  const keys=lineList(item.api_keys).filter(key=>key!==MASKED_SECRET);
+  if(keys.length)payload.api_keys=keys;
+  return payload;
+}
+async function testProvider(node,item){
+  if(!item||providerWriteBusy()||state.pendingToggles.has(nodeToggleKey(item,'enable_proxy'))||providerProbes.get(item)?.kind==='pending')return;
+  const payload=buildProbePayload(item);
+  const supported=protocolOf(item.api_type).supports_model_probe!==false;
+  const baseline=state.providerBaselines.get(item.id);
+  let validation='';
+  if(supported&&!payload.api_keys?.length&&item.api_keys_configured){
+    if(item.clear_api_keys)validation='已勾选清空保存的 API Key；请取消清空或填写新 Key 后再测试。';
+    else if(keysNeedReentry({...item,api_keys:[]})||(baseline&&baseline.api_type!==item.api_type)){
+      validation='目标主机或接口类型已变更，请重新填写 API Key 后再测试。';
+    }
+  }
+  if(validation){
+    providerProbes.set(item,{kind:'error',message:validation});
+    showProbe(node,item);
+    return;
+  }
+  const pending={kind:'pending'};
+  providerProbes.set(item,pending);
+  showProbe(node,item);
+  try{
+    const result=await apiPost('providers/test',payload);
+    const outcome=result.data??result;
+    if(typeof outcome.success!=='boolean'||!Array.isArray(outcome.models)||!Number.isFinite(outcome.elapsed_ms)||outcome.elapsed_ms<0){
+      throw new Error('测试接口响应无效，请重试。');
+    }
+    if(providerProbes.get(item)!==pending||!state.providers.includes(item))return;
+    providerProbes.set(item,{
+      kind:outcome.success?'success':outcome.code==='unsupported'?'unsupported':'error',
+      message:outcome.message||'',elapsed:outcome.elapsed_ms,filter:'',
+      models:outcome.success?[...new Set(lineList(outcome.models.filter(model=>typeof model==='string')))]:[]
+    });
+  }catch(error){
+    if(providerProbes.get(item)!==pending||!state.providers.includes(item))return;
+    providerProbes.set(item,{kind:'error',message:error.message||'测试连接失败，请重试。'});
+  }
+  showProbe(providerNode(item),item);
+}
+function updateProbeRows(node,item){
+  const probe=providerProbes.get(item);
+  const rows=node?.querySelector('[data-probe-rows]');
+  if(rows&&probe?.kind==='success')rows.innerHTML=probeRowsMarkup(item,probe);
+}
+function syncProbeAddButtons(node,item){
+  const existing=new Set(lineList(item.available_models));
+  for(const button of node.querySelectorAll?.('[data-probe-add]')||[]){
+    const added=existing.has(button.dataset.probeAdd);
+    button.setAttribute('aria-disabled',String(added));
+    button.textContent=added?'已在备用模型':'加入备用模型';
+  }
+}
+function applyProbeModel(node,item,button,field){
+  if(providerWriteBusy()||!item)return;
+  const model=field==='model'?button.dataset.probeUse:button.dataset.probeAdd;
+  if(!providerProbes.get(item)?.models?.includes(model))return;
+  const target=node.querySelector(`[data-field="${field}"]`);
+  if(!target||target.value===model&&field==='model')return;
+  if(field==='model'){
+    target.value=model;
+  }else{
+    const existing=lineList(item.available_models);
+    if(existing.includes(model))return;
+    target.value=[...new Set([...existing,model])].join('\n');
+  }
+  syncProviderField(target);
+  notifyProvider(field==='model'?'已填入主模型，请保存配置。':'已加入备用模型，请保存配置。');
+}
 function renderNativeFields(item,index){
   if(item.api_type!=='astrbot_native')return '';
+  const canPersist=item.isNew||state.providerBaselines.get(item.id)?.api_type==='astrbot_native';
   const options=state.chatProviders.map(p=>`<option value="${attr(p.id)}" ${p.id===item.astrbot_provider_id?'selected':''}>${escapeHtml(p.id)}${p.model?` · ${escapeHtml(p.model)}`:''}</option>`).join('');
   return `<label>原生 Provider<select data-field="astrbot_provider_id"><option value="">未选择</option>${options}</select><span class="hint">由 AstrBot 托管鉴权与地址，Base URL / API Key 可留空。</span></label>
-  <label class="check-line"><input type="checkbox" data-field="stream" ${item.stream?'checked':''}> 流式输出（仅原生）</label>`;
+  <label class="check-line"><input type="checkbox" data-field="stream" ${nodeToggleAttrs(item,'stream')} ${canPersist?'':'disabled'}> 流式输出（仅原生）${canPersist?'':'<span class="hint">请先保存接口类型，再切换流式输出。</span>'}</label>`;
 }
 function thinkingHint(item){
   const carrier=String(protocolOf(item.api_type).thinking||'none');
@@ -461,8 +649,8 @@ function renderProtocolFields(item,index){
     ? `<p class="hint">原生服务不需要 Base URL（历史地址不会用于任何请求，切回 HTTP 协议时仍保留）。</p>`
     : `<label>接口地址（Base URL）<input data-field="base_url" value="${attr(item.base_url||'')}" placeholder="${attr(urlDefault||'https://…')}"><span class="hint">${escapeHtml(urlHint)}</span></label>`;
   const reentry=keysNeedReentry(item)
-    ? `<p class="hint warn-line">目标主机已从「${escapeHtml(item.base_url_saved||'（未填）')}」改到「${escapeHtml(item.base_url||'')}」：请重新填写 API Key（或勾选清空）。服务端同样会拒绝把既有密钥发往新域。</p>`
-    : '';
+    ? `<p class="hint warn-line" data-key-reentry>目标主机已从「${escapeHtml(item.base_url_saved||'（未填）')}」改到「${escapeHtml(item.base_url||'')}」：请重新填写 API Key（或勾选清空）。服务端同样会拒绝把既有密钥发往新域。</p>`
+    : '<p class="hint warn-line" data-key-reentry hidden></p>';
   return `${urlField}${reentry}${renderNativeFields(item,index)}`;
 }
 function renderProvider(item,index){
@@ -470,7 +658,7 @@ function renderProvider(item,index){
   const primaryTouch=item.primary?'':'title="设置为主节点"';
   const toggleClass=item.primary?'active':item.complete?'complete':'incomplete';
   const keyHint=item.api_keys_configured?' · 已配置（留空 = 保留）':' · 未配置';
-  const clearKeys=item.api_keys_configured?`<label class="check-line warn-line"><input type="checkbox" data-field="clear_api_keys" ${item.clear_api_keys?'checked':''}> 清空已保存的 API Key（保存前二次确认；HTTP 节点清空后会由服务端强制停用，原生节点只清休眠 key）</label>`:'';
+  const clearKeys=item.api_keys_configured?`<label class="check-line warn-line"><input type="checkbox" data-field="clear_api_keys" ${item.clear_api_keys?'checked':''}> 清空已保存的 API Key<span class="hint">保存前二次确认；HTTP 节点清空后会被停用，原生节点只清休眠 Key。</span></label>`:'';
   const rename=item.isNew?'':`<form class="node-rename" data-provider-rename="${index}">
     <label>新节点 ID<input name="new_id" required maxlength="128" autocomplete="off"></label>
     <button type="submit" class="quiet-button">仅改名</button>
@@ -488,11 +676,11 @@ function renderProvider(item,index){
         <div class="node-meta">${providerMeta(item,index)}</div>
       </div>
       <div class="node-controls">
-        <label class="switch-label" title="停用后不参与任何调用，配置保留"><input type="checkbox" data-field="enabled" ${item.enabled!==false?'checked':''}> 启用</label>
-        <button class="expand-button" data-expand="${index}" aria-label="展开节点配置">${chevron()}</button>
+        <label class="switch-label" title="停用后不参与任何调用，配置保留"><input type="checkbox" data-field="enabled" ${nodeToggleAttrs(item,'enabled')}> 启用</label>
+        <button class="expand-button" data-expand="${index}" aria-expanded="${expanded}" aria-controls="node-fields-${index}" aria-label="${expanded?'收起节点配置':'展开节点配置'}">${chevron()}</button>
       </div>
     </div>
-    <div class="node-fields">
+    <div class="node-fields" id="node-fields-${index}">
       <section class="node-section">
         <h4>基础</h4>
         <div class="field-grid">
@@ -501,12 +689,13 @@ function renderProvider(item,index){
           <div class="protocol-fields">${renderProtocolFields(item,index)}</div>
           <label>API Key（每行一个，节点内轮换）${escapeHtml(keyHint)}<textarea rows="3" data-field="api_keys" placeholder="留空 = 保留已保存的 Key" spellcheck="false"></textarea></label>
           ${clearKeys}
-          <label class="check-line"><input type="checkbox" data-field="enable_proxy" ${item.enable_proxy?'checked':''}> 走插件出站代理</label>
+          <label class="check-line"><input type="checkbox" data-field="enable_proxy" ${nodeToggleAttrs(item,'enable_proxy')}> 走插件出站代理</label>
         </div>
         ${rename}
       </section>
       <section class="node-section">
         <h4>模型与调用</h4>
+        ${renderProbe(item,index)}
         <div class="field-grid">
           <label>主模型<input data-field="model" value="${attr(item.model||'')}" placeholder="留空 = 服务端默认"></label>
           <label>备用模型（每行一个）<textarea rows="3" data-field="available_models">${escapeHtml((item.available_models||[]).join('\n'))}</textarea></label>
@@ -533,6 +722,11 @@ function renderProviders(){
     root.innerHTML='<p class="empty">尚未添加图片生成节点。</p>';
   }else{
     root.innerHTML=state.providers.map((item,index)=>renderProvider(item,index)).join('');
+    // Pending keys stay in input properties, never in interpolated HTML or server snapshots.
+    state.providers.forEach((item,index)=>{
+      const input=root.querySelector?.(`[data-index="${index}"] [data-field="api_keys"]`);
+      if(input)input.value=item.apiKeyInput??lineList(item.api_keys).join('\n');
+    });
   }
   renderProviderSummary();
   renderWarnings();
@@ -568,6 +762,10 @@ function renderWarnings(){
 /* ---------------------------------------------------------------- 配置组（数据驱动，字段来自 catalog.groups） */
 // 组值一律按 catalog 的 payload 键存放：新增组不需要改这里，也不需要再写字段表。
 function groupState(payload){return state.groupValues[payload]||{}}
+function groupControl(payload,field){
+  return [...($('#config-groups').querySelectorAll?.('[data-payload]')||[])]
+    .find(card=>card.dataset.payload===payload)?.querySelector(`[data-group-field="${attr(field)}"]`);
+}
 function groupBlocked(group){
   const depends=group.depends_on;
   if(!depends)return false;
@@ -590,7 +788,7 @@ function groupCard(group){
   const fields=(group.fields||[]).map(field=>renderGroupField(group,field,values[field.key],blocked)).join('');
   const defaultOff=(group.fields||[]).some(field=>field.key==='enable'&&field.default===false);
   const vision=group.extra_control==='vision_provider_select'?renderFallbackVision():'';
-  const dependency=blocked&&group.depends_on?`<p class="group-dependency">${escapeHtml(group.depends_on.message||'依赖未满足，实验功能不会生效。')}</p>`:'';
+  const dependency=group.depends_on?`<p class="group-dependency" ${blocked?'':'hidden'}>${escapeHtml(group.depends_on.message||'依赖未满足，实验功能不会生效。')}</p>`:'';
   const body=fields||vision?`<div class="field-grid group-fields${blocked?' is-blocked':''}">${fields}${vision}</div>`:'<p class="hint">该组暂不提供控件；后端默认关闭，不会产生任何调用。</p>';
   return `<article class="card config-card${blocked?' is-blocked':''}" data-group="${attr(group.key)}" data-payload="${attr(group.payload)}">
     <div class="card-title"><div><h3>${escapeHtml(group.label)}${defaultOff?' <span class="pill">默认关闭</span>':''}</h3><p>${escapeHtml(group.description||'')}</p></div></div>
@@ -604,8 +802,9 @@ function renderGroupField(group,field,value,blocked=false){
   const help=field.help?`<span class="hint">${escapeHtml(field.help)}</span>`:'';
   const data=`data-group-field="${attr(field.key)}"`;
   const disabled=blocked?'disabled':'';
-  if(field.control==='switch'||field.type==='bool'){
-    return `<label class="check-line">${label}<input type="checkbox" ${data} role="switch" aria-checked="${value?'true':'false'}" ${value?'checked':''} ${disabled}>${help}</label>`;
+  if(isGroupToggle(field)){
+    const pending=state.pendingToggles.get(groupToggleKey(group.payload,field.key));
+    return `<label class="check-line">${label}<input type="checkbox" ${data} ${switchAttrs(pending?.value??value??field.default,Boolean(pending))} ${disabled}>${help}</label>`;
   }
   if(field.secret){
     // 密钥永不回显：快照只给“是否已配置”，输入框永远从空开始；留空 = 保留，勾选 = 清除。
@@ -650,17 +849,149 @@ function renderGroups(){
   const root=$('#config-groups');
   const groups=Array.isArray(state.catalog.groups)?state.catalog.groups:[];
   if(!groups.length){root.innerHTML='';return}
-  root.innerHTML=`<div class="groups-head"><p class="eyebrow">参考图与成品图</p><h2>压缩、降级与百度增强</h2><p>参考图压缩只作用于发往绘图节点的副本（出站前一次，重试复用同一份）；参考图文字降级只在节点明确拒绝参考图时改走纯文字重试，识图提示词独立于绘图提示；百度合组是成品图的两级后处理：清晰度增强（尺寸不变）之后可选无损放大（长宽各 2×），两级共用一对 Key、一组超时与代理开关，任一级失败都保留上一级产物。三组都不改变本地 inputs/ 原素材与最终出图数量。</p></div>${groups.map(groupCard).join('')}`;
+  root.innerHTML=`<div class="groups-head"><h2>插件配置</h2><p>参考图与成品图：压缩、降级与百度增强。压缩只作用于出站副本；文字降级仅在节点明确拒绝参考图时重试。百度先增强，再按配置无损放大；共用凭据，任一级失败都保留上一级产物。</p></div>${groups.map(groupCard).join('')}`;
+  for(const input of root.querySelectorAll?.('input[type="password"][data-group-field]')||[]){
+    input.value=groupState(input.closest('[data-payload]').dataset.payload)[input.dataset.groupField]||'';
+  }
+}
+
+function refreshGroupDependencies(){
+  const groups=state.catalog.groups||[];
+  for(const card of $('#config-groups').querySelectorAll?.('[data-payload]')||[]){
+    const group=groups.find(item=>item.payload===card.dataset.payload);
+    if(!group?.depends_on)continue;
+    const blocked=groupBlocked(group);
+    card.classList.toggle('is-blocked',blocked);
+    const fields=card.querySelector('.group-fields');
+    fields?.classList.toggle('is-blocked',blocked);
+    const hint=card.querySelector('.group-dependency');
+    if(hint)hint.hidden=!blocked;
+    for(const input of fields?.querySelectorAll('[data-group-field], [data-group-clear]')||[])input.disabled=blocked;
+  }
+}
+function refreshProviderHeader(node,item,index){
+  const title=node?.querySelector('.provider-title-line');
+  if(title)title.innerHTML=`<strong>${escapeHtml(item.id||'（未命名）')}</strong>${providerBadges(item,index)}`;
+  const meta=node?.querySelector('.node-meta');
+  if(meta)meta.innerHTML=providerMeta(item,index);
+  const toggle=node?.querySelector('[data-primary]');
+  if(toggle){
+    toggle.className=`primary-toggle ${item.primary?'active':item.complete?'complete':'incomplete'}`;
+    toggle.textContent=item.primary?'★':'●';
+    toggle.setAttribute('aria-label',item.primary?'主节点':'设置为主节点');
+    toggle.title=item.primary?'':'设置为主节点';
+  }
+}
+function refreshSavedPrimary(){
+  if(state.primaryChosen)return;
+  // Provider toggles return one value, not a replacement snapshot. Derive effective
+  // primary from the saved rows without letting an unsaved address/model rewrite it.
+  const available=state.providers.filter(item=>{
+    const stored=state.providerBaselines.get(item.id);
+    return !item.isNew&&stored?.enabled&&stored.complete;
+  });
+  const next=available.find(item=>item.id===state.storedPrimaryNode)||available.sort((left,right)=>
+    Number(state.providerBaselines.get(left.id).fallback_order||0)-Number(state.providerBaselines.get(right.id).fallback_order||0))[0];
+  state.primary=next?.id||'';
+  state.providers.forEach((item,index)=>{
+    item.primary=item===next;
+    item.primary_disabled=Boolean(state.storedPrimaryNode&&item.id===state.storedPrimaryNode&&item!==next);
+    refreshProviderHeader(providerNode(item),item,index);
+  });
+  renderProviderSummary();
+}
+function syncSwitch(target,value,pending){
+  if(!target)return;
+  target.checked=value;
+  target.setAttribute('aria-checked',String(value));
+  target.setAttribute('aria-disabled',String(pending));
+  target.setAttribute('aria-busy',String(pending));
+}
+async function commitToggle({key,body,baseline,readTarget,apply,onPending}){
+  const previous=Boolean(baseline[body.field]);
+  const active=state.pendingToggles.get(key);
+  if(active||providerWriteBusy()||previous===body.value){
+    syncSwitch(readTarget(),active?.value??previous,Boolean(active));
+    return;
+  }
+  state.pendingToggles.set(key,{value:body.value});
+  syncSwitch(readTarget(),body.value,true);
+  onPending?.();
+  setDirty(state.dirty);
+  let value=previous;
+  try{
+    const result=await apiPost('providers/toggle',body);
+    const receipt=result.data??result;
+    if(receipt.success!==true)throw new Error(receipt.message||'开关保存失败，请重试。');
+    if(receipt.field!==body.field||typeof receipt.value!=='boolean')throw new Error('开关回执无效，请刷新核对。');
+    value=receipt.value;
+    baseline[body.field]=value;
+    apply(value);
+    notifyProvider(receipt.message&&receipt.message!=='ok'?receipt.message:'开关已保存。');
+  }catch(error){
+    notifyProvider(error.message||'开关保存失败，请重试。',true);
+  }finally{
+    state.pendingToggles.delete(key);
+    syncSwitch(readTarget(),value,false);
+    onPending?.();
+    setDirty(state.dirty);
+  }
+}
+function toggleProviderField(target){
+  const node=target.closest('.provider-node');
+  const item=state.providers[Number(node?.dataset.index)];
+  if(!item||target.disabled)return;
+  const field=target.dataset.field;
+  if(item.isNew){
+    syncProviderField(target);
+    syncSwitch(target,Boolean(item[field]),false);
+    if(field==='enabled')refreshProviderHeader(node,item,Number(node.dataset.index));
+    return;
+  }
+  const baseline=state.providerBaselines.get(item.id);
+  if(!baseline){syncSwitch(target,Boolean(item[field]),false);return}
+  if(field==='enable_proxy'&&Boolean(target.checked)!==Boolean(item[field]))invalidateProbe(item,node);
+  return commitToggle({
+    key:nodeToggleKey(item,field),body:{id:item.id,field,value:Boolean(target.checked)},baseline,
+    readTarget:()=>providerNode(item)?.querySelector(`[data-field="${field}"]`)||target,
+    onPending:field==='enable_proxy'?()=>showProbe(providerNode(item),item):null,
+    apply:value=>{
+      item[field]=value;
+      if(field==='enable_proxy')invalidateProbe(item,providerNode(item));
+      if(field==='enabled'){
+        if(state.primaryChosen)refreshProviderHeader(providerNode(item),item,state.providers.indexOf(item));
+        else refreshSavedPrimary();
+      }
+    }
+  });
+}
+function toggleGroupField(target){
+  const payload=target.closest('[data-payload]')?.dataset.payload;
+  const group=(state.catalog.groups||[]).find(item=>item.payload===payload);
+  const field=group?.fields?.find(item=>item.key===target.dataset.groupField);
+  const baseline=state.groupBaselines.get(payload);
+  if(!isGroupToggle(field)||!baseline)return;
+  if(groupBlocked(group)){syncSwitch(target,Boolean(baseline[field.key]),false);return}
+  return commitToggle({
+    key:groupToggleKey(payload,field.key),body:{group:payload,field:field.key,value:Boolean(target.checked)},baseline,
+    readTarget:()=>groupControl(payload,field.key)||target,
+    apply:value=>{
+      groupState(payload)[field.key]=value;
+      refreshGroupDependencies();
+    }
+  });
 }
 
 /* ---------------------------------------------------------------- 节点同步与保存 */
 function syncProviderField(target){
-  if(state.providerRenaming||state.providerSaving)return;
+  if(providerWriteBusy())return;
   const node=target.closest('.provider-node');
   if(!node)return;
   const index=Number(node.dataset.index);
   const item=state.providers[index];
+  if(!item)return;
   const field=target.dataset.field;
+  const before=item[field];
   const oldId=item.id;
   let value=target.type==='checkbox'?Boolean(target.checked):target.value;
   if(['available_models','api_keys'].includes(field))value=lineList(target.value);
@@ -676,6 +1007,9 @@ function syncProviderField(target){
     if(!currentUrl||(previousDefault&&currentUrl===previousDefault))item.base_url=defaultBaseUrl(value);
   }
   item[field]=value;
+  if(field==='api_keys')item.apiKeyInput=target.value;
+  const changed=Array.isArray(value)?JSON.stringify(value)!==JSON.stringify(before):value!==before;
+  if(changed&&['api_type','base_url','api_keys','enable_proxy','clear_api_keys','astrbot_provider_id'].includes(field))invalidateProbe(item,node);
   if(field==='id'){
     if(state.primary===oldId)state.primary=item.id;
     // FF-07：只改标题，不替换正在输入的 input（否则连续键入会丢字符与光标）。
@@ -691,17 +1025,16 @@ function syncProviderField(target){
     const thinking=node.querySelector('[data-thinking-hint]');
     if(thinking)thinking.innerHTML=thinkingHint(item);
   }
-  if(['api_type','enabled','astrbot_provider_id','thinking'].includes(field)){
-    const title=node.querySelector('.provider-title-line');
-    if(title)title.innerHTML=`<strong>${escapeHtml(item.id)}</strong>${providerBadges(item,index)}`;
-    const meta=node.querySelector('.node-meta');
-    if(meta)meta.innerHTML=providerMeta(item,index);
-    const toggle=node.querySelector('[data-primary]');
-    if(toggle&&!item.primary)toggle.className=`primary-toggle ${item.complete?'complete':'incomplete'}`;
+  const reentry=node.querySelector('[data-key-reentry]');
+  if(reentry){
+    reentry.hidden=!keysNeedReentry(item);
+    reentry.textContent=reentry.hidden?'':`目标主机已从「${item.base_url_saved}」改到「${item.base_url}」：请重新填写 API Key（或勾选清空）。`;
   }
+  if(['api_type','enabled','astrbot_provider_id','thinking','base_url','api_keys','clear_api_keys','model'].includes(field))refreshProviderHeader(node,item,index);
+  if(field==='available_models')syncProbeAddButtons(node,item);
 }
 function syncGroupField(target){
-  if(state.providerRenaming||state.providerSaving)return;
+  if(providerWriteBusy())return;
   const card=target.closest('[data-payload]');
   if(!card)return;
   const payload=card.dataset.payload;
@@ -710,8 +1043,9 @@ function syncGroupField(target){
   if(clearFlag){
     values[`clear_${clearFlag}`]=Boolean(target.checked);
     if(target.checked)values[clearFlag]='';
+    const input=groupControl(payload,clearFlag);
+    if(input&&target.checked)input.value='';
     setDirty(true);
-    renderGroups();
     return;
   }
   const fieldKey=target.dataset.groupField;
@@ -721,7 +1055,11 @@ function syncGroupField(target){
   if(field&&field.secret){
     // 密钥只进内存待提交，不进 DOM 回显；非空输入会自动撤销“清除”勾选。
     values[fieldKey]=String(value||'');
-    if(String(value||''))values[`clear_${fieldKey}`]=false;
+    if(String(value||'')){
+      values[`clear_${fieldKey}`]=false;
+      const clear=card.querySelector?.(`[data-group-clear="${attr(fieldKey)}"]`);
+      if(clear)clear.checked=false;
+    }
     setDirty(true);
     return;
   }
@@ -742,7 +1080,7 @@ function syncGroupField(target){
   values[fieldKey]=value;
   if(target.type==='checkbox')target.setAttribute('aria-checked',String(Boolean(target.checked)));
   setDirty(true);
-  if(fieldKey==='enable'||(field&&field.control==='provider_select'))renderGroups();
+  if(fieldKey==='enable'||(field&&field.control==='provider_select'))refreshGroupDependencies();
 }
 function buildProviderPayload(){
   const payload={
@@ -797,8 +1135,15 @@ function buildProviderPayload(){
 }
 function pendingClearNodes(){return state.providers.filter(item=>item.clear_api_keys&&item.api_keys_configured)}
 function cancelClearFlags(){
-  for(const item of state.providers)item.clear_api_keys=false;
-  renderProviders();
+  for(const item of state.providers){
+    if(!item.clear_api_keys)continue;
+    const node=providerNode(item);
+    const control=node?.querySelector('[data-field="clear_api_keys"]');
+    if(control){
+      control.checked=false;
+      syncProviderField(control);
+    }else item.clear_api_keys=false;
+  }
 }
 function clearConfirmMessage(nodes){
   // FF-R2-01：确认文案必须区分 HTTP 与 native —— 前者清空后会被强制停用，
@@ -810,47 +1155,58 @@ function clearConfirmMessage(nodes){
   if(native.length)lines.push(`原生节点（${native.join('、')}）：只清空休眠的 HTTP API Key；原生 Provider 鉴权、节点启停与流式设置保持不变。`);
   return `${lines.join('\n')}\n\n清空后不可恢复，确认继续？`;
 }
-async function saveProviderConfig(){
-  if(state.providerSaving||state.providerRenaming)return;
+async function saveProviderConfig(initiator){
+  if(providerWriteBusy()||state.pendingToggles.size)return;
   if(state.providers.some(item=>item.isNew&&state.originalIds.has(item.id))){
-    notify('新节点不能使用待删除的 ID，请先保存删除或使用其他 ID',true);return;
+    notifyProvider('新节点不能使用待删除的 ID，请先保存删除或使用其他 ID',true);return;
   }
   // FF-R2-01：确认后保留 clear_api_keys 到 POST；成功回包前不本地清空/改启停。
   // 取消则复位临时标志并零 POST。
   const clearing=pendingClearNodes();
-  if(clearing.length&&!await confirmAction(clearConfirmMessage(clearing),'确认清空')){
-    cancelClearFlags();
-    notify('已取消清空密钥；未发送任何清空请求',false);
-    return;
+  if(clearing.length){
+    state.providerConfirming=true;
+    setDirty(state.dirty);
+    let accepted;
+    try{accepted=await confirmAction(clearConfirmMessage(clearing),'确认清空')}
+    finally{state.providerConfirming=false;setDirty(state.dirty)}
+    if(!accepted){
+      cancelClearFlags();
+      notifyProvider('已取消清空密钥；未发送任何清空请求');
+      return;
+    }
   }
   const reentry=state.providers.filter(item=>keysNeedReentry(item)&&!lineList(item.api_keys).length&&!item.clear_api_keys);
   if(reentry.length){
-    notify(`节点「${reentry.map(item=>item.id).join('、')}」的目标主机已变更：请重新填写 API Key（或勾选清空）后再保存；不会把既有密钥发往新主机`,true);
+    notifyProvider(`节点「${reentry.map(item=>item.id).join('、')}」的目标主机已变更：请重新填写 API Key（或勾选清空）后再保存；不会把既有密钥发往新主机`,true);
     return;
   }
-  const panel=$('#tab-providers');
+  const wasFocused=initiator&&initiator===document.activeElement;
+  const editable=$('#provider-editor');
   state.providerSaving=true;
-  if(panel)panel.inert=true;
+  if(editable)editable.inert=true;
   setDirty(state.dirty);
   try{
     const result=await apiPost('providers/save',buildProviderPayload());
-    if(!result.success){notify(result.message||'保存失败',true);return}
+    if(!result.success){notifyProvider(result.message||'保存失败',true);return}
     applyProviderReceipt(result);
     setDirty(false);
     const warningCount=state.warnings.length;
-    notify(warningCount?`节点配置已保存（${warningCount} 条提示见下方）`:'节点配置已保存',false);
+    notifyProvider(warningCount?`节点配置已保存（${warningCount} 条提示见下方）`:'节点配置已保存');
     renderWarnings();
   }finally{
     state.providerSaving=false;
-    if(panel)panel.inert=false;
+    if(editable)editable.inert=false;
     setDirty(state.dirty);
+    if(wasFocused&&!state.dirty&&(document.activeElement===document.body||document.activeElement===initiator)){
+      (initiator.dataset.providerSave!==undefined?$('#provider-save-state'):$('#notice'))?.focus({preventScroll:true});
+    }
   }
 }
 async function removeProvider(index){
   const item=state.providers[index];
-  if(!item||state.providerSaving||state.providerRenaming)return;
+  if(!item||providerWriteBusy())return;
   if(!item.isNew&&!await confirmAction(`将节点「${item.id}」标记为删除？点击“保存配置”后才会删除。`))return;
-  if(state.providerSaving||state.providerRenaming||state.providers[index]!==item)return;
+  if(providerWriteBusy()||state.providers[index]!==item)return;
   state.providers.splice(index,1);
   state.expanded=new Set([...state.expanded].filter(i=>i!==index).map(i=>i>index?i-1:i));
   if(state.primary===item.id){
@@ -869,7 +1225,8 @@ async function removeProvider(index){
 }
 async function renameProvider(index,rawId){
   const item=state.providers[index];
-  if(!item||item.isNew||state.providerSaving||state.providerRenaming)return;
+  if(!item||item.isNew||providerWriteBusy())return;
+  if(state.pendingToggles.size){notifyProvider('正在保存开关，请稍候再改名。',true);return}
   if(state.dirty){notify('请先保存其他配置更改，再单独改名',true);return}
   const newId=String(rawId||'').trim();
   if(!newId||[...newId].length>128||/[\\/\x00-\x1f\x7f-\x9f]/.test(newId)){
@@ -903,6 +1260,10 @@ function renderChatProviderOptions(items){
 }
 function applySnapshot(result){
   state.providers=Array.isArray(result.providers)?result.providers.map(normalizeProvider):[];
+  state.providerBaselines=new Map(state.providers.map(item=>[item.id,{
+    api_type:item.api_type,enabled:item.enabled,enable_proxy:Boolean(item.enable_proxy),stream:Boolean(item.stream),
+    complete:item.complete,fallback_order:item.fallback_order
+  }]));
   state.primary=result.primary_provider_id||'';
   state.storedPrimary=result.stored_primary_provider_id||'';
   state.storedPrimaryNode=result.stored_primary_node_id||state.storedPrimary;
@@ -911,10 +1272,16 @@ function applySnapshot(result){
   state.primaryChosen=false;
   state.catalog=result.catalog||{version:1,api_types:[],groups:[],thinking_values:[],thinking_labels:{}};
   state.groupValues={};
+  state.groupBaselines=new Map();
   for(const group of (state.catalog.groups||[])){
     const raw=result[group.payload];
     const values=raw&&typeof raw==='object'?{...raw}:{};
+    const toggles={};
     for(const field of (group.fields||[])){
+      if(isGroupToggle(field)){
+        values[field.key]=Boolean(values[field.key]??field.default);
+        toggles[field.key]=values[field.key];
+      }
       if(!field.secret)continue;
       // 只保留“是否已配置”，把值永远清成空串：页面不持有密钥副本。
       values[`${field.key}_configured`]=Boolean(values[`${field.key}_configured`]);
@@ -922,6 +1289,7 @@ function applySnapshot(result){
       values[`clear_${field.key}`]=false;
     }
     state.groupValues[group.payload]=values;
+    state.groupBaselines.set(group.payload,toggles);
   }
   state.optimizerProviderId=result.optimizer_provider_id||'';
   state.visionProviderId=result.vision_provider_id||'';
@@ -1050,9 +1418,28 @@ document.addEventListener('click',async event=>{
   const step=event.target.closest('[data-quota-step]');
   if(step){const row=step.closest('[data-quota-index]');const item=state.quotas[Number(row.dataset.quotaIndex)];item.quota=Math.max(0,(Number(item.quota)||0)+Number(step.dataset.quotaStep));row.querySelector('[data-quota-field="quota"]').value=item.quota;setQuotaDirty(true);return}
   const primary=event.target.closest('[data-primary]');
-  if(primary){if(state.providerRenaming)return;const index=Number(primary.dataset.primary);state.primary=state.providers[index].id;state.primaryChosen=true;setDirty(true);if(state.providers[index].enabled===false)notify('该节点已停用：保存后不会参与调用，启用后才会生效',false);renderProviders();return}
+  if(primary){
+    if(providerWriteBusy())return;
+    const index=Number(primary.dataset.primary);
+    const item=state.providers[index];
+    if(!item)return;
+    state.primary=item.id;
+    state.primaryChosen=true;
+    setDirty(true);
+    if(item.enabled===false)notify('该节点已停用：保存后不会参与调用，启用后才会生效',false);
+    renderProviderSummary();
+    return;
+  }
   const expand=event.target.closest('[data-expand]');
-  if(expand){const index=Number(expand.dataset.expand);if(state.expanded.has(index))state.expanded.delete(index);else state.expanded.add(index);expand.closest('.provider-node').classList.toggle('expanded');return}
+  if(expand){
+    const index=Number(expand.dataset.expand);
+    const opening=!state.expanded.has(index);
+    if(opening)state.expanded.add(index);else state.expanded.delete(index);
+    expand.closest('.provider-node').classList.toggle('expanded',opening);
+    expand.setAttribute('aria-expanded',String(opening));
+    expand.setAttribute('aria-label',opening?'收起节点配置':'展开节点配置');
+    return;
+  }
   const deleteButton=event.target.closest('[data-delete]');
   if(deleteButton){
     const personaId=renderedGalleryTarget('删除参考图');
@@ -1080,22 +1467,54 @@ $('#provider-list').addEventListener('submit',event=>{
   event.preventDefault();
   renameProvider(Number(form.dataset.providerRename),form.elements.new_id.value).catch(e=>notify(e.message,true));
 });
+$('#provider-list').addEventListener('click',event=>{
+  const control=event.target.closest('[data-provider-test], [data-probe-use], [data-probe-add], input[aria-disabled="true"]');
+  if(!control)return;
+  if(control.getAttribute('aria-disabled')==='true'){event.preventDefault();return}
+  const node=control.closest('.provider-node');
+  const item=state.providers[Number(node?.dataset.index)];
+  if(control.dataset.providerTest!==undefined)testProvider(node,item);
+  else if(control.dataset.probeUse!==undefined)applyProbeModel(node,item,control,'model');
+  else if(control.dataset.probeAdd!==undefined)applyProbeModel(node,item,control,'available_models');
+});
 $('#provider-list').addEventListener('input',event=>{
+  const {target}=event;
+  if(target.dataset.probeFilter!==undefined){
+    const node=target.closest('.provider-node');
+    const item=state.providers[Number(node?.dataset.index)];
+    const probe=providerProbes.get(item);
+    if(probe?.kind==='success'){
+      probe.filter=target.value;
+      updateProbeRows(node,item);
+    }
+    return;
+  }
   // A native picker only commits on change; never rebuild it during input.
-  if(event.target.dataset.field&&event.target.tagName!=='SELECT'&&event.target.type!=='checkbox')syncProviderField(event.target);
+  if(target.dataset.field&&target.tagName!=='SELECT'&&target.type!=='checkbox')syncProviderField(target);
 });
 $('#provider-list').addEventListener('change',event=>{
-  if(event.target.dataset.field)syncProviderField(event.target);
+  const {target}=event;
+  if(NODE_TOGGLE_FIELDS.has(target.dataset.field))toggleProviderField(target);
+  else if(target.dataset.field)syncProviderField(target);
+});
+$('#config-groups').addEventListener('click',event=>{
+  if(event.target.matches('input[aria-disabled="true"]'))event.preventDefault();
+});
+$('#config-groups').addEventListener('input',event=>{
+  const {target}=event;
+  if(target.dataset.groupField&&target.tagName!=='SELECT'&&!['number','checkbox'].includes(target.type))syncGroupField(target);
 });
 $('#config-groups').addEventListener('change',event=>{
-  if(event.target.dataset.groupField||event.target.dataset.groupClear)syncGroupField(event.target);
-  if(!state.providerRenaming&&!state.providerSaving&&event.target.matches('[data-fallback-vision]')){
-    syncVisionProvider(event.target.value);
-  }
+  const {target}=event;
+  if(target.dataset.groupField&&target.type==='checkbox')toggleGroupField(target);
+  else if(target.dataset.groupField||target.dataset.groupClear)syncGroupField(target);
+  else if(!providerWriteBusy()&&target.matches('[data-fallback-vision]'))syncVisionProvider(target.value);
 });
-$('#save-config').addEventListener('click',()=>saveProviderConfig().catch(e=>notify(e.message,true)));
+const onSaveProvider=event=>saveProviderConfig(event?.currentTarget).catch(e=>notifyProvider(e.message||'保存失败',true));
+$('#save-config').addEventListener('click',onSaveProvider);
+$('[data-provider-save]')?.addEventListener('click',onSaveProvider);
 $('#add-provider').addEventListener('click',()=>{
-  if(state.providerRenaming||state.providerSaving)return;
+  if(providerWriteBusy())return;
   let number=state.providers.length+1;
   let id=`provider_${number}`;
   const ids=new Set([...state.originalIds,...state.providers.map(item=>item.id)]);
@@ -1108,6 +1527,7 @@ $('#add-provider').addEventListener('click',()=>{
   state.expanded.add(state.providers.length-1);
   setDirty(true);
   renderProviders();
+  providerNode(added)?.querySelector('[data-field="id"]')?.focus();
 });
 $('#quota-list').addEventListener('input',event=>{if(event.target.dataset.quotaField)syncQuotaField(event.target)});
 $('#quota-list').addEventListener('change',event=>{if(event.target.dataset.quotaField)syncQuotaField(event.target)});
@@ -1125,7 +1545,7 @@ $('#upload').addEventListener('click',()=>{uploadReferences().catch(error=>notif
 window.addEventListener('beforeunload',event=>{if(!state.dirty&&!state.quotaDirty)return;event.preventDefault();event.returnValue=''});
 
 /* 测试钩子：Node vm 回归直接调用真实渲染/装配逻辑（对线上无副作用）。 */
-window.__imagoWebui={state,catalogEntry,catalogLabel,protocolOf,defaultBaseUrl,requiresBaseUrl,requiresApiKeys,requiresProviderId,urlOrigin,keysNeedReentry,providerComplete,thinkingCapText,thinkingValues,thinkingLabel,normalizeProvider,renderProviders,renderGroups,groupState,buildProviderPayload,applySnapshot,syncProviderField,syncGroupField,clearConfirmMessage,loadPersonaDetail,renderGallery,readFile,uploadReferences,sameFiles,beginPersonaRequest,personaRequestCurrent,personaRequestSeq:()=>personaRequestSeq,renderedPersonaTarget,renderedGalleryTarget,loadPersonas,createLocalPersona,deleteLocalPersona,loadTasks,openLightbox,closeLightbox,removeProvider,renameProvider,removeQuota,saveQuotas};
+window.__imagoWebui={state,catalogEntry,catalogLabel,protocolOf,defaultBaseUrl,requiresBaseUrl,requiresApiKeys,requiresProviderId,urlOrigin,keysNeedReentry,providerComplete,thinkingCapText,thinkingValues,thinkingLabel,normalizeProvider,renderProviders,renderGroups,groupState,buildProviderPayload,applySnapshot,syncProviderField,syncGroupField,clearConfirmMessage,loadPersonaDetail,renderGallery,readFile,uploadReferences,sameFiles,beginPersonaRequest,personaRequestCurrent,personaRequestSeq:()=>personaRequestSeq,renderedPersonaTarget,renderedGalleryTarget,loadPersonas,createLocalPersona,deleteLocalPersona,loadTasks,openLightbox,closeLightbox,removeProvider,renameProvider,removeQuota,saveQuotas,buildProbePayload,testProvider,toggleProviderField,toggleGroupField};
 
 (async()=>{
   try{

@@ -1,33 +1,42 @@
 # AstrBot 插件页浏览器回归
 
-在插件仓库根目录运行。需要 Node.js 22、Playwright Core 与匹配的 Chromium，以及可导入插件依赖、Quart 和 Hypercorn 的开发 Python 环境。SDK 必须显式指向 **开发机上独立的 AstrBot v4.30.3 源码 checkout** 中的 `astrbot/dashboard/plugin_page_bridge.js`；不需要启动 AstrBot，也不要指向运行中的宿主环境。
+需要 Node.js 22+、Playwright Core 与匹配的 Chromium，以及可导入插件依赖、Quart 和 Hypercorn 的开发 Python 环境。请使用**独立的 AstrBot v4.30.3 源码检出和开发虚拟环境**，不需要启动 AstrBot，也不要指向正在运行的宿主环境。
+
+从插件仓库根目录执行：
 
 ```bash
-ASTRBOT_PAGE_SDK=/path/to/dev-astrbot-4.30.3/astrbot/dashboard/plugin_page_bridge.js \
+ASTRBOT_DEV=/path/to/isolated/astrbot-4.30.3
+ASTRBOT_PAGE_SDK="$ASTRBOT_DEV/astrbot/dashboard/plugin_page_bridge.js" \
 IMAGO_BROWSER_PYTHON=/path/to/dev-venv/bin/python \
-IMAGO_BROWSER_PLAYWRIGHT=/path/to/node_modules/playwright-core \
-IMAGO_BROWSER_CHROMIUM=/path/to/chrome \
-node test/browser/run.cjs
+IMAGO_BROWSER_PLAYWRIGHT=/opt/pw-mcp/node_modules/playwright-core \
+IMAGO_BROWSER_CHROMIUM="$HOME/.cache/ms-playwright/chromium-1228/chrome-linux64/chrome" \
+bash test/browser/run-isolated.sh
 ```
 
-Python 默认 `python3`；Playwright Core 默认从 `/opt/pw-mcp/node_modules/playwright-core`（如存在）或 Node 的模块搜索路径解析；Chromium 默认尝试复用 `~/.cache/ms-playwright/chromium-1228/chrome-linux64/chrome`，缓存不存在时由 Playwright 查找随其安装的浏览器。命令末尾可追加一个或多个场景名（例如 `providers-get personas-and-media`）。
+脚本需要 `git`、`rsync`、`ip`、`unshare` 以及创建网络命名空间的权限。它把当前工作目录中的 Git 已跟踪文件及未忽略的新文件复制到新建的 `mktemp` 物理目录（包括未提交修改）；Chromium 和 Quart 跑在仅有 `lo` 的网络命名空间，使用空白 HOME、TMPDIR 与环境变量白名单。测试结束只保留打印出的物理副本目录，以便核验。也可在已有同等隔离环境的物理副本内直接执行 `node test/browser/run.cjs`；此时仍需传入 SDK 和其他开发资源的位置。两条命令末尾均可追加场景名（如 `providers-probe-touch-360 providers-toggle-rollback`）。
+
+`ASTRBOT_PLUGIN_VIEW_FRAME` 默认由 SDK 路径推导为同一 checkout 下的 `dashboard/src/components/plugins/PluginViewFrame.vue`；单独挂载两个文件时请显式设定。宿主源文件必须带 v4.30.3 的桥接结构及沙箱属性，否则夹具拒绝启动。
 
 ## 测试边界
 
-- Chromium 加载仓库中的实际插件页和未修改的真实 SDK。最小父页面复现 AstrBot v4.30.3 `PluginViewFrame.vue` 的 iframe 沙箱与 `api:get` / `api:post` 消息协议，通过浏览器 `postMessage` 收发；父页面检查消息来源，且成功响应实际执行 `response.data?.data ?? response.data`。断言 iframe 确实为不透明来源。没有运行完整 Vue Dashboard，侧栏验收限于插件页内侧栏；没有使用 v4.29.0 模拟插件页支持。
-- 默认请求通过随机的 `127.0.0.1` HTTP 端口进入实际 Quart `PageAPI` 处理函数。Persona、额度和凭据绑定使用实际存储；配置容器、Provider 元信息、宿主人设列表及重建模型结果是确定性的合成 fixture。测试使用并自动释放临时目录，不读取真实凭据或访问宿主服务。`providers/primary` 不是此 WebUI 调用的路径；选主通过 `providers/save` 提交。
-- 只有四个响应形状场景会在浏览器传输层替换单一端点的响应：HTTP 200 的 `success: false` 或缺少 `success`，其余仍走真实服务。这与 `providers-error` 从真实 `PageAPI` 产生的 HTTP 500 不同。
-- 浏览器上下文拦截非本回归 loopback 源的网络请求。无截图、trace、HAR、请求或响应正文、URL token、密钥、聊天内容和图片日志；仅输出场景名及固定失败标签。
+- Chromium 加载真实插件页面、未修改的 SDK 字节；最小父页面运行从 **外部** AstrBot v4.30.3 `PluginViewFrame.vue` 在内存提取的 `api:get` / `api:post` 原式代码（来源窗口、消息来源和请求派发、Axios 成功展开 `response.data?.data ?? response.data` 与错误回复）。仅将 Axios 的 HTTP 传输接到 loopback，模板采用真实沙箱 / referrerpolicy；实际断言 `event.origin === 'null'` 和父页不可访问子文档，**无 `allow-modals` 或 `allow-same-origin`**。没有运行 Vue Dashboard、Axios 鉴权链、AstrBot 实例或其他桥接动作，也不包含任何上游源码或摘录。
+- 默认请求经临时 `127.0.0.1` 端口进入真实 Quart `PageAPI`。Persona、额度、凭据绑定使用实际存储；配置容器写入临时 JSON，可回读磁盘、比较只变更的字段路径及内存一致性。故障注入在首次配置写入磁盘后抛错，回滚由业务代码完成。配置值和凭据不经观测端点返回；不记录请求/响应正文、日志、HAR、trace、截图、图片或用户数据。
+- `providers/test` 执行真实验证、凭据复用判断、列表解析和状态处理；仅替换上游 DNS 和 HTTP 客户端为无网络的合成响应，观测解析及请求次数。测试不连接真实上游、不出图。`providers/toggle` 执行真实单字段更新与落盘。只有旧的四个响应格式场景拦截单个浏览器 HTTP 响应，其他场景均不伪造插件端点。
 
 ## 场景
 
 | 场景 | 关键断言 |
 | --- | --- |
-| `providers-get` | 节点、真实协议目录、AstrBot Provider 选项通过宿主解包后显示。 |
-| `providers-empty` / `providers-error` | 真实空列表允许新增；真实 HTTP 500 显示读取错误，不伪装成空列表。 |
+| `providers-get` | 节点、真实协议目录、AstrBot Provider 选项通过宿主原式解包后显示。 |
+| `providers-empty` / `providers-error` | 真实空列表允许新增；真实 HTTP 500 显示错误，不伪装为空列表。 |
 | `providers-get-business-rejected` / `providers-get-missing-success` | HTTP 200 不代表业务成功；两种响应均不渲染为空列表。 |
 | `providers-save-business-rejected` / `providers-save-missing-success` | HTTP 200 业务拒绝和格式错误均保留本地草稿。 |
-| `providers-writes` | 真实保存与独立改名成功和服务器拒绝；更新快照、警告、凭据绑定/迁移回执，重新加载仍可读，删除改名后的节点会清除其绑定。 |
-| `confirmations` | 清空凭据、删除节点和额度记录在文档内确认；取消无请求，分阶段提交并回读。 |
-| `personas-and-media` | 宿主人设、本地角色新建和确认删除、手工摘要与重建、参考图真实上传/删除、任务列表；参考图和任务图均验证缩略/原图解码尺寸。 |
-| `desktop-controls` / `android-touch-controls` | 桌面和 Android 窄屏触摸模拟下侧栏可用、页面无横溢出，协议、Provider 和识图下拉变更后同一 DOM 节点保持焦点。 |
+| `providers-writes` | 真实保存、改名与拒绝；凭据绑定迁移、删除清理和刷新回读。 |
+| `confirmations` | 清空凭据、删除节点和额度记录在文档内确认；取消无写入。 |
+| `personas-and-media` | 宿主人设、本地角色新建/删除、摘要保存和重建、参考图上传/删除、任务列表与图片解码。 |
+| `desktop-controls` / `android-touch-controls` | 桌面和 Android 窄屏触摸模拟下侧栏可用、无横向溢出，协议、Provider、识图下拉和焦点正常。 |
+| `providers-probe-desktop` / `providers-probe-touch-360` / `providers-probe-touch-393` | 1280 / 360 / 393 CSS 像素下探测、耗时、模型去重、搜索与点选；点选仅改草稿，底部保存后刷新可读。 |
+| `providers-probe-auth-failure` | 上游合成 401：界面显示拒绝并清空候选，不重试、不落盘。 |
+| `providers-probe-unsupported-and-cross-origin` | 不支持的协议不会解析/出站；改址无新 Key 时 UI 不发 POST，直接通过同一不透明 iframe 的 SDK 发请求也由真实 API 拒绝，两层均无出站。 |
+| `providers-immediate-toggles-and-drafts` | 启用、流式、代理、参考图压缩及 debug 各只落盘一个目标字段，焦点和不相关草稿不动；新节点开关无后端写。 |
+| `providers-toggle-rollback` | 配置写入后故意失败，真实 HTTP 500；界面、内存和磁盘恢复，草稿保留，刷新仍为旧值。 |

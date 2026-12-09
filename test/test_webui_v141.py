@@ -228,11 +228,11 @@ def read_disk(env_disk):
 
 # ---------------------------------------------------------------- catalog
 class TestCompressCatalog:
-    def test_catalog_lists_the_three_v143_groups(self, env):
+    def test_catalog_preserves_v143_group_order_before_task(self, env):
         catalog = get_state(env)["catalog"]
         keys = [group["key"] for group in catalog["groups"]]
-        # 三组并存、顺序稳定（降级 → 压缩 → 百度），不夹带已退役的实验组。
-        assert keys == [FALLBACK_GROUP, COMPRESS_GROUP, BAIDU_GROUP]
+        # 参考图/百度配置顺序保持；v1.5.3 仅追加任务组，不带已退役的实验组。
+        assert keys == [FALLBACK_GROUP, COMPRESS_GROUP, BAIDU_GROUP, "task_config"]
 
         group = next(item for item in catalog["groups"] if item["key"] == COMPRESS_GROUP)
         assert group["payload"] == COMPRESS_PAYLOAD

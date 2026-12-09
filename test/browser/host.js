@@ -1,67 +1,51 @@
-// Loopback parent for the api:get/api:post slice of PluginViewFrame.vue.
-// Leave the actual iframe SDK unmodified. Store only counters, never payloads.
+// Test-only adapter around the external Dashboard's original message handlers.
+// No Vue app/build or AstrBot credentials are needed; only these two API actions run.
 (() => {
   const iframe = document.querySelector('iframe');
-  const channel = 'astrbot-plugin-page';
-  const origin = window.location.origin;
+  const iframeRef = {value: iframe};
+  const pluginName = {value: 'imago_fusion'};
   const allowed = new Set([
-    'providers', 'providers/save', 'providers/rename',
+    'providers', 'providers/save', 'providers/rename', 'providers/test', 'providers/toggle',
     'quotas', 'quotas/save', 'personas', 'personas/create', 'personas/delete',
     'detail', 'upload', 'delete', 'preview', 'rebuild', 'summary', 'tasks', 'task-image',
   ]);
+  const apiPrefix = '/api/v1/plugins/extensions/imago_fusion/';
   const stats = Object.create(null);
+  const bump = key => { stats[key] = (stats[key] || 0) + 1; };
   window.fixtureCount = (method, endpoint, status) => stats[`${method}:${endpoint}:${status}`] || 0;
-  let iframeMessageOrigin = null;
-  window.fixtureOpaque = () => iframeMessageOrigin === 'null' && iframe.contentDocument === null;
 
-  function post(payload) {
-    const target = iframeMessageOrigin && iframeMessageOrigin !== 'null' ? iframeMessageOrigin : '*';
-    iframe.contentWindow.postMessage({channel, ...payload}, target);
-  }
-  function sendContext() {
-    post({kind: 'context', context: {target: 'plugin_page', locale: 'zh-CN', isDark: false}});
-  }
-  async function request(message) {
-    const {requestId, endpoint, action} = message;
-    const reply = (ok, payload) => post({kind: 'response', requestId, ok, ...(ok ? {data: payload} : {error: payload})});
-    if (!requestId || !allowed.has(endpoint) || !['api:get', 'api:post'].includes(action)) {
-      reply(false, 'Unsupported fixture request');
-      return;
-    }
-    const url = new URL('/api/v1/plugins/extensions/imago_fusion/' + endpoint, origin);
-    const method = action === 'api:get' ? 'GET' : 'POST';
-    const started = `${method}:${endpoint}:0`;
-    stats[started] = (stats[started] || 0) + 1;
+  async function http(method, path, {params = {}, body} = {}) {
+    const endpoint = path.slice(apiPrefix.length);
+    if (!path.startsWith(apiPrefix) || !allowed.has(endpoint)) throw new Error('Unsupported fixture endpoint');
+    const url = new URL(path, window.location.origin);
+    for (const [key, value] of Object.entries(params)) url.searchParams.set(key, String(value));
     const options = {method, redirect: 'error'};
-    if (method === 'GET') {
-      for (const [key, value] of Object.entries(message.params || {})) url.searchParams.set(key, String(value));
-    } else {
+    if (body !== undefined) {
       options.headers = {'Content-Type': 'application/json'};
-      options.body = JSON.stringify(message.body || {});
+      options.body = JSON.stringify(body);
     }
-    try {
-      const http = await fetch(url, options);
-      const key = `${method}:${endpoint}:${http.status}`;
-      stats[key] = (stats[key] || 0) + 1;
-      const response = {data: await http.json()};
-      if (!http.ok || response.data?.status === 'error') {
-        reply(false, response.data?.message || 'Plugin request failed');
-        return;
-      }
-      reply(true, response.data?.data ?? response.data);
-    } catch {
-      reply(false, 'Plugin request failed');
-    }
+    bump(`${method}:${endpoint}:0`);
+    const result = await fetch(url, options);
+    bump(`${method}:${endpoint}:${result.status}`);
+    const response = {data: await result.json()};
+    if (!result.ok) throw Object.assign(new Error('Plugin fixture HTTP error'), {response});
+    return response;
   }
-  window.addEventListener('message', (event) => {
-    if (event.source !== iframe.contentWindow || (event.origin !== origin && event.origin !== 'null')) return;
-    if (iframeMessageOrigin && event.origin !== iframeMessageOrigin) return;
-    iframeMessageOrigin = event.origin;
-    const message = event.data;
-    if (message?.channel !== channel) return;
-    if (message.kind === 'ready') sendContext();
-    if (message.kind === 'request') void request(message);
-  });
-  iframe.addEventListener('load', sendContext);
-  iframe.src = '/pages/index.html';
+  const axios = {
+    get: (path, options) => http('GET', path, options),
+    post: (path, body) => http('POST', path, {body}),
+  };
+
+  // @fixture:dashboard-contract
+
+  function sendIframeContext() {
+    postToIframe({kind: 'context', context: {
+      pluginName: pluginName.value, pageName: 'webui', pageTitle: iframe.title,
+      target: 'plugin_page', locale: 'zh-CN', isDark: false,
+    }});
+  }
+  window.fixtureOpaque = () => iframeMessageOrigin === 'null' && iframe.contentDocument === null;
+  window.addEventListener('message', handleWindowMessage);
+  iframe.addEventListener('load', sendIframeContext);
+  iframe.src = '/pages/index.html?theme=light';
 })();
