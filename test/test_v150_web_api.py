@@ -285,7 +285,7 @@ def test_disabled_node_is_visible_and_can_be_deleted_with_receipt(env):
     assert result["bindings"]["forgotten"] == ["disabled"]
     assert result["data"] == {key: value for key, value in result.items() if key != "data"}
     assert result["data"]["success"] is True
-    assert plugin.store.get_primary_provider_id() == ""
+    assert plugin.store.get_primary_provider_id() == "live"
     assert [row["id"] for row in result["providers"]] == ["live"]
 
 
@@ -342,7 +342,7 @@ def test_disabled_template_primary_can_be_renamed_and_then_deleted(env):
     assert body["providers"][1]["primary_disabled"] is True
     status, body = call("providers/save", body={"deleted_provider_ids": ["renamed"]})
     assert status == 200, body
-    assert body["stored_primary_provider_id"] == ""
+    assert body["stored_primary_provider_id"] == "live"
     assert body["primary_provider_id"] == "live"
 
 

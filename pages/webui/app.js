@@ -858,7 +858,9 @@ async function removeProvider(index){
     const next=available.find(node=>node.id===state.storedPrimaryNode)
       ||available.sort((a,b)=>(Number(a.fallback_order)||0)-(Number(b.fallback_order)||0))[0];
     state.primary=next?.id||'';
-    state.primaryChosen=false;
+    // 只有删除了存储主节点或用户已明确选择的主节点，才提交替代项；
+    // 仅删除临时生效的回退节点时，保留停用的存储主节点以便日后恢复。
+    state.primaryChosen=state.primaryChosen||state.storedPrimaryNode===item.id;
     for(const node of state.providers)node.primary=node===next;
   }
   setDirty(true);

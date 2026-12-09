@@ -6,6 +6,10 @@ class ConfigurationError(ImagoFusionFusionError):
     code = "configuration_missing"
 
 
+class NoAvailableNodes(ConfigurationError):
+    """受理前节点不可用；只存由插件构造的公开文案。"""
+
+
 class PersonaError(ImagoFusionFusionError):
     code = "persona_invalid"
 
@@ -163,6 +167,55 @@ class UpscaleSkipped(Exception):
         self.detail = detail
 
 
+def public_node_id(value: object) -> str:
+    """节点配置 ID 只允许简单标识，绝不显示 URL、路径或任意异常正文。"""
+    import re
+
+    value = str(value or "")
+    return value if re.fullmatch(r"[\w.-]{1,64}", value) else "未知节点"
+
+
+_CREDENTIAL_HINTS = {
+    "credential_binding_unregistered": "尚未登记，请先核实节点地址，再到插件管理台→节点重新填写凭据并保存该节点。",
+    "credential_origin_changed": "节点地址或凭据归属已变，请核实地址并在插件管理台→节点重新填写凭据并保存。",
+    "credential_binding_unreadable": "凭据归属记录不可读，请保留现场并从可信备份恢复归属记录。",
+    "credential_binding_unpersisted": "凭据归属记录未能落盘，请检查插件数据目录写入权限并重新保存该节点。",
+}
+
+
+def credential_failure_text(rejected: list[tuple[str, str]]) -> str:
+    if not rejected:
+        return "当前没有可用节点：节点已停用或配置不完整，请检查插件管理台的节点配置。"
+    parts = [f"节点 {public_node_id(node)}：{_CREDENTIAL_HINTS.get(reason, '凭据校验未通过，请检查节点配置。')}" for node, reason in rejected[:8]]
+    return "当前没有可用节点：" + "；".join(parts)
+
+
+def is_permanent_failure(exc: BaseException) -> bool:
+    if isinstance(exc, ConfigurationError):
+        return True
+    status = getattr(exc, "status", None)
+    return isinstance(exc, ProviderError) and isinstance(status, int) and 400 <= status < 500 and status not in (408, 429)
+
+
+def failure_notice(exc: BaseException, node: str = "") -> str:
+    """只使用异常类型及结构化状态码生成公开文案，绝不拼接上游正文。"""
+    label = f"节点 {public_node_id(node)}" if node else "绘图节点"
+    if isinstance(exc, ConfigurationError):
+        return f"绘制失败：{label}配置不完整或不可用，请检查插件管理台的节点配置。"
+    status = getattr(exc, "status", None)
+    if isinstance(exc, ProviderError) and isinstance(status, int) and 400 <= status < 500 and status not in (408, 429):
+        if status in (401, 403):
+            reason = "鉴权失败或无权访问，请检查节点凭据和权限"
+        elif status == 402:
+            reason = "额度或账单不可用，请检查节点额度"
+        elif status == 404:
+            reason = "模型或接口不存在，请检查节点模型配置"
+        else:
+            reason = "请求被拒绝，请检查节点配置、模型和额度"
+        return f"绘制失败：{label}{reason}。"
+    return "绘制失败，请稍后再试。"
+
+
 # 创建阶段允许透出的固定文案：前缀白名单（冒号结尾的条目允许后跟数字等参数，
 # 如 "绘图额度不足: 3"、"不允许的附加参数: n"），不带冒号的只允许完全一致。
 _ALLOWED_ERROR_MESSAGES = (
@@ -216,6 +269,8 @@ def safe_creation_error_message(exc: BaseException) -> str:
     from .security import redact
 
     message = redact(str(exc)).strip()
+    if isinstance(exc, NoAvailableNodes):
+        return message
     if isinstance(exc, (CharacterSelectionError, SummaryError)):
         return message if len(message) <= 300 else message[:299] + "…"
     for prefix in _ALLOWED_ERROR_MESSAGES:

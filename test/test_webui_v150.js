@@ -176,6 +176,23 @@ test('停用节点仍显示；独立改名不发 Key 或 URL，之后换域仍�
   assert.equal(ui.calls.length, 1, '界面删节点只标记，按保存才写入');
 });
 
+test('删除临时回退节点保留停用的存储主节点，恢复后仍是主节点', async () => {
+  const ui = boot();
+  const a = { id: 'a', api_type: 'astrbot_native', astrbot_provider_id: 'x', enabled: false, complete: true };
+  const b = { id: 'b', api_type: 'astrbot_native', astrbot_provider_id: 'x', enabled: true, complete: true, primary: true };
+  const snapshot = rows => ({ providers: rows, primary_provider_id: rows.find(row => row.primary)?.id || '', stored_primary_provider_id: 'a', stored_primary_node_id: 'a', chat_providers: [], catalog: { api_types: [], groups: [] } });
+  ui.applySnapshot(snapshot([a, b]));
+  const removing = ui.removeProvider(1);
+  ui.answerConfirmation('accept');
+  await removing;
+  const payload = view(ui.buildProviderPayload());
+  assert.deepEqual(payload.deleted_provider_ids, ['b']);
+  assert.equal(Object.hasOwn(payload, 'primary_provider_id'), false);
+  ui.applySnapshot(snapshot([{ ...a, enabled: true, primary: true }]));
+  assert.equal(ui.state.storedPrimary, 'a');
+  assert.equal(ui.state.primary, 'a');
+});
+
 test('额度按行显式删除，策略行与新增未存行不会进入删除名单', async () => {
   let fail = true;
   const ui = boot({ get: () => ({ success: true, quotas: [] }), post: () => ({ success: !fail }) });

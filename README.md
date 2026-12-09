@@ -54,7 +54,7 @@ python "$PACKAGE_DIR/migrate_v143.py" --config "$CONFIG" --backup "$MIG_ORIGINAL
 
 ### A. 全新安装（没有旧配置、没有 `node_credentials.json`）
 
-1. 把 `imago_fusion` 放入 AstrBot 插件目录并加载，在管理台启用。
+1. 把 `imago_fusion` 放入 AstrBot 插件目录并加载，在管理台启用。AstrBot 4.30.3 的外部导航标题为 **IMAGO·FUSION**；页面标识仍是 `webui`，原有入口不变。标题由 `metadata.yaml` 的 `pages` 声明提供，`pages/webui/_page.json` 不用于此版本宿主的导航标题解析。
 2. 新装**不会**自动登记任何凭据；在插件管理台确认首个节点的可信地址、实际输入可信 Key 并显式保存，确认该节点在 `bindings.registered` 且无绑定写入失败后再绘图。
 3. 打开百度能力前先确认控制台已勾选对应能力；未填整对 Key 时两个开关即使打开也**零请求、零费用**。
 

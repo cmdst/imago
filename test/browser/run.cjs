@@ -208,6 +208,31 @@ async function providersWrite(ui) {
   await el('#save-config').click();
   await waitCount('POST', 'providers/save');
   await has(el('#provider-warnings'), '凭据绑定已清除：fixture-renamed');
+  await has(el('#provider-summary'), '当前主节点：「fixture-node」');
+  await ui.page.reload({waitUntil: 'domcontentloaded'});
+  await tab(ui, 'providers').click();
+  await nodeAbsent(ui, 'fixture-renamed');
+  await has(el('#provider-summary'), '当前主节点：「fixture-node」');
+  await el('#add-provider').click();
+  const fresh = el('.provider-node').filter({has: el('[data-field="id"]:not([readonly])')});
+  await fresh.locator('[data-field="id"]').fill('fixture-renamed');
+  await fresh.locator('[data-field="base_url"]').fill('https://fresh.invalid/v1');
+  await fresh.locator('[data-field="api_keys"]').fill('synthetic-new-fixture');
+  await el('#save-config').click();
+  await waitCount('POST', 'providers/save');
+  await notice(ui, '节点配置已保存');
+  await has(el('#provider-warnings'), '凭据绑定已登记');
+  await ui.page.reload({waitUntil: 'domcontentloaded'});
+  await tab(ui, 'providers').click();
+  await nodeExists(ui, 'fixture-renamed');
+  await has(el('#provider-summary'), '当前主节点：「fixture-node」');
+  const recreated = node(ui, 'fixture-renamed');
+  await expand(recreated);
+  await recreated.locator('[data-field="base_url"]').fill('https://other.invalid/v1');
+  const priorSaves = await count('POST', 'providers/save', 0);
+  await el('#save-config').click();
+  await notice(ui, '目标主机已变更');
+  verify(await count('POST', 'providers/save', 0) === priorSaves, 'recreated-node-host-change-is-blocked');
 }
 
 async function confirm(ui, button, text, choice, method, endpoint, before = 0) {

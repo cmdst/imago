@@ -5,3 +5,7 @@ author: Wolfycz
 description: IMAGO·映相 骨架 + 大香蕉（AstrBot 原生 Provider 桥接）反代网页端绘图能力的融合插件：通用绘图、Persona 出镜、绘图额度、视觉身份、多节点 fallback 与素材管理
 repo: "https://github.com/cmdst/imago"
 astrbot_version: ">=4.16,<5"
+pages:
+  - name: webui
+    title: IMAGO·FUSION
+    description: 审阅 Persona 外观素材并管理图片生成节点与绘图额度

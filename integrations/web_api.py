@@ -1672,11 +1672,19 @@ class PageAPI:
             primary = (raw_primary or "").strip()
         else:
             primary = stored_primary
-        # 仅当被删除的正是存储主节点、且本次没有明确指定新主节点时，才清空存储值。
+        # 删除已存主节点时持久化回退结果，而非仅在快照中临时回退；否则同名重建
+        # 会意外恢复旧主节点。普通保存仍保留用户之前选择的停用主节点。
         stored_node = self._primary_node_id(stored_primary, old_items)
-        clear_stored_primary = bool(stored_node in declared_deleted and not primary_present)
-        if clear_stored_primary:
-            primary = ""
+        replace_deleted_primary = bool(stored_node in declared_deleted and not primary_present)
+        if replace_deleted_primary:
+            candidates = sorted(
+                enumerate(saved or []),
+                key=lambda pair: (_safe_int(pair[1].get("fallback_order"), 0), pair[0]),
+            )
+            primary = next(
+                (entry["id"] for _, entry in candidates if _provider_enabled(entry) and _provider_complete(entry)),
+                "",
+            )
         current_ids = {entry["id"] for entry in saved} if saved is not None else (set(old_by_id) - declared_deleted)
         if saved is not None and primary and primary not in current_ids and primary.partition("/")[0] not in current_ids:
             return _err("主节点不在当前列表中", 400, code="missing_field", field="primary_provider_id")
@@ -1829,7 +1837,7 @@ class PageAPI:
                 bindings=untouched_bindings(),
             )
 
-        store_changed = (primary_present or clear_stored_primary) and primary != stored_before
+        store_changed = (primary_present or replace_deleted_primary) and primary != stored_before
         if store_changed:
             try:
                 self.plugin.store.set_primary_provider_id(primary)

@@ -18,7 +18,7 @@ except ImportError:  # 允许在不含 AstrBot 运行依赖的源码环境运行
 
 from ..core import credential_binding, diagnostics
 from ..core.config import available_providers, matches_template
-from ..core.errors import ConfigurationError, NoOutputError, ProviderError, ProviderTimeout
+from ..core.errors import ConfigurationError, NoOutputError, ProviderError, ProviderTimeout, credential_failure_text, failure_notice, is_permanent_failure
 from ..core.models import (
     DEFAULT_FALLBACK_CAPTION_PROMPT,
     DrawTask,
@@ -751,6 +751,11 @@ class TaskScheduler:
         task.errors.append(type(exc).__name__)
         # 供失败配文透传原因：脱敏 + 截断，避免上游任意文本直接进 LLM 上下文。
         task.runtime["last_provider_error"] = redact_debug(str(exc))[:200] or type(exc).__name__
+        task.runtime["failure_notice"] = (
+            task.runtime.get("no_nodes_notice")
+            or task.runtime.get("permanent_failure_notice")
+            or failure_notice(exc, task.runtime.get("failure_node_id", ""))
+        )
         # 节点超时是"有事实可查"的失败原因，和异常类型一起进 errors。
         self._append_timeout_markers(task)
         if task.runtime.get("generation_success"):
@@ -1476,6 +1481,8 @@ class TaskScheduler:
         # 可归因的告警；显式换了 Key 或同主机节点不受影响。
         providers = self._credential_scoped(task, providers)
         if not providers:
+            rejected = [tuple(item[len("credential:"):].rsplit(":", 1)) for item in task.errors if item.startswith("credential:") and ":" in item[len("credential:"):]]
+            task.runtime["no_nodes_notice"] = credential_failure_text(rejected)
             raise ConfigurationError("没有可用的绘图节点（全部停用、配置不完整或凭据待重填）")
         primary_id = str(task.runtime.get("primary_provider_id", ""))
         # ``模板名/模型名`` 覆写：仅当开关开启且前缀确实是已配置模板名时生效，因此
@@ -1493,7 +1500,9 @@ class TaskScheduler:
                     # 仍按 available_models 回退。
                     providers[0] = replace(primary, model=override_model)
         last_error = None
+        last_error_node = ""
         no_output_error = None
+        no_output_node = ""
         for provider_index, provider in enumerate(providers):
             models = []
             for model in (provider.model, *provider.available_models):
@@ -1649,8 +1658,12 @@ class TaskScheduler:
                     return results
                 except (ProviderError, asyncio.TimeoutError) as exc:
                     last_error = exc
+                    last_error_node = attempt.id
+                    if is_permanent_failure(exc):
+                        task.runtime.setdefault("permanent_failure_notice", failure_notice(exc, attempt.id))
                     if isinstance(exc, NoOutputError):
                         no_output_error = exc
+                        no_output_node = attempt.id
                     if isinstance(exc, ProviderTimeout):
                         self._record_node_timeout(task, attempt, model, exc, trace.elapsed)
                     task.runtime.setdefault("attempt_errors", []).append(f"{attempt.id}:{model}:{type(exc).__name__}")
@@ -1717,8 +1730,12 @@ class TaskScheduler:
                             return text_outcome.results
                         if text_outcome.error is not None:
                             last_error = text_outcome.error
+                            last_error_node = attempt.id
+                            if is_permanent_failure(text_outcome.error):
+                                task.runtime.setdefault("permanent_failure_notice", failure_notice(text_outcome.error, attempt.id))
                             if isinstance(text_outcome.error, NoOutputError):
                                 no_output_error = text_outcome.error
+                                no_output_node = attempt.id
                             elif isinstance(text_outcome.error, ProviderTimeout):
                                 self._record_node_timeout(
                                     task, attempt, model, text_outcome.error, trace.elapsed
@@ -1755,6 +1772,7 @@ class TaskScheduler:
                     )
                     wrapped = ProviderError(f"网络请求失败 ({type(exc).__name__})")
                     last_error = wrapped
+                    last_error_node = attempt.id
                     task.runtime.setdefault("attempt_errors", []).append(
                         f"{attempt.id}:{model}:{type(wrapped).__name__}"
                     )
@@ -1798,6 +1816,8 @@ class TaskScheduler:
                 timeout=0.0,
             )
             raise ProviderTimeout("节点超时（单次调用超时，未归因到具体节点）") from last_error
+        # 结算仍优先 no_output；公开文案另行优先显示可操作的永久失败，绑定原节点。
+        task.runtime["failure_node_id"] = no_output_node if no_output_error else last_error_node
         # v1.4.0：这里**不再**有任何节点外救援/末次降级调用——降级只发生在节点内。
         raise no_output_error or last_error or ProviderError("所有节点都失败")
 
