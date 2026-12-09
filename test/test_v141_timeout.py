@@ -272,6 +272,196 @@ class ExecuteTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DiagnosticTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_shared_pool_timeout_is_not_the_180_second_node_budget(self):
+        from aiohttp import web
+        from imago_fusion.core import diagnostics
+
+        release = asyncio.Event()
+
+        async def hold_connection(_request):
+            response = web.StreamResponse()
+            await response.prepare(_request)
+            await release.wait()
+            return response
+
+        app = web.Application()
+        app.router.add_get("/hold", hold_connection)
+        server = web.AppRunner(app)
+        await server.setup()
+        try:
+            site = web.TCPSite(server, "127.0.0.1", 0)
+            await site.start()
+            base_url = f"http://127.0.0.1:{server.addresses[0][1]}"
+            node = ProviderConfig("node_a", "openai_image", base_url, ("TEST_ONLY_KEY",), model="m1", timeout=180)
+            task = _task()
+            scheduler = _scheduler(_config(providers=(node,)))
+            async with aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(limit=1),
+                timeout=aiohttp.ClientTimeout(total=None, connect=0.1),
+                trace_configs=list(diagnostics.build_trace_configs()),
+            ) as session:
+                scheduler.session = session
+                async with session.get(base_url + "/hold"):
+                    # 开放正文的响应占住唯一连接；真实 OpenAI adapter 的 multipart
+                    # 请求进入连接池队列，由 aiohttp 自己产生连接超时，不模拟异常。
+                    await scheduler._execute(task)
+        finally:
+            release.set()
+            await server.cleanup()
+
+        self.assertEqual(task.state, TaskState.FAILED)
+        self.assertEqual(task.runtime["attempt_errors"], ["node_a:m1:ProviderTimeout"])
+        entry = diagnostics.as_manifest(task.runtime["attempt_diagnostics"])[0]
+        self.assertEqual(entry["timeout"], 0.1)
+        self.assertEqual(entry["timeout_kind"], "session_connect")
+        self.assertEqual(entry["error_type"], "ProviderTimeout")
+        self.assertIn(entry["cause_type"], ("ConnectionTimeoutError", "ServerTimeoutError"))
+        self.assertEqual(entry["phase"], "pool_wait")
+        self.assertEqual(entry["up_bytes"], "unknown")
+        self.assertIsNone(entry["status"])
+        self.assertNotIn("180", " ".join(task.errors))
+
+    async def test_node_and_task_deadlines_keep_real_upload_and_response_facts(self):
+        from aiohttp import web
+        from imago_fusion.core import diagnostics
+
+        release = asyncio.Event()
+        uploads = []
+
+        async def slow_body(request):
+            uploads.append(len(await request.read()))
+            response = web.StreamResponse()
+            await response.prepare(request)
+            await release.wait()
+            return response
+
+        app = web.Application()
+        app.router.add_post("/images/edits", slow_body)
+        server = web.AppRunner(app)
+        await server.setup()
+        try:
+            site = web.TCPSite(server, "127.0.0.1", 0)
+            await site.start()
+            url = f"http://127.0.0.1:{server.addresses[0][1]}"
+            async with aiohttp.ClientSession(trace_configs=list(diagnostics.build_trace_configs())) as session:
+                for kind, node_budget, task_budget, state, cause in (
+                    ("node_budget", 0.25, 5, TaskState.FAILED, "TimeoutError"),
+                    ("task_budget", 5, 0.25, TaskState.TIMED_OUT, "CancelledError"),
+                ):
+                    with self.subTest(kind=kind):
+                        node = ProviderConfig("node_a", "openai_image", url, ("TEST_KEY",), model="m1", timeout=node_budget)
+                        task = _task()
+                        scheduler = _scheduler(_config(providers=(node, _node("fallback")) if kind == "task_budget" else (node,), generation_timeout=task_budget))
+                        scheduler.session = session
+                        await scheduler._execute(task)
+                        self.assertEqual(task.state, state)
+                        entry, = diagnostics.as_manifest(task.runtime["attempt_diagnostics"])
+                        self.assertEqual(entry["timeout_kind"], kind)
+                        self.assertEqual(entry["timeout"], 0.25)
+                        self.assertEqual(entry["phase"], "read_body")
+                        self.assertEqual(entry["up_bytes"], uploads[-1])
+                        self.assertGreater(entry["up_bytes"], len(PNG))
+                        self.assertEqual(entry["status"], 200)
+                        self.assertEqual(entry["cause_type"], cause)
+                        if kind == "task_budget":
+                            self.assertEqual(task.errors, ["timeout"])
+                            self.assertEqual(task.runtime["timeout_budget"], 0.25)
+                            self.assertNotIn("timeouts", task.runtime)
+        finally:
+            release.set()
+            await server.cleanup()
+        self.assertEqual(len(uploads), 2)
+
+    async def test_early_plain_timeout_is_unknown_redacted_and_falls_back(self):
+        from imago_fusion.core import diagnostics
+
+        class AlienTimeout(TimeoutError):
+            pass
+
+        planted = ("URL_PASSWORD_TEST", "QUERY_TOKEN_TEST", "BARE_KEY_TEST", "USER_PROMPT_TEST")
+        seen = []
+
+        async def flaky(config, request):
+            seen.append(config.id)
+            if len(seen) == 1:
+                raise AlienTimeout(
+                    "https://usr:URL_PASSWORD_TEST@example.invalid/img?token=QUERY_TOKEN_TEST "
+                    "BARE_KEY_TEST USER_PROMPT_TEST"
+                )
+            return [ImageResult(data=PNG, mime_type="image/png")]
+
+        task = _task()
+        scheduler = _scheduler(_config(providers=(_node(timeout=180), _node("other"))))
+        lines = []
+        scheduler.info = scheduler.debug = lambda _, message, *args: lines.append(message % args)
+        scheduler.logger = lambda _provider, exc, _task: lines.append(str(exc))
+        with patch.dict(ADAPTERS, {"openai_image": _adapter(flaky)}):
+            await scheduler._execute(task)
+        self.assertEqual(seen, ["node_a", "other"])
+        self.assertEqual(task.state, TaskState.SUCCEEDED)
+        self.assertEqual(task.errors, [])
+        entry, = diagnostics.as_manifest(task.runtime["attempt_diagnostics"])
+        self.assertEqual(entry["cause_type"], "AlienTimeout")
+        self.assertEqual(entry["timeout_kind"], "unknown")
+        self.assertIsNone(entry["timeout"])
+        self.assertEqual(entry["phase"], "unknown")
+        self.assertEqual(entry["up_bytes"], "unknown")
+        recorded = str((lines, task.runtime["attempt_diagnostics"], task.runtime["timeouts"]))
+        for value in planted:
+            self.assertNotIn(value, recorded)
+
+    async def test_body_timeout_preserves_observed_http_rejection(self):
+        from imago_fusion.providers.base import ProviderAdapter
+
+        class Response:
+            status = 401
+
+            async def json(self, **kwargs):
+                raise TimeoutError("PRIVATE_RESPONSE_BODY_FIXTURE")
+
+            async def text(self):
+                raise AssertionError("读取超时后不应重新尝试读取响应")
+
+        async def read_response(config, request):
+            return await ProviderAdapter.response_json(Response())
+
+        task = _task()
+        scheduler = _scheduler(_config())
+        notices = []
+        scheduler.logger = lambda _, exc, __: notices.append((exc.status, str(exc)))
+        with patch.dict(ADAPTERS, {"openai_image": _adapter(read_response)}):
+            await scheduler._execute(task)
+        self.assertEqual(task.state, TaskState.FAILED)
+        self.assertEqual(notices[0][0], 401)
+        self.assertNotIn("PRIVATE_RESPONSE_BODY_FIXTURE", notices[0][1])
+        entry, = task.runtime["attempt_diagnostics"]
+        self.assertEqual(entry["cause_type"], "TimeoutError")
+        self.assertEqual(entry["timeout_kind"], "unknown")
+        self.assertEqual(entry["status"], 401)
+        self.assertIn("鉴权", task.runtime["failure_notice"])
+
+    async def test_user_cancellation_in_attempt_is_not_recorded_as_a_timeout(self):
+        started = asyncio.Event()
+        seen = []
+
+        async def slow(config, request):
+            seen.append(config.id)
+            started.set()
+            await asyncio.Future()
+
+        task = _task()
+        scheduler = _scheduler(_config(providers=(_node(), _node("other"))))
+        with patch.dict(ADAPTERS, {"openai_image": _adapter(slow)}):
+            handle = asyncio.create_task(scheduler._execute(task))
+            await asyncio.wait_for(started.wait(), 2)
+            handle.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await handle
+        self.assertEqual(seen, ["node_a"])
+        self.assertEqual(task.state, TaskState.CANCELLED)
+        self.assertNotIn("attempt_diagnostics", task.runtime)
+        self.assertNotIn("timeout_kind", task.runtime)
+
     async def test_disconnect_records_phase_bytes_and_timeout(self):
         async def disconnect(config, request):
             raise aiohttp.ServerDisconnectedError()

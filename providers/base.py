@@ -221,12 +221,16 @@ class ProviderAdapter(ABC):
             try:
                 payload = await response.json(content_type=None)
                 detail = ProviderAdapter._error_detail(payload)
+            except TimeoutError as exc:
+                raise ProviderError(f"HTTP {response.status}", status=response.status) from exc
             except Exception:
                 payload = None
             if not detail:
                 # 非 JSON 或未知结构：截断原始文本兜底，保证日志仍可诊断。
                 try:
                     raw = await response.text()
+                except TimeoutError as exc:
+                    raise ProviderError(f"HTTP {response.status}", status=response.status) from exc
                 except Exception:
                     raw = ""
                 if raw and str(raw).strip():
@@ -242,5 +246,7 @@ class ProviderAdapter(ABC):
             )
         try:
             return await response.json(content_type=None)
+        except TimeoutError:
+            raise
         except Exception as exc:
             raise UnsupportedResponse("上游返回的不是有效 JSON") from exc

@@ -521,6 +521,7 @@ class TaskScheduler:
             if not task.runtime.get("runner_started"):
                 await self._send_terminal_notice(task)
         finally:
+            task.runtime.pop("_deadline_attempt", None)
             self.set_stage(task, TaskStage.FINISHED)
             finalize = task.runtime.get("finalize")
             if finalize:
@@ -663,9 +664,9 @@ class TaskScheduler:
         task.state = TaskState.TIMED_OUT
         task.runtime.setdefault("generation_success", False)
         task.runtime.setdefault("usable_output_count", 0)
-        # 供失败配文透传原因（脱敏后转述给用户）：总超时压过此前任何节点错误。
+        # 总超时压过此前任何节点错误，供任务诊断读取。
         task.runtime["last_provider_error"] = "任务超时"
-        budget = int(getattr(config, "generation_timeout", 0) or 0)
+        budget = float(getattr(config, "generation_timeout", 0) or 0)
         elapsed = max(0.0, time.monotonic() - float(task.created_at or time.monotonic()))
         task.runtime.setdefault("timeout_kind", "task_budget")
         task.runtime["timeout_budget"] = budget
@@ -674,83 +675,132 @@ class TaskScheduler:
         # 与 v1.4.0 兼容的稳定标记，避免同一任务被同一原因刷屏。
         if "timeout" not in task.errors:
             task.errors.append("timeout")
+        facts = task.runtime.pop("_deadline_attempt", None)
+        if facts is None:
+            facts = {
+                "provider_id": "", "model": "", "phase": diagnostics.PHASE_UNKNOWN,
+                "elapsed": elapsed, "up_bytes": None, "status": None,
+                "cause_type": "TimeoutError",
+            }
+        self._record_attempt_timeout(task, facts, kind="task_budget", budget=budget)
         self._append_timeout_markers(task)
 
     @staticmethod
     def _append_timeout_markers(task: DrawTask) -> None:
-        """把已记录的节点超时以**脱敏**标记追加进 ``task.errors``（§5.4 / 验收 12）。
-
-        只写节点 id、预算和耗时，且一律过 ``redact_debug``：终态日志与 manifest 的
-        ``errors`` 因此能直接回答"哪个节点、多少秒超时"，又不带 URL/图片/凭据。
-        """
+        """失败终态只保留脱敏的尝试归因；成功回退不污染 errors。"""
         entries = task.runtime.get("timeouts")
         if not isinstance(entries, list):
             return
         for entry in entries[-4:]:
-            if not isinstance(entry, dict):
-                continue
-            marker = redact_debug(
-                f"ProviderTimeout node={str(entry.get('node') or '')[:64]} "
-                f"timeout={entry.get('timeout')}s"
-            )[:200]
-            if marker and marker not in task.errors:
+            budget = entry["timeout"]
+            limit = "unknown" if budget is None else f"{budget:g}s"
+            marker = (
+                f"ProviderTimeout node={entry['node']} timeout={limit} "
+                f"kind={entry['timeout_kind']} cause={entry['cause_type']}"
+            )
+            if marker not in task.errors:
                 task.errors.append(marker)
 
-    def _record_node_timeout(
-        self,
-        task: DrawTask,
-        provider,
-        model: str,
-        exc: BaseException,
-        elapsed: float,
-        *,
-        timeout: float | None = None,
+    def _record_attempt_timeout(
+        self, task: DrawTask, entry: dict, *, kind: str, budget: float | None,
     ) -> None:
-        """记一条**节点级**超时事实：``runtime["timeouts"]`` + 一条 attempt 诊断。
-
-        终态 ``errors``（经 :meth:`_append_timeout_markers`）、manifest 的 ``attempts``
-        和 INFO 行都读同一份数据，所以"哪个节点、多少秒超时"在三处说法一致。
-        """
-        node = str(getattr(provider, "id", "") or "")[:64] or "unknown"
-        budget = timeout
-        if budget is None:
-            budget = float(getattr(provider, "timeout", 0) or 0)
-        entry = {
-            "node": node,
-            "model": str(model or "")[:64],
-            "timeout": round(max(0.0, float(budget or 0)), 1),
-            "elapsed": round(max(0.0, float(elapsed or 0)), 1),
-        }
-        entries = task.runtime.setdefault("timeouts", [])
-        if isinstance(entries, list):
-            entries.append(entry)
+        diagnostic = diagnostics.record(
+            task, **entry, timeout=budget, timeout_kind=kind,
+            error_type="TimeoutError" if kind == "task_budget" else "ProviderTimeout",
+        )
+        if kind != "task_budget":
+            entries = task.runtime.setdefault("timeouts", [])
+            entries.append({
+                "node": diagnostic["provider_id"],
+                **{key: diagnostic[key] for key in (
+                    "model", "timeout", "elapsed", "timeout_kind", "cause_type", "phase", "up_bytes", "status",
+                )},
+            })
             del entries[:-6]
-        diagnostics.record(
-            task,
-            provider_id=entry["node"],
-            model=entry["model"],
-            phase=diagnostics.PHASE_UNKNOWN,
-            elapsed=entry["elapsed"],
-            up_bytes=None,
-            timeout=entry["timeout"],
-            error_type="ProviderTimeout",
-            detail=str(exc or ""),
-        )
-        # INFO 与终态 errors / manifest 的 attempts.timeouts 同一份事实（验收 12）。
+        label = {
+            "task_budget": "任务总超时",
+            "node_budget": "节点超时",
+            "text_stage_budget": "节点文字阶段超时",
+            "session_connect": "共享会话连接超时",
+            "unknown": "适配器内部超时（来源未知）",
+        }[kind]
+        limit = "unknown" if budget is None else f"{budget:g}s"
         self.info(
-            task,
-            "节点超时 node=%s model=%s timeout=%.0fs elapsed=%.1fs",
-            entry["node"],
-            entry["model"],
-            entry["timeout"],
-            entry["elapsed"],
+            task, "%s node=%s model=%s timeout=%s elapsed=%.2fs kind=%s cause=%s phase=%s up_bytes=%s status=%s",
+            label, diagnostic["provider_id"], diagnostic["model"], limit, diagnostic["elapsed"],
+            kind, diagnostic["cause_type"], diagnostic["phase"], diagnostic["up_bytes"], diagnostic["status"],
         )
+
+    @staticmethod
+    def _timeout_facts(attempt, trace, exc: BaseException) -> dict:
+        # 不保留异常对象、异常消息或 trace 参数（可能含 URL、头或正文）。
+        return {
+            "provider_id": safe_label(attempt.id) or "unknown",
+            "model": safe_label(attempt.model),
+            "phase": trace.phase(exc),
+            "elapsed": trace.elapsed,
+            "up_bytes": trace.up_bytes if trace.chunks else None,
+            "status": trace.response_status,
+            "cause_type": diagnostics.exception_type(exc),
+        }
+
+    async def _call_attempt(
+        self, task, attempt, adapter, request, key, proxy_url, trace, *,
+        deadline: float, budget: float, budget_kind: str = "node_budget",
+    ):
+        """保留兼容的 ProviderTimeout 回退语义，但预算只归给实际到期的一层。"""
+        scope = asyncio.timeout(budget)
+        try:
+            async with scope:
+                return await adapter.generate(
+                    _ProxySession(self.session, proxy_url)
+                    if attempt.enable_proxy and proxy_url else self.session,
+                    request,
+                    key,
+                )
+        except asyncio.CancelledError as exc:
+            # 外层总时钟或用户取消都会先表现为取消。只留脱敏事实，交给外层确证；
+            # 用户取消绝不变成超时，也不触发下一腿。
+            task.runtime["_deadline_attempt"] = self._timeout_facts(attempt, trace, exc)
+            raise
+        except (TimeoutError, ProviderError) as exc:
+            # 有些适配器保留结构化 HTTP 失败，底层超时在显式 cause 上；不解析异常文本。
+            if isinstance(exc, ProviderError) and isinstance(exc.__cause__, TimeoutError):
+                cause = exc.__cause__
+            elif isinstance(exc, (TimeoutError, ProviderTimeout)):
+                cause = exc
+            else:
+                raise
+            entry = self._timeout_facts(attempt, trace, cause)
+            if entry["status"] is None and isinstance(exc, ProviderError):
+                status = exc.status
+                if type(status) is int and 100 <= status <= 599:
+                    entry["status"] = status
+            if time.monotonic() >= deadline:
+                task.runtime["_deadline_attempt"] = entry
+                raise TimeoutError() from None
+            if scope.expired():
+                kind, limit = budget_kind, budget
+            elif trace.connect_timeout(cause):
+                kind = "session_connect"
+                limit = getattr(getattr(self.session, "timeout", None), "connect", None)
+            else:
+                kind, limit = "unknown", None
+            self._record_attempt_timeout(task, entry, kind=kind, budget=limit)
+            if isinstance(exc, ProviderError) and not isinstance(exc, ProviderTimeout):
+                raise  # 保留 HTTP 状态和原有的永久失败、拒绝及回退判定。
+            raise ProviderTimeout(f"绘图请求超时 kind={kind}", status=entry["status"]) from None
+        finally:
+            self._record_adapter_subcalls(task, adapter)
 
     def _record_failure(self, task: DrawTask, exc: BaseException) -> None:
         """普通失败结算（异常路径的唯一入口，TIMED_OUT 不走这里）。"""
         task.errors.append(type(exc).__name__)
-        # 供失败配文透传原因：脱敏 + 截断，避免上游任意文本直接进 LLM 上下文。
-        task.runtime["last_provider_error"] = redact_debug(str(exc))[:200] or type(exc).__name__
+        # 仅供内部排障：脱敏 + 截断；普通群通知单独使用结构化 failure_notice。
+        task.runtime["last_provider_error"] = (
+            diagnostics.exception_type(exc) if isinstance(exc, TimeoutError)
+            else redact_debug(str(exc))[:200] or type(exc).__name__
+        )
         task.runtime["failure_notice"] = (
             task.runtime.get("no_nodes_notice")
             or task.runtime.get("permanent_failure_notice")
@@ -1249,7 +1299,8 @@ class TaskScheduler:
             key_index = self._key_indices.get(attempt.id, 0)
             key = attempt.api_keys[key_index % len(attempt.api_keys)] if attempt.api_keys else ""
             self._key_indices[attempt.id] = key_index + 1
-            started = time.monotonic()
+            text_trace = diagnostics.AttemptTrace().begin()
+            trace_token = diagnostics.push(text_trace)
             try:
                 self.debug(
                     task,
@@ -1267,27 +1318,11 @@ class TaskScheduler:
                     task, text_plan, node=attempt.id, model=model,
                     kind="text_fallback", route=route,
                 )
-                try:
-                    try:
-                        async with asyncio.timeout(min(float(attempt.timeout), remaining)):
-                            results = await adapter.generate(
-                                _ProxySession(self.session, config.proxy_url)
-                                if attempt.enable_proxy and config.proxy_url else self.session,
-                                text_request,
-                                key,
-                            )
-                    except TimeoutError as exc:
-                        # 单次调用超时同样是 L1：包装成 ProviderTimeout 后按"本节点
-                        # 文字阶段失败"结束，不冒充任务级超时（契约 §5.1）。
-                        if time.monotonic() >= deadline:
-                            raise
-                        raise ProviderTimeout(
-                            f"节点超时 node={attempt.id} model={model} "
-                            f"timeout={min(float(attempt.timeout), remaining):.0f}s"
-                        ) from exc
-                finally:
-                    # 原生节点单次调用内部的子请求（≤4）单独实计，纯文字不例外。
-                    self._record_adapter_subcalls(task, adapter)
+                results = await self._call_attempt(
+                    task, attempt, adapter, text_request, key, config.proxy_url, text_trace,
+                    deadline=deadline, budget=min(float(attempt.timeout), remaining),
+                    budget_kind="text_stage_budget",
+                )
                 if not results:
                     # 文字腿同样可能"调用成功但没有图"（适配器返回 ``[]``）：按无输出
                     # 结束本阶段，交给下一个节点带原图重试。若把 ``[]`` 当成果返回，
@@ -1331,25 +1366,18 @@ class TaskScheduler:
                     text_attempts=text_attempts, caption_chars=caption_chars, kind=kind,
                 )
                 return _TextStageOutcome(results=results)
-            except (ProviderError, asyncio.TimeoutError) as exc:
+            except ProviderError as exc:
                 last_error = exc
                 task.runtime.setdefault("attempt_errors", []).append(
                     f"{attempt.id}:{model}:text:{type(exc).__name__}"
                 )
-                # 文字阶段同样留一条 attempt 诊断：阶段归属未知就写 unknown，只记录
-                # "花了多久、预算多少、什么错误"，不带 URL/图片/凭据。
-                diagnostics.record(
-                    task,
-                    provider_id=attempt.id,
-                    model=model,
-                    phase=diagnostics.PHASE_UNKNOWN,
-                    elapsed=max(0.0, time.monotonic() - started),
-                    up_bytes=None,
-                    timeout=min(float(attempt.timeout), max(0.0, remaining)),
-                    error_type=type(exc).__name__,
-                    status=getattr(exc, "status", None),
-                    detail=str(exc),
-                )
+                if not isinstance(exc, ProviderTimeout) and not isinstance(exc.__cause__, TimeoutError):
+                    diagnostics.record(
+                        task, provider_id=attempt.id, model=model, phase=text_trace.phase(exc),
+                        elapsed=text_trace.elapsed, up_bytes=text_trace.up_bytes if text_trace.chunks else None,
+                        timeout=min(float(attempt.timeout), remaining), error_type=type(exc).__name__,
+                        status=getattr(exc, "status", None), detail=str(exc),
+                    )
                 self.debug(
                     task,
                     "task=%s 绘图模型失败 node=%s model=%s references=%d persona_refs=%d explicit=%d reason=%s error_type=%s detail=%s",
@@ -1386,8 +1414,9 @@ class TaskScheduler:
                 self.logger(attempt, wrapped, task)
                 # 文字阶段的网络失败同样留一份脱敏诊断：阶段按异常类型定，判不出来
                 # 就是 unknown；没有分片回调事实时 up_bytes 记 unknown。
-                phase = diagnostics.fallback_phase(exc)
-                elapsed = max(0.0, time.monotonic() - started)
+                phase = text_trace.phase(exc)
+                elapsed = text_trace.elapsed
+                observed_up = text_trace.up_bytes if text_trace.chunks else None
                 budget = min(float(attempt.timeout), max(0.0, remaining))
                 diagnostics.record(
                     task,
@@ -1395,7 +1424,7 @@ class TaskScheduler:
                     model=model,
                     phase=phase,
                     elapsed=elapsed,
-                    up_bytes=None,
+                    up_bytes=observed_up,
                     timeout=budget,
                     error_type=type(exc).__name__,
                     detail=str(exc),
@@ -1406,7 +1435,7 @@ class TaskScheduler:
                         model=model,
                         phase=phase,
                         elapsed=elapsed,
-                        up_bytes=None,
+                        up_bytes=observed_up,
                         timeout=budget,
                         error_type=type(exc).__name__,
                         detail=str(exc),
@@ -1414,6 +1443,8 @@ class TaskScheduler:
                 )
                 stop_reason = "text_failed"
                 break
+            finally:
+                diagnostics.pop(trace_token)
         self._fallback_node(
             task, provider_id, model,
             outcome=stop_reason, reason=stop_reason,
@@ -1588,30 +1619,10 @@ class TaskScheduler:
                     plan_record = self._record_reference_plan(
                         task, plan, node=attempt.id, model=model, route=route
                     )
-                    try:
-                        try:
-                            async with asyncio.timeout(attempt.timeout):
-                                results = await adapter.generate(
-                                    _ProxySession(self.session, proxy_url)
-                                    if attempt.enable_proxy and proxy_url else self.session,
-                                    attempt_request,
-                                    key,
-                                )
-                        except TimeoutError as exc:
-                            # L1（节点/单次调用超时）：必须复用 ``ProviderTimeout``，让上层
-                            # 按"这个节点超时了，继续下一个"处理；**绝不**把裸超时抛到
-                            # ``_execute`` 去冒充任务级 TIMED_OUT（契约 §5.1）。真到总预算
-                            # 时这里直接放行原异常，交给总超时结算。
-                            if time.monotonic() >= deadline:
-                                raise
-                            raise ProviderTimeout(
-                                f"节点超时 node={attempt.id} model={model} "
-                                f"timeout={attempt.timeout}s"
-                            ) from exc
-                    finally:
-                        # BF-01：原生节点单次调用内部的子请求（≤4）单独累计，
-                        # 成功/失败/超时都要计数，不能只按 adapter 调用次数。
-                        self._record_adapter_subcalls(task, adapter)
+                    results = await self._call_attempt(
+                        task, attempt, adapter, attempt_request, key, proxy_url, trace,
+                        deadline=deadline, budget=attempt.timeout,
+                    )
                     if not results:
                         # 适配器返回 ``[]`` 而不抛错：请求确实完成了，但没有任何图。
                         # 这是**无输出**，必须与适配器自己抛 ``NoOutputError`` 完全
@@ -1656,7 +1667,7 @@ class TaskScheduler:
                         plan_seq=plan_record.get("seq"),
                     )
                     return results
-                except (ProviderError, asyncio.TimeoutError) as exc:
+                except ProviderError as exc:
                     last_error = exc
                     last_error_node = attempt.id
                     if is_permanent_failure(exc):
@@ -1664,8 +1675,6 @@ class TaskScheduler:
                     if isinstance(exc, NoOutputError):
                         no_output_error = exc
                         no_output_node = attempt.id
-                    if isinstance(exc, ProviderTimeout):
-                        self._record_node_timeout(task, attempt, model, exc, trace.elapsed)
                     task.runtime.setdefault("attempt_errors", []).append(f"{attempt.id}:{model}:{type(exc).__name__}")
                     self.debug(
                         task,
@@ -1736,10 +1745,6 @@ class TaskScheduler:
                             if isinstance(text_outcome.error, NoOutputError):
                                 no_output_error = text_outcome.error
                                 no_output_node = attempt.id
-                            elif isinstance(text_outcome.error, ProviderTimeout):
-                                self._record_node_timeout(
-                                    task, attempt, model, text_outcome.error, trace.elapsed
-                                )
                         break
                 except _AiohttpClientError as exc:
                     phase = trace.phase(exc)
@@ -1797,25 +1802,6 @@ class TaskScheduler:
             bool(no_output_error),
             type(last_error).__name__ if last_error else "-",
         )
-        # 出口兜底：任何仍在逃的裸 TimeoutError 都不能直接落到 ``_execute`` 冒充
-        # 任务级超时（契约 §5.1）。真走到总预算的放行原异常，由 ``_execute`` 按真实
-        # deadline 结算 TIMED_OUT；其余来源（例如文字阶段存下的单次超时）包成
-        # ``ProviderTimeout``，按"节点超时"继续 fallback。
-        if (
-            isinstance(last_error, TimeoutError)
-            and not isinstance(last_error, ProviderTimeout)
-            and no_output_error is None
-            and time.monotonic() < deadline
-        ):
-            self._record_node_timeout(
-                task,
-                None,
-                "",
-                last_error,
-                time.monotonic() - float(task.created_at or time.monotonic()),
-                timeout=0.0,
-            )
-            raise ProviderTimeout("节点超时（单次调用超时，未归因到具体节点）") from last_error
         # 结算仍优先 no_output；公开文案另行优先显示可操作的永久失败，绑定原节点。
         task.runtime["failure_node_id"] = no_output_node if no_output_error else last_error_node
         # v1.4.0：这里**不再**有任何节点外救援/末次降级调用——降级只发生在节点内。

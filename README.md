@@ -2,7 +2,7 @@
 
 IMAGO·FUSION 是 **IMAGO·映相** 骨架与 **大香蕉（astrbot_plugin_big_banana）AstrBot 原生 Provider 桥接** 的融合插件：保留映相的提示词优化、Persona 出镜、绘图额度、多节点 fallback 与素材管理，新增「走 AstrBot 已配置 Provider（反代 / 网页端模型）出图」的原生路由。
 
-- 版本：`1.5.1`（`metadata.yaml` / `__init__.py` / `main.py` 的 `@register` / 本行**四处一致**；更新内容见 `CHANGELOG.md` 顶部的 1.5.1 节）
+- 版本：`1.5.2`（`metadata.yaml` / `__init__.py` / `main.py` 的 `@register` / 本行**四处一致**；更新内容见 `CHANGELOG.md` 顶部的 1.5.2 节）
 - AstrBot：`>=4.16,<5`
 - 依赖：`aiohttp>=3.9,<4`、`pillow>=10`（参考图压缩及 360px 缩略图使用 Pillow；压缩失败会保留原图）
 
@@ -200,18 +200,17 @@ python "$PACKAGE_DIR/migrate_v143.py" --config "$CONFIG" --backup "$MIG_ORIGINAL
 
 **诊断**：INFO `回吐闸 检查=<n> 拦下=<m> 放行=<k> 未知=<j>`（纯文字降级这种"这一轮没发参考图"的情况另打 `references_sent=0`，与"闸门没跑"区分开）；`task.json` 的 `echo_guard` 记 `checked / blocked / passed / unknown / references_sent / no_change` 与被拦文件的相对名（不含图片内容）。
 
-## 超时语义：节点与任务两层（1.4.1 起分开）
+## 超时归因与排障
 
-| 层 | 位置 | 默认 | 到期结果 |
-| --- | --- | --- | --- |
-| L1 节点 | `providers[].timeout`（每节点，最小 10 s） | 180 s | 该节点判 `ProviderTimeout`，记进 `attempts` 后**继续 fallback**，任务不结束 |
-| L2 任务 | `task_config.generation_timeout`（从任务创建起算，最小 30 s） | 300 s | 任务 `TIMED_OUT`，`errors` 必有 `timeout`，`runtime.last_provider_error=任务超时`，**不退款**（额度口径不变） |
+| 到期层 | 预算 | 结果 |
+| --- | --- | --- |
+| 共享 HTTP 会话 | `connect=15s`（连接池等候或建立新连接；不是上传／读取时限） | `session_connect`，该次尝试失败，继续既有回退 |
+| 节点单腿 | `providers[].timeout`（默认 180s，最小 10s） | 定时器实际到期才记 `node_budget`；纯文字降级还有独立的共享阶段截止 `text_stage_budget` |
+| 任务整体 | `task_config.generation_timeout`（默认 300s，最小 30s，从创建起算） | 只有总预算实际用完才是 `TIMED_OUT`，`errors` 含 `timeout`，不发下一腿、不退款 |
 
-**只有这两层是插件自己的计时。没有第三个"上传窗口"定时器**：1.4.1 开发过程中的文档里出现过「≈15 s 上传窗口」，那是早期链路上的**一次观测**（单张参考图上传耗时的经验值），从来不是代码里的阈值；`aiohttp.ClientTimeout(total=None, connect=15)` 里的 `15` 只是**连接建立**超时，不限制上传、也不限制读响应，更不参与任何一层任务超时判定。所以调这张表只需要看 `providers[].timeout` 与 `task_config.generation_timeout` 两个键。
+提前抛出的普通 `TimeoutError` 若不能证实来源，记 `timeout_kind=unknown`、`timeout=null`，继续原有回退，不能据此调大节点超时。用户取消保留 `CANCELLED` 和原有退款规则。
 
-L1 到期**不会**再被结算成"任务超时"（1.4.0 曾出现"单节点 117 s 超时 → 任务判 timed_out 且 errors 为空"）；反过来，L2 真到期也不会被误判成节点失败，判断只看"外层总预算是否真的走满"，不看阶段、不接受任何人为标志。节点超时会在 `errors` 里留一条脱敏标记（`ProviderTimeout node=<id> timeout=<n>s`），`task.json` 的 `attempts.timeouts` 与 INFO 行用的是同一份事实，因此"哪个节点、多少秒"三处说法一致。文字降级只在中止时会挤占主投递预算时才**正常跳过、不降级**，绝不靠伪造超时把任务改成 `timed_out`。取消（`CANCELLED`）保持原样向上传播并退款。
-
-适配器网络异常额外记录 `phase`、`elapsed`、`up_bytes`、`timeout`。`phase` 只认两类**可观察事实**：异常类型本身确证连不上（`connect`）、或已经收到过响应（`read_body`），其余一律 `unknown`——不拿"发过 chunk""请求已发出"去猜 `upload`/`wait_response`；`up_bytes` 只在真的观察到分片回调时才是整数，否则写 `unknown`，**不按图片大小猜**。
+`task.json` 的 `attempts.diagnostics` 与日志记录预算、实际耗时、异常类名、可观察的请求阶段、上传字节及可见 HTTP 状态。连接池排队、建立连接、发送请求头/正文及收到响应头按实际回调记录；阶段表示最后可证的进度，不代表上传完成或对端已经处理。无回调证据就写 `unknown`，不按图片大小推算字节。不写超时异常原文、请求 URL、凭据或请求正文。
 
 ## 百度图像增强与放大（可选，**默认关闭**，`baidu_config`，7 键）
 

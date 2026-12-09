@@ -843,7 +843,7 @@ class RetirementTests(unittest.TestCase):
         # 替代物必须在位。
         self.assertIn("fallback_caption_system(", source)
         self.assertIn("character_identity(", source)
-        self.assertIn('"1.5.1"', source)
+        self.assertIn('"1.5.2"', source)
 
     def test_chat_memory_integration_is_removed(self):
         self.assertFalse((PACKAGE_ROOT / "integrations" / "chat_memory_context.py").exists())
@@ -933,7 +933,7 @@ class StageClockTests(_SchedulerCase):
         self.assertEqual(info["text_attempts"], 0)
 
     async def test_text_attempt_is_bounded_by_stage_remaining_not_node_timeout(self):
-        """文字腿的预算是阶段剩余（30s），不是节点超时（180s）：失败按节点级结算。"""
+        """文字腿不重置阶段预算；在阶段定时器到期前的内部超时不冒充阶段到期。"""
 
         clock = _FakeClock(time.monotonic())
 
@@ -941,7 +941,7 @@ class StageClockTests(_SchedulerCase):
             if index == 0:
                 clock.value += 10.0  # 带图腿花掉 10s
                 raise self._convertible_error()
-            # 纯文字腿：把剩余阶段预算耗尽后超时。
+            # 纯文字腿：经过 25s 即抛普通异常，40s 的阶段定时器没有到期。
             clock.value += 25.0
             raise TimeoutError("stage budget hit")
 
@@ -959,15 +959,14 @@ class StageClockTests(_SchedulerCase):
         try:
             with mock.patch.object(scheduler_module.time, "monotonic", clock.monotonic):
                 with _convertible():
-                    with self.assertRaises(ProviderTimeout) as ctx:
+                    with self.assertRaises(ProviderTimeout):
                         await scheduler._generate(task)
         finally:
             await scheduler.close()
 
-        # 节点超时 180s，但阶段预算 40s ⇒ 包装信息里必须是 40s（阶段），
-        # 且是 ProviderTimeout（节点级）而不是任务级 TimeoutError。
         self.assertEqual([call[2] for call in _Adapter.calls], [2, 0])
-        self.assertIn("timeout=40s", str(ctx.exception))
+        self.assertEqual(task.runtime["timeouts"][-1]["timeout_kind"], "unknown")
+        self.assertIsNone(task.runtime["timeouts"][-1]["timeout"])
         # 配额 2 但**只有一次**文字调用：第一次吃掉 25s 后阶段只剩 15s（= 发起守卫），
         # 第二次不再重新获得整段 40s —— 时钟不逐次重置。
         info = task.runtime["reference_fallback"]

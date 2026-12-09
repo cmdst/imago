@@ -6,10 +6,9 @@
 事实来源：
 * 上传字节数来自 aiohttp 的 ``on_request_chunk_sent`` 回调（真·分片计数），
   不是按图片大小猜的；
-* 请求阶段来自 ``on_request_start`` / ``on_request_end`` / ``on_response_chunk_received``
-  的真实回调顺序；
-* 只有在拿不到任何 trace 事实时（例如原生节点走 AstrBot 自己的 provider，
-  或测试里的替身 session）才退回"按异常类型归类"，并显式标 ``phase=unknown``。
+* 请求阶段来自连接、请求及响应回调，表示最后可证进度，不断言对端已接收；
+* 无 trace 时只信有明确语义的异常类型，其余记 ``phase=unknown``。
+* 超时归因保留异常类名和实际到期的预算，不保存异常消息或回调负载。
 
 本模块不依赖 AstrBot，也不做任何 IO；所有字段都是元数据。
 """
@@ -18,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -32,7 +32,9 @@ except Exception:  # pragma: no cover
     aiohttp = None  # type: ignore[assignment]
 
 PHASE_CONNECT = "connect"
+PHASE_POOL_WAIT = "pool_wait"
 PHASE_UPLOAD = "upload"
+PHASE_HEADERS_SENT = "headers_sent"
 PHASE_WAIT_RESPONSE = "wait_response"
 PHASE_READ_BODY = "read_body"
 PHASE_UNKNOWN = "unknown"
@@ -55,6 +57,9 @@ class AttemptTrace:
     up_bytes: int = 0
     chunks: int = 0
     requests: int = 0
+    request_phase: str = PHASE_UNKNOWN
+    request_error_id: int | None = None
+    response_status: int | None = None
     notes: list[str] = field(default_factory=list)
 
     def begin(self) -> "AttemptTrace":
@@ -71,21 +76,22 @@ class AttemptTrace:
         self.last_chunk_at = time.monotonic()
 
     def phase(self, exc: BaseException | None = None) -> str:
-        """按**真实可观察事实**判定阶段，判不出来就是 ``unknown``。
+        """返回可证的最后阶段；只有请求开始没有其它回调时仍是 unknown。"""
+        if self.request_phase == PHASE_UNKNOWN and exc is not None:
+            return fallback_phase(exc)
+        return self.request_phase
 
-        允许使用的只有两类事实：
-
-        * 异常类型本身点明"连不上对端"（``ClientConnectorError`` 等）；
-        * 已经收到过响应（``on_response_chunk_received`` 触发过）。
-
-        "请求已发出但既没响应、也没记录到分片"这类情况无法区分是没连上、传了一半
-        还是等响应超时，一律 ``unknown``——不拿 ``requests``/``chunks`` 计数去猜。
-        """
-        if exc is not None and _looks_like_connect(exc):
-            return PHASE_CONNECT
-        if self.response_started_at is not None:
-            return PHASE_READ_BODY
-        return PHASE_UNKNOWN
+    def connect_timeout(self, exc: BaseException) -> bool:
+        """只归因给确实发出该异常的共享 session；不把宿主 SDK 超时算给它。"""
+        if self.request_error_id != id(exc) or aiohttp is None:
+            return False
+        cls = getattr(aiohttp, "ConnectionTimeoutError", None)
+        if cls is not None and isinstance(exc, cls):
+            return True
+        # 较旧 aiohttp 用 ServerTimeoutError 同时表示连接与读取超时，需有连接回调佐证。
+        return type(exc) is aiohttp.ServerTimeoutError and self.request_phase in (
+            PHASE_POOL_WAIT, PHASE_CONNECT,
+        )
 
 
 #: 只有这些类型名才**确证**"根本没连上"：连接器/DNS/证书类异常。
@@ -110,6 +116,12 @@ _CONNECT_TOKENS = (
 def _looks_like_connect(exc: BaseException) -> bool:
     name = type(exc).__name__.lower()
     return any(token in name for token in _CONNECT_TOKENS)
+
+
+def exception_type(exc: BaseException) -> str:
+    """只投影异常类名，不转述异常对象、消息或堆栈。"""
+    name = type(exc).__name__
+    return name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name) else "unknown"
 
 
 def fallback_phase(exc: BaseException) -> str:
@@ -158,7 +170,7 @@ def pop(token: object) -> None:
         pass
 
 
-def _chunk_size(params: Any) -> int:
+def _chunk_size(params: Any) -> int | None:
     chunk = getattr(params, "chunk", None)
     if isinstance(chunk, (bytes, bytearray, memoryview)):
         return len(chunk)
@@ -166,7 +178,7 @@ def _chunk_size(params: Any) -> int:
         value = getattr(params, attr, None)
         if isinstance(value, int):
             return max(0, value)
-    return 0
+    return None
 
 
 def build_trace_configs() -> tuple[Any, ...]:
@@ -184,31 +196,54 @@ def build_trace_configs() -> tuple[Any, ...]:
         if trace is None:
             return
         trace.requests += 1
-        if trace.request_started_at is None:
-            trace.request_started_at = time.monotonic()
+        trace.request_started_at = time.monotonic()
+        trace.request_phase = PHASE_UNKNOWN
+        trace.response_status = None
+        trace.request_error_id = None
+
+    def stage(phase: str):
+        async def observe(_session, _ctx, _params) -> None:
+            trace = _CURRENT.get()
+            if trace is not None:
+                trace.request_phase = phase
+                trace.response_status = None
+        return observe
 
     async def _on_request_chunk_sent(_session, _ctx, params) -> None:
         trace = _CURRENT.get()
         if trace is None:
             return
-        trace.record_chunk(_chunk_size(params))
+        size = _chunk_size(params)
+        if size is not None:
+            trace.record_chunk(size)
+            if trace.response_status is None:
+                trace.request_phase = PHASE_UPLOAD if size else PHASE_WAIT_RESPONSE
 
-    async def _on_request_end(_session, _ctx, _params) -> None:
+    async def _on_request_end(_session, _ctx, params) -> None:
         trace = _CURRENT.get()
         if trace is not None:
             trace.request_ended_at = time.monotonic()
+            trace.request_phase = PHASE_READ_BODY  # 已收到响应头；不代表正文已读完。
+            trace.response_status = params.response.status
 
-    async def _on_request_exception(_session, _ctx, _params) -> None:
+    async def _on_request_exception(_session, _ctx, params) -> None:
         trace = _CURRENT.get()
-        if trace is not None and trace.request_ended_at is None:
-            trace.request_ended_at = time.monotonic()
+        if trace is not None:
+            trace.request_error_id = id(params.exception)
 
     async def _on_response_chunk_received(_session, _ctx, _params) -> None:
         trace = _CURRENT.get()
-        if trace is not None and trace.response_started_at is None:
+        if trace is not None:
             trace.response_started_at = time.monotonic()
+            trace.request_phase = PHASE_READ_BODY
 
     trace_config.on_request_start.append(_on_request_start)
+    trace_config.on_connection_queued_start.append(stage(PHASE_POOL_WAIT))
+    trace_config.on_connection_queued_end.append(stage(PHASE_UNKNOWN))
+    trace_config.on_connection_create_start.append(stage(PHASE_CONNECT))
+    trace_config.on_connection_create_end.append(stage(PHASE_UNKNOWN))
+    trace_config.on_request_headers_sent.append(stage(PHASE_HEADERS_SENT))
+    trace_config.on_request_redirect.append(stage(PHASE_UNKNOWN))
     trace_config.on_request_chunk_sent.append(_on_request_chunk_sent)
     trace_config.on_request_end.append(_on_request_end)
     trace_config.on_request_exception.append(_on_request_exception)
@@ -224,10 +259,12 @@ def record(
     phase: str,
     elapsed: float,
     up_bytes: int | None,
-    timeout: float,
+    timeout: float | None,
     error_type: str,
     status: int | None = None,
     detail: str = "",
+    timeout_kind: str = "",
+    cause_type: str = "",
 ) -> dict:
     """把一条脱敏诊断追加进 ``task.runtime["attempt_diagnostics"]``。
 
@@ -243,11 +280,13 @@ def record(
         "phase": str(phase or PHASE_UNKNOWN)[:24],
         "elapsed": round(max(0.0, float(elapsed)), 2),
         "up_bytes": "unknown" if up_bytes is None else max(0, int(up_bytes)),
-        "timeout": round(max(0.0, float(timeout)), 2),
+        "timeout": None if timeout is None else round(max(0.0, float(timeout)), 2),
         "error_type": str(error_type or "")[:64],
         "status": status,
         "detail": _clean_detail(detail),
     }
+    if timeout_kind:
+        entry.update(timeout_kind=timeout_kind, cause_type=cause_type)
     runtime = getattr(task, "runtime", None)
     if isinstance(runtime, dict):
         entries = runtime.setdefault("attempt_diagnostics", [])
@@ -293,9 +332,12 @@ def as_manifest(entries: Any) -> list[dict]:
     for entry in entries[-MAX_DIAGNOSTIC_ENTRIES:]:
         if not isinstance(entry, dict):
             continue
-        cleaned.append({key: entry.get(key) for key in (
+        projected = {key: entry.get(key) for key in (
             "provider_id", "model", "phase", "elapsed", "up_bytes", "timeout", "error_type", "status"
-        )})
+        )}
+        if entry.get("timeout_kind"):
+            projected.update(timeout_kind=entry["timeout_kind"], cause_type=entry.get("cause_type", "unknown"))
+        cleaned.append(projected)
     return cleaned
 
 
