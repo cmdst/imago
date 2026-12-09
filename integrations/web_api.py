@@ -42,6 +42,14 @@ def _ok(message: str = "ok", **data):
     return jsonify({"success": True, "ok": True, "message": message, **data})
 
 
+def _snapshot_ok(snapshot: dict[str, Any], message: str = "ok", **receipt: Any):
+    # AstrBot's Plugin Page Bridge unwraps response.data?.data ?? response.data.
+    # Keep the legacy direct-call fields, but make the once-unwrapped snapshot
+    # a complete business response, including any write receipt.
+    payload = {**snapshot, **receipt, "success": True, "ok": True, "message": message}
+    return jsonify({**payload, "data": payload})
+
+
 def _err(
     message: str,
     status: int = 400,
@@ -1078,8 +1086,11 @@ class PageAPI:
         }
 
     async def providers(self):
-        snapshot = self._snapshot()
-        return _ok(data=snapshot, **snapshot)
+        try:
+            snapshot = self._snapshot()
+        except Exception:
+            return _err("读取节点配置失败，请重试。", 500, code="provider_snapshot_failed")
+        return _snapshot_ok(snapshot)
 
     async def rename_provider(self):
         """只移动节点身份和已有归属证据；不接受地址、凭据或其他配置。"""
@@ -1184,7 +1195,7 @@ class PageAPI:
                 bindings={"state": "unpersisted" if config_written and stage == "binding_rename_failed" else "untouched"},
             )
         snapshot = self._snapshot()
-        return _ok("节点已改名", data=snapshot, renamed_provider_id=new_id, bindings={"state": binding_state}, **snapshot)
+        return _snapshot_ok(snapshot, "节点已改名", renamed_provider_id=new_id, bindings={"state": binding_state})
 
     async def save_providers(self):
         try:
@@ -1965,13 +1976,7 @@ class PageAPI:
                     )
 
         snapshot = self._snapshot()
-        return _ok(
-            "节点配置已保存",
-            data=snapshot,
-            warnings=warnings,
-            bindings=binding_report,
-            **snapshot,
-        )
+        return _snapshot_ok(snapshot, "节点配置已保存", warnings=warnings, bindings=binding_report)
 
     # ------------------------------------------------------------------ 额度
     async def quotas(self):

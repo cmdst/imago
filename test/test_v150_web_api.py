@@ -276,11 +276,15 @@ def test_disabled_node_is_visible_and_can_be_deleted_with_receipt(env):
     plugin.store.set_primary_provider_id("disabled")
     assert plugin.bindings.remember("disabled", "https://base.invalid/v1", ["KEY_TEST"])[0]
     view = call("providers")[1]
+    assert view["data"] == {key: value for key, value in view.items() if key != "data"}
+    assert view["data"]["success"] is True
     assert any(row["id"] == "disabled" and not row["enabled"] for row in view["providers"])
     assert view["primary_provider_id"] == "live"
     status, result = call("providers/save", body={"deleted_provider_ids": ["disabled"]})
     assert status == 200
     assert result["bindings"]["forgotten"] == ["disabled"]
+    assert result["data"] == {key: value for key, value in result.items() if key != "data"}
+    assert result["data"]["success"] is True
     assert plugin.store.get_primary_provider_id() == ""
     assert [row["id"] for row in result["providers"]] == ["live"]
 
@@ -297,6 +301,8 @@ def test_rename_preserves_row_and_binding_history_without_authorizing_new_origin
     assert result[0] == 200, result
     assert result[1]["renamed_provider_id"] == "renamed"
     assert result[1]["bindings"]["state"] == "renamed"
+    assert result[1]["data"] == {key: value for key, value in result[1].items() if key != "data"}
+    assert result[1]["data"]["success"] is True
     assert "KEY_TEST" not in json.dumps(result)
     assert plugin.raw_config.persisted["providers"] == [node("renamed", base_url=changed_url, extra={"unchanged": True})]
     assert plugin.store.get_primary_provider_id() == "renamed/model-test"

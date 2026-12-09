@@ -214,9 +214,9 @@ class CommandDescriptionTests(unittest.TestCase):
         self.assertIn("list_local_persona", tool_names)
 
     def test_plugin_version_is_registered(self):
-        """版本号在主注册入口同步到 1.5.0（其余版本位点由发布任务统一核对）。"""
+        """版本号在主注册入口同步到 1.5.1（其余版本位点由发布任务统一核对）。"""
         source = (ROOT / "main.py").read_text(encoding="utf-8")
-        self.assertIn('"1.5.0"', source)
+        self.assertIn('"1.5.1"', source)
         self.assertNotIn('"1.4.2"', source)
         self.assertIsNotNone(plugin_main.ImagoFusion)
 

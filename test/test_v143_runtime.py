@@ -843,7 +843,7 @@ class RetirementTests(unittest.TestCase):
         # 替代物必须在位。
         self.assertIn("fallback_caption_system(", source)
         self.assertIn("character_identity(", source)
-        self.assertIn('"1.5.0"', source)
+        self.assertIn('"1.5.1"', source)
 
     def test_chat_memory_integration_is_removed(self):
         self.assertFalse((PACKAGE_ROOT / "integrations" / "chat_memory_context.py").exists())

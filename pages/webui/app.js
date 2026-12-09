@@ -1,10 +1,22 @@
-/* IMAGO·FUSION v1.5.0 管理台（原生 JS，无构建步骤）
+/* IMAGO·FUSION 管理台（原生 JS，无构建步骤）
    节点级自定义参数（custom_params）已退役：本文件不再有原文框、结构化参数控件，
    也不再向后端提交该字段；协议元信息全部来自后端 catalog（core/provider_defaults.py）。 */
 function getBridge(){return window.AstrBotPluginPage||null}
 async function waitBridge(){for(let i=0;i<30;i++){const b=getBridge();if(b&&typeof b.ready==='function'){await b.ready();return}await new Promise(r=>setTimeout(r,100))}throw new Error('AstrBot Plugin Page Bridge 未就绪')}
-async function apiGet(endpoint,params={}){const b=getBridge();if(!b||typeof b.apiGet!=='function')throw new Error('Bridge 未就绪');return b.apiGet(endpoint,params)}
-async function apiPost(endpoint,body={}){const b=getBridge();if(!b||typeof b.apiPost!=='function')throw new Error('Bridge 未就绪');return b.apiPost(endpoint,body)}
+async function requestBusiness(method,endpoint,data){
+  const bridge=getBridge();
+  if(!bridge||typeof bridge[method]!=='function')throw new Error('Bridge 未就绪');
+  const result=await bridge[method](endpoint,data);
+  if(!result||typeof result!=='object'||Array.isArray(result)||typeof result.success!=='boolean'){
+    throw new Error('管理台收到无效的接口响应，请刷新后重试。');
+  }
+  if(result.success===false&&!result.message){
+    return {...result,message:result.error?.message||'操作被服务端拒绝。'};
+  }
+  return result;
+}
+const apiGet=(endpoint,params={})=>requestBusiness('apiGet',endpoint,params);
+const apiPost=(endpoint,body={})=>requestBusiness('apiPost',endpoint,body);
 const $=s=>document.querySelector(s);
 
 const state={
@@ -15,12 +27,24 @@ const state={
   groupValues:{},chatProviders:[],
   optimizerProviderId:'',visionProviderId:'',
   dirty:false,quotaDirty:false,quotaSaving:false,quotas:[],quotaPolicy:{},deletedQuotaIds:new Set(),quotaSort:{key:'user_id',direction:'asc'},
-  rebuilding:false,selectedReferences:new Set(),expanded:new Set(),warnings:[],
+  rebuilding:false,selectedReferences:new Set(),expanded:new Set(),warnings:[],bindings:null,providersLoaded:false,
   personaDetail:null,galleryPersona:''
 };
 
 /* ---------------------------------------------------------------- 基础工具 */
 function notify(message,error=false){const el=$('#notice');el.textContent=message||'';el.style.color=error?'var(--danger)':'var(--primary)'}
+// HTML dialog is page UI, not a sandbox-restricted browser prompt.
+function confirmAction(message,action='确认删除'){
+  const dialog=$('#confirm-dialog');
+  if(dialog.open)return Promise.resolve(false);
+  $('#confirm-message').textContent=message;
+  $('#confirm-accept').textContent=action;
+  dialog.returnValue='cancel';
+  return new Promise(resolve=>{
+    dialog.showModal();
+    dialog.addEventListener('close',()=>resolve(dialog.returnValue==='accept'),{once:true});
+  });
+}
 function escapeHtml(value){const el=document.createElement('div');el.textContent=String(value);return el.innerHTML}
 function attr(value){return escapeHtml(value).replace(/"/g,'&quot;')}
 function lineList(value){const values=Array.isArray(value)?value:String(value||'').split(/\r?\n/);return values.map(item=>String(item).trim()).filter(Boolean)}
@@ -146,10 +170,10 @@ async function deleteLocalPersona(){
   if(state.personaDeleting||state.personaCreating)return;
   const personaId=renderedPersonaTarget('删除本地角色');
   if(!personaId||state.personaDetail.source!=='local')return;
-  if(!window.confirm(`删除本地角色「${personaId}」及其参考图和外观摘要？删除后不可恢复。`))return;
   state.personaDeleting=true;
   syncPersonaActions();
   try{
+    if(!await confirmAction(`删除本地角色「${personaId}」及其参考图和外观摘要？删除后不可恢复。`))return;
     const r=await apiPost('personas/delete',{persona_id:personaId});
     if(!r.success){notify(r.message||'删除本地角色失败',true);return}
     state.personas=state.personas.filter(id=>id!==personaId);
@@ -413,13 +437,33 @@ function renderNativeFields(item,index){
   return `<label>原生 Provider<select data-field="astrbot_provider_id"><option value="">未选择</option>${options}</select><span class="hint">由 AstrBot 托管鉴权与地址，Base URL / API Key 可留空。</span></label>
   <label class="check-line"><input type="checkbox" data-field="stream" ${item.stream?'checked':''}> 流式输出（仅原生）</label>`;
 }
-function renderThinkingField(item){
-  const carrier=String(item.thinking_carrier||protocolOf(item.api_type).thinking||'none');
-  const options=thinkingValues().map(value=>`<option value="${attr(value)}" ${value===item.thinking?'selected':''}>${escapeHtml(thinkingLabel(value))}</option>`).join('');
-  const hint=carrier==='none'
+function thinkingHint(item){
+  const carrier=String(protocolOf(item.api_type).thinking||'none');
+  return carrier==='none'
     ? '当前接口没有思考字段：此设置只保存、不发送，切换接口后仍保留。'
     : `保存后按 ${escapeHtml(item.api_type)} 协议${escapeHtml(thinkingCapText(carrier))}；留空 = 不发送。`;
-  return `<label>思考控制<select data-field="thinking">${options}</select><span class="hint">${hint}</span></label>`;
+}
+function renderThinkingField(item){
+  const options=thinkingValues().map(value=>`<option value="${attr(value)}" ${value===item.thinking?'selected':''}>${escapeHtml(thinkingLabel(value))}</option>`).join('');
+  return `<label>思考控制<select data-field="thinking">${options}</select><span class="hint" data-thinking-hint>${thinkingHint(item)}</span></label>`;
+}
+function renderProtocolFields(item,index){
+  const native=requiresProviderId(item.api_type);
+  const urlDefault=defaultBaseUrl(item.api_type);
+  const urlHint=native
+    ? '原生服务由 AstrBot 托管地址与鉴权：这里不填地址、不需要 Key。'
+    : urlDefault
+      ? `默认 ${urlDefault}；切换接口只回填空地址或未手改的默认值，手填地址与出站代理保持不变。`
+      : requiresBaseUrl(item.api_type)
+        ? '该接口没有默认地址：请填完整的 POST 端点（插件不会猜测）。'
+        : '该接口不需要地址。';
+  const urlField=native
+    ? `<p class="hint">原生服务不需要 Base URL（历史地址不会用于任何请求，切回 HTTP 协议时仍保留）。</p>`
+    : `<label>接口地址（Base URL）<input data-field="base_url" value="${attr(item.base_url||'')}" placeholder="${attr(urlDefault||'https://…')}"><span class="hint">${escapeHtml(urlHint)}</span></label>`;
+  const reentry=keysNeedReentry(item)
+    ? `<p class="hint warn-line">目标主机已从「${escapeHtml(item.base_url_saved||'（未填）')}」改到「${escapeHtml(item.base_url||'')}」：请重新填写 API Key（或勾选清空）。服务端同样会拒绝把既有密钥发往新域。</p>`
+    : '';
+  return `${urlField}${reentry}${renderNativeFields(item,index)}`;
 }
 function renderProvider(item,index){
   const expanded=state.expanded.has(index);
@@ -436,21 +480,6 @@ function renderProvider(item,index){
     ? `<label>节点 ID<input data-field="id" value="${attr(item.id||'')}"><span class="hint">新增节点可连续键入；ID 需唯一。</span></label>`
     : `<label>节点 ID<input data-field="id" value="${attr(item.id||'')}" readonly aria-readonly="true"><span class="hint">已有节点的 ID 只读；如需改名，请使用下方的独立操作。</span></label>`;
   const apiOptions=(state.catalog.api_types||[]).map(entry=>`<option value="${attr(entry.value)}" ${entry.value===item.api_type?'selected':''}>${escapeHtml(entry.label||entry.value)}</option>`).join('');
-  const native=requiresProviderId(item.api_type);
-  const urlDefault=defaultBaseUrl(item.api_type);
-  const urlHint=native
-    ? '原生服务由 AstrBot 托管地址与鉴权：这里不填地址、不需要 Key。'
-    : urlDefault
-      ? `默认 ${urlDefault}；切换接口只回填空地址或未手改的默认值，手填地址与出站代理保持不变。`
-      : requiresBaseUrl(item.api_type)
-        ? '该接口没有默认地址：请填完整的 POST 端点（插件不会猜测）。'
-        : '该接口不需要地址。';
-  const urlField=native
-    ? `<p class="hint">原生服务不需要 Base URL（历史地址不会用于任何请求，切回 HTTP 协议时仍保留）。</p>`
-    : `<label>接口地址（Base URL）<input data-field="base_url" value="${attr(item.base_url||'')}" placeholder="${attr(urlDefault||'https://…')}"><span class="hint">${escapeHtml(urlHint)}</span></label>`;
-  const reentry=keysNeedReentry(item)
-    ? `<p class="hint warn-line">目标主机已从「${escapeHtml(item.base_url_saved||'（未填）')}」改到「${escapeHtml(item.base_url||'')}」：请重新填写 API Key（或勾选清空）。服务端同样会拒绝把既有密钥发往新域。</p>`
-    : '';
   return `<article class="provider-node ${expanded?'expanded':''}" data-index="${index}" data-api-type="${attr(item.api_type||'')}">
     <div class="node-main">
       <button class="primary-toggle ${toggleClass}" data-primary="${index}" ${primaryTouch} aria-label="${item.primary?'主节点':'设置为主节点'}">${item.primary?'★':'●'}</button>
@@ -469,11 +498,9 @@ function renderProvider(item,index){
         <div class="field-grid">
           ${idField}
           <label>接口类型<select data-field="api_type">${apiOptions}</select><span class="hint">只翻译显示名；选项值仍是稳定的英文协议 ID，存量节点按原值读取与写回。</span></label>
-          ${urlField}
-          ${reentry}
+          <div class="protocol-fields">${renderProtocolFields(item,index)}</div>
           <label>API Key（每行一个，节点内轮换）${escapeHtml(keyHint)}<textarea rows="3" data-field="api_keys" placeholder="留空 = 保留已保存的 Key" spellcheck="false"></textarea></label>
           ${clearKeys}
-          ${renderNativeFields(item,index)}
           <label class="check-line"><input type="checkbox" data-field="enable_proxy" ${item.enable_proxy?'checked':''}> 走插件出站代理</label>
         </div>
         ${rename}
@@ -502,12 +529,16 @@ function renderProvider(item,index){
 }
 function renderProviders(){
   const root=$('#provider-list');
-  const summary=$('#provider-summary');
   if(!state.providers.length){
     root.innerHTML='<p class="empty">尚未添加图片生成节点。</p>';
   }else{
     root.innerHTML=state.providers.map((item,index)=>renderProvider(item,index)).join('');
   }
+  renderProviderSummary();
+  renderWarnings();
+}
+function renderProviderSummary(){
+  const summary=$('#provider-summary');
   if(!state.providers.length){
     summary.innerHTML='<p class="summary-empty">尚未添加图片生成节点，提交绘图会被拒绝。</p>';
   }else if(!state.primary){
@@ -517,14 +548,21 @@ function renderProviders(){
   }else{
     summary.innerHTML=`<p class="summary-ok">当前主节点：「${escapeHtml(state.primary)}」；其余启用节点按回退顺序尝试。</p>`;
   }
-  renderWarnings();
 }
 function renderWarnings(){
   const root=$('#provider-warnings');
   const warnings=state.warnings||[];
-  if(!warnings.length){root.innerHTML='';return}
-  const items=warnings.slice(0,8).map(item=>`<li>${escapeHtml(item.message||item.code||'')}</li>`).join('');
-  root.innerHTML=`<div class="warning-box"><strong>保存成功，但有 ${warnings.length} 条提示</strong><ul>${items}</ul>${warnings.length>8?'<p class="hint">其余提示已省略。</p>':''}</div>`;
+  const bindings=state.bindings||{};
+  const labels={registered:'凭据绑定已登记',forgotten:'凭据绑定已清除',absent:'原无凭据绑定',
+    unpersisted:'凭据绑定未落盘',unforgotten:'凭据绑定未清除',unreadable:'凭据绑定不可读取'};
+  const lines=Object.entries(labels).flatMap(([key,label])=>
+    Array.isArray(bindings[key])&&bindings[key].length?[`${label}：${bindings[key].join('、')}`]:[]);
+  if(bindings.state==='renamed')lines.unshift('凭据绑定已随节点改名迁移');
+  if(bindings.state==='absent')lines.unshift('原节点无凭据绑定需要迁移');
+  const items=warnings.map(item=>`<li>${escapeHtml(item.message||item.code||'')}</li>`).join('');
+  const receipt=lines.map(line=>`<li>${escapeHtml(line)}</li>`).join('');
+  root.innerHTML=(warnings.length?`<div class="warning-box"><strong>保存成功，但有 ${warnings.length} 条提示</strong><ul>${items}</ul></div>`:'')+
+    (receipt?`<div class="binding-receipt"><strong>凭据绑定回执</strong><ul>${receipt}</ul></div>`:'');
 }
 
 /* ---------------------------------------------------------------- 配置组（数据驱动，字段来自 catalog.groups） */
@@ -593,8 +631,20 @@ function renderGroupField(group,field,value,blocked=false){
 }
 function renderFallbackVision(){
   const options=state.chatProviders.map(item=>`<option value="${attr(item.id)}" ${item.id===state.visionProviderId?'selected':''}>${escapeHtml(item.id)}${item.model?` · ${escapeHtml(item.model)}`:''}</option>`).join('');
-  const ready=Boolean(state.visionProviderId)&&state.chatProviders.some(item=>item.id===state.visionProviderId);
-  return `<label>识图 Provider（降级依赖）<select data-fallback-vision><option value="">未配置</option>${options}</select><span class="hint">${ready?'已配置；为空时降级不会发生（只记一条警告）。':'未配置识图 Provider，即使开启降级也不会发生。'}</span></label>`;
+  return `<label>识图 Provider（降级依赖）<select data-fallback-vision><option value="">未配置</option>${options}</select><span class="hint" data-fallback-vision-hint>${fallbackVisionHint()}</span></label>`;
+}
+function fallbackVisionHint(){
+  const ready=state.chatProviders.some(item=>item.id===state.visionProviderId);
+  return ready?'已配置；为空时降级不会发生（只记一条警告）。':'未配置识图 Provider，即使开启降级也不会发生。';
+}
+function syncVisionProvider(id){
+  state.visionProviderId=id;
+  $('#vision-provider').value=id;
+  const select=$('[data-fallback-vision]');
+  const hint=$('[data-fallback-vision-hint]');
+  if(select)select.value=id;
+  if(hint)hint.textContent=fallbackVisionHint();
+  setDirty(true);
 }
 function renderGroups(){
   const root=$('#config-groups');
@@ -608,7 +658,8 @@ function syncProviderField(target){
   if(state.providerRenaming||state.providerSaving)return;
   const node=target.closest('.provider-node');
   if(!node)return;
-  const item=state.providers[Number(node.dataset.index)];
+  const index=Number(node.dataset.index);
+  const item=state.providers[index];
   const field=target.dataset.field;
   const oldId=item.id;
   let value=target.type==='checkbox'?Boolean(target.checked):target.value;
@@ -633,7 +684,21 @@ function syncProviderField(target){
   }
   item.complete=providerComplete(item);
   setDirty(true);
-  if(field==='api_type'||field==='enabled'||field==='astrbot_provider_id')renderProviders();
+  if(field==='api_type'){
+    node.dataset.apiType=item.api_type;
+    const fields=node.querySelector('.protocol-fields');
+    if(fields)fields.innerHTML=renderProtocolFields(item,index);
+    const thinking=node.querySelector('[data-thinking-hint]');
+    if(thinking)thinking.innerHTML=thinkingHint(item);
+  }
+  if(['api_type','enabled','astrbot_provider_id','thinking'].includes(field)){
+    const title=node.querySelector('.provider-title-line');
+    if(title)title.innerHTML=`<strong>${escapeHtml(item.id)}</strong>${providerBadges(item,index)}`;
+    const meta=node.querySelector('.node-meta');
+    if(meta)meta.innerHTML=providerMeta(item,index);
+    const toggle=node.querySelector('[data-primary]');
+    if(toggle&&!item.primary)toggle.className=`primary-toggle ${item.complete?'complete':'incomplete'}`;
+  }
 }
 function syncGroupField(target){
   if(state.providerRenaming||state.providerSaving)return;
@@ -745,11 +810,6 @@ function clearConfirmMessage(nodes){
   if(native.length)lines.push(`原生节点（${native.join('、')}）：只清空休眠的 HTTP API Key；原生 Provider 鉴权、节点启停与流式设置保持不变。`);
   return `${lines.join('\n')}\n\n清空后不可恢复，确认继续？`;
 }
-function confirmClear(nodes){
-  const confirmFn=typeof window.confirm==='function'?window.confirm:null;
-  if(!confirmFn)return false;
-  return Boolean(confirmFn(clearConfirmMessage(nodes)));
-}
 async function saveProviderConfig(){
   if(state.providerSaving||state.providerRenaming)return;
   if(state.providers.some(item=>item.isNew&&state.originalIds.has(item.id))){
@@ -758,7 +818,7 @@ async function saveProviderConfig(){
   // FF-R2-01：确认后保留 clear_api_keys 到 POST；成功回包前不本地清空/改启停。
   // 取消则复位临时标志并零 POST。
   const clearing=pendingClearNodes();
-  if(clearing.length&&!confirmClear(clearing)){
+  if(clearing.length&&!await confirmAction(clearConfirmMessage(clearing),'确认清空')){
     cancelClearFlags();
     notify('已取消清空密钥；未发送任何清空请求',false);
     return;
@@ -775,9 +835,7 @@ async function saveProviderConfig(){
   try{
     const result=await apiPost('providers/save',buildProviderPayload());
     if(!result.success){notify(result.message||'保存失败',true);return}
-    state.warnings=Array.isArray(result.warnings)?result.warnings:[];
-    if(result.data)applySnapshot(result.data);
-    else await loadProviders();
+    applyProviderReceipt(result);
     setDirty(false);
     const warningCount=state.warnings.length;
     notify(warningCount?`节点配置已保存（${warningCount} 条提示见下方）`:'节点配置已保存',false);
@@ -788,10 +846,11 @@ async function saveProviderConfig(){
     setDirty(state.dirty);
   }
 }
-function removeProvider(index){
+async function removeProvider(index){
   const item=state.providers[index];
   if(!item||state.providerSaving||state.providerRenaming)return;
-  if(!item.isNew&&!window.confirm(`将节点「${item.id}」标记为删除？点击“保存配置”后才会删除。`))return;
+  if(!item.isNew&&!await confirmAction(`将节点「${item.id}」标记为删除？点击“保存配置”后才会删除。`))return;
+  if(state.providerSaving||state.providerRenaming||state.providers[index]!==item)return;
   state.providers.splice(index,1);
   state.expanded=new Set([...state.expanded].filter(i=>i!==index).map(i=>i>index?i-1:i));
   if(state.primary===item.id){
@@ -823,7 +882,7 @@ async function renameProvider(index,rawId){
     // 改名绝不通过 providers/save 或提交 Key/URL：只有服务端能迁移已保存的凭据绑定。
     const r=await apiPost('providers/rename',{id:item.id,new_id:newId});
     if(!r.success){notify(r.message||'节点改名失败',true);return}
-    if(r.data)applySnapshot(r.data);else await loadProviders();
+    applyProviderReceipt(r);
     notify(r.message||`节点已改名为「${newId}」`);
   }finally{
     if(panel)panel.inert=false;
@@ -869,13 +928,41 @@ function applySnapshot(result){
   renderGroups();
   renderProviders();
 }
-async function loadProviders(){
-  const result=await apiGet('providers');
-  if(!result.success)throw new Error(result.message||'读取节点配置失败');
-  state.warnings=[];
-  state.expanded.clear();
-  applySnapshot(result);
-  setDirty(false);
+function providerSnapshot(result){
+  // The bridge already unwraps once. Direct/legacy callers may still return {data: snapshot}.
+  const snapshot=result.data??result;
+  if(!snapshot||!Array.isArray(snapshot.providers)||!Array.isArray(snapshot.chat_providers)||
+     !Array.isArray(snapshot.catalog?.api_types))throw new Error('节点配置响应缺少有效的列表或目录，请刷新后核对。');
+  return snapshot;
+}
+function applyProviderReceipt(result){
+  const snapshot=providerSnapshot(result);
+  state.warnings=Array.isArray(result.warnings)?result.warnings:[];
+  state.bindings=result.bindings||null;
+  applySnapshot(snapshot);
+}
+let providersLoad;
+function loadProviders(){
+  if(providersLoad)return providersLoad;
+  const status=$('#provider-load-status');
+  providersLoad=(async()=>{
+    try{
+      const result=await apiGet('providers');
+      if(!result.success)throw new Error(result.message||'读取节点配置失败');
+      const snapshot=providerSnapshot(result);
+      state.expanded.clear();
+      applySnapshot(snapshot);
+      state.providersLoaded=true;
+      $('#add-provider').disabled=false;
+      status.textContent='';
+      setDirty(false);
+    }catch(error){
+      status.textContent=error.message||'读取节点配置失败，请重试。';
+      if(!state.providersLoaded)$('#provider-list').innerHTML='';
+      throw error;
+    }finally{providersLoad=null}
+  })();
+  return providersLoad;
 }
 
 /* ---------------------------------------------------------------- 额度（保持 v1.2.0 行为） */
@@ -888,11 +975,12 @@ function renderQuotaPolicy(){const p=state.quotaPolicy;$('#quota-policy').innerH
 function renderQuotas(){const root=$('#quota-list');renderQuotaSortHeaders();if(!state.quotas.length){root.innerHTML='<p class="empty" style="padding:14px">暂无额度记录，可点击“新增 ID”。</p>';$('#quota-count').textContent='0 条记录';return}root.innerHTML=sortedQuotaEntries().map(({item,index})=>`<div class="quota-row" role="row" data-quota-index="${index}"><input data-quota-field="user_id" value="${attr(item.user_id||'')}" placeholder="用户 ID" ${item.isNew?'':'readonly'}><div class="quota-status">${quotaStatus(item)}</div><div class="number-stepper"><input type="number" min="0" step="1" data-quota-field="quota" value="${Math.max(0,Number(item.quota)||0)}"><div class="step-buttons"><button type="button" data-quota-step="1" aria-label="增加额度">▲</button><button type="button" data-quota-step="-1" aria-label="减少额度">▼</button></div></div><span>${escapeHtml(item.last_refresh_date||'—')}</span><span>${escapeHtml(item.last_checkin_date||'—')}</span><div>${item.blocked||item.unlimited?'<span class="quota-policy-note">策略保护</span>':`<button type="button" class="quiet-danger" data-quota-delete="${index}" aria-label="删除 ${attr(item.user_id||'未保存的额度记录')}">删除</button>`}</div></div>`).join('');$('#quota-count').textContent=`${state.quotas.length} 条记录`}
 async function loadQuotas(){const result=await apiGet('quotas');if(!result.success)throw new Error(result.message||'读取额度失败');state.quotas=(result.quotas||[]).map(item=>({...item,isNew:false}));state.quotaPolicy=result;state.deletedQuotaIds.clear();renderQuotaPolicy();renderQuotas();setQuotaDirty(false)}
 function syncQuotaField(target){const row=target.closest('[data-quota-index]');if(!row)return;const item=state.quotas[Number(row.dataset.quotaIndex)];if(target.dataset.quotaField==='quota'){item.quota=Math.max(0,Math.trunc(Number(target.value)||0));target.value=item.quota}else item.user_id=target.value.trim();setQuotaDirty(true)}
-function removeQuota(index){
+async function removeQuota(index){
   const item=state.quotas[index];
   if(!item||item.blocked||item.unlimited||state.quotaSaving)return;
   if(!item.isNew){
-    if(!window.confirm(`将用户「${item.user_id}」的额度记录标记为删除？点击“保存额度”后才会删除。`))return;
+    if(!await confirmAction(`将用户「${item.user_id}」的额度记录标记为删除？点击“保存额度”后才会删除。`))return;
+    if(state.quotaSaving||state.quotas[index]!==item)return;
     state.deletedQuotaIds.add(item.user_id);
   }
   state.quotas.splice(index,1);
@@ -932,14 +1020,14 @@ document.addEventListener('click',async event=>{
     document.querySelectorAll('.panel').forEach(x=>x.classList.toggle('active',x.id===`tab-${tab.dataset.tab}`));
     $('#save-config').hidden=tab.dataset.tab==='quotas'||tab.dataset.tab==='tasks';
     if(tab.dataset.tab==='tasks')await loadTasks();
-    if(tab.dataset.tab==='providers'&&!state.providers.length&&!state.dirty&&!state.providerRenaming&&!state.providerSaving)await loadProviders().catch(e=>notify(e.message,true));
+    if(tab.dataset.tab==='providers'&&!state.providersLoaded&&!state.dirty&&!state.providerRenaming&&!state.providerSaving)await loadProviders().catch(e=>notify(e.message,true));
     if(tab.dataset.tab==='quotas'&&!state.quotas.length&&!state.quotaDirty&&!state.quotaSaving)await loadQuotas().catch(e=>notify(e.message,true));
     return;
   }
   const quotaDelete=event.target.closest('[data-quota-delete]');
-  if(quotaDelete){removeQuota(Number(quotaDelete.dataset.quotaDelete));return}
+  if(quotaDelete){await removeQuota(Number(quotaDelete.dataset.quotaDelete));return}
   const providerDelete=event.target.closest('[data-provider-delete]');
-  if(providerDelete){removeProvider(Number(providerDelete.dataset.providerDelete));return}
+  if(providerDelete){await removeProvider(Number(providerDelete.dataset.providerDelete));return}
   const taskPreview=event.target.closest('[data-task-preview]');
   if(taskPreview){
     const item=state.tasks[Number(taskPreview.dataset.taskPreview)];
@@ -991,8 +1079,8 @@ $('#provider-list').addEventListener('submit',event=>{
   renameProvider(Number(form.dataset.providerRename),form.elements.new_id.value).catch(e=>notify(e.message,true));
 });
 $('#provider-list').addEventListener('input',event=>{
-  // v1.4.3：不再有 data-param / custom_params 分支 —— 节点级参数整体退役。
-  if(event.target.dataset.field)syncProviderField(event.target);
+  // A native picker only commits on change; never rebuild it during input.
+  if(event.target.dataset.field&&event.target.tagName!=='SELECT'&&event.target.type!=='checkbox')syncProviderField(event.target);
 });
 $('#provider-list').addEventListener('change',event=>{
   if(event.target.dataset.field)syncProviderField(event.target);
@@ -1000,10 +1088,7 @@ $('#provider-list').addEventListener('change',event=>{
 $('#config-groups').addEventListener('change',event=>{
   if(event.target.dataset.groupField||event.target.dataset.groupClear)syncGroupField(event.target);
   if(!state.providerRenaming&&!state.providerSaving&&event.target.matches('[data-fallback-vision]')){
-    state.visionProviderId=event.target.value;
-    $('#vision-provider').value=state.visionProviderId;
-    setDirty(true);
-    renderGroups();
+    syncVisionProvider(event.target.value);
   }
 });
 $('#save-config').addEventListener('click',()=>saveProviderConfig().catch(e=>notify(e.message,true)));
@@ -1028,12 +1113,12 @@ $('#add-quota-row').addEventListener('click',()=>{const index=state.quotas.lengt
 $('#save-quotas').addEventListener('click',()=>saveQuotas().catch(e=>notify(e.message,true)));
 $('#gallery').addEventListener('change',event=>{const name=event.target.dataset.reference;if(!name)return;if(!renderedGalleryTarget('选用参考图')){event.target.checked=!event.target.checked;return}if(event.target.checked)state.selectedReferences.add(name);else state.selectedReferences.delete(name)});
 $('#optimizer-provider').addEventListener('change',event=>{if(state.providerRenaming||state.providerSaving){event.target.value=state.optimizerProviderId;return}state.optimizerProviderId=event.target.value;setDirty(true)});
-$('#vision-provider').addEventListener('change',event=>{if(state.providerRenaming||state.providerSaving){event.target.value=state.visionProviderId;return}state.visionProviderId=event.target.value;setDirty(true);renderGroups()});
+$('#vision-provider').addEventListener('change',event=>{if(state.providerRenaming||state.providerSaving){event.target.value=state.visionProviderId;return}syncVisionProvider(event.target.value)});
 $('#persona-search').addEventListener('input',renderPersonaOptions);
 $('#persona-select').addEventListener('change',async event=>{state.current=event.target.value;if(!state.current){clearPersonaDetail();return}await loadPersonaDetail().catch(e=>notify(e.message,true))});
 $('#rebuild').addEventListener('click',async()=>{if(state.rebuilding)return;const personaId=renderedGalleryTarget('重建外观摘要');if(!personaId)return;setRebuildLoading(true);try{const r=await apiPost('rebuild',{persona_id:personaId,reference_names:[...state.selectedReferences]});if(!r.success){notify(r.message||'重建失败',true);return}if(state.current===personaId)await loadPersonaDetail();notify(r.message||'外观摘要已重建')}catch(error){notify(error.message||'重建失败',true)}finally{setRebuildLoading(false)}});
 $('#persona-summary').addEventListener('input',updateSummaryCount);
-$('#save-summary').addEventListener('click',async()=>{const summary=$('#persona-summary').value.trim();if(!summary){notify('外观摘要不能为空',true);return}const personaId=renderedPersonaTarget('保存外观摘要');if(!personaId)return;const r=await apiPost('summary',{persona_id:personaId,summary});notify(r.message,!r.success);if(r.success&&state.current===personaId)await loadPersonaDetail()});
+$('#save-summary').addEventListener('click',async()=>{const summary=$('#persona-summary').value.trim();if(!summary){notify('外观摘要不能为空',true);return}const personaId=renderedPersonaTarget('保存外观摘要');if(!personaId)return;try{const r=await apiPost('summary',{persona_id:personaId,summary});notify(r.message,!r.success);if(r.success&&state.current===personaId)await loadPersonaDetail()}catch(error){notify(error.message||'保存外观摘要失败',true)}});
 $('#upload').addEventListener('click',()=>{uploadReferences().catch(error=>notify(error&&error.message?error.message:'上传失败',true))});
 window.addEventListener('beforeunload',event=>{if(!state.dirty&&!state.quotaDirty)return;event.preventDefault();event.returnValue=''});
 

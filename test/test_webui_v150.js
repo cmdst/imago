@@ -28,7 +28,7 @@ function boot({ get = () => ({}), post = () => ({ success: true }) } = {}) {
   }
   function el(selector) { if (!selectors.has(selector)) selectors.set(selector, element()); return selectors.get(selector); }
   const window = {
-    addEventListener() {}, confirm: () => true,
+    addEventListener() {},
     AstrBotPluginPage: {
       ready: () => new Promise(() => {}), // 每个测试自己控制读写，避免初始化抢占。
       apiGet(endpoint, data) { calls.push(['GET', endpoint, view(data)]); return get(endpoint, data); },
@@ -44,7 +44,16 @@ function boot({ get = () => ({}), post = () => ({ success: true }) } = {}) {
     return listeners.click({ target });
   }
   runInNewContext(source, { window, document, URL });
-  return { ...window.__imagoWebui, calls, el, window, click, element };
+  function answerConfirmation(value) {
+    const dialog = el('#confirm-dialog');
+    assert.equal(dialog.open, true);
+    dialog.close();
+    dialog.returnValue = value;
+    const onClose = dialog.listeners.close;
+    delete dialog.listeners.close;
+    onClose();
+  }
+  return { ...window.__imagoWebui, calls, el, window, click, element, answerConfirmation };
 }
 
 test('任务请求限制 30 条；并行取两张缩略图，刷新淘汰旧结果；点击才取原图', async () => {
@@ -60,7 +69,7 @@ test('任务请求限制 30 条；并行取两张缩略图，刷新淘汰旧结�
   const buttons = Array.from({ length: 2 }, (_, i) => Object.assign(ui.element(), { dataset: { taskPreview: String(i) } }));
   root.children = buttons;
   const first = ui.loadTasks();
-  await Promise.resolve();
+  await new Promise(setImmediate);
   assert.equal(ui.state.tasks.length, 30);
   assert.deepEqual(ui.calls, [
     ['GET', 'tasks', { limit: 30 }],
@@ -89,7 +98,7 @@ test('参考缩略图并行；换人格后不消费过时卡片，也不提交�
   } });
   ui.state.current = 'A';
   const render = ui.loadPersonaDetail();
-  await Promise.resolve();
+  await new Promise(setImmediate);
   assert.deepEqual(ui.calls.slice(1), ['x.png', 'y.png'].map(filename => ['GET', 'preview', { persona_id: 'A', filename, size: 'thumb' }]));
   slowThumb.resolve(png);
   await render;
@@ -129,7 +138,9 @@ test('只删除本地角色；创建后立即可上传，删除当前角色后�
   assert.match(ui.el('#persona-select').innerHTML, /本地角色 A（本地）/);
   assert.equal(ui.el('#upload').disabled, false);
   assert.equal(ui.el('#delete-persona').hidden, false);
-  await ui.deleteLocalPersona();
+  const deleting = ui.deleteLocalPersona();
+  ui.answerConfirmation('accept');
+  await deleting;
   assert.deepEqual(ui.calls.filter(([method]) => method === 'POST'), [
     ['POST', 'personas/create', { name: local }], ['POST', 'personas/delete', { persona_id: local }],
   ]);
@@ -139,7 +150,7 @@ test('只删除本地角色；创建后立即可上传，删除当前角色后�
 
 test('停用节点仍显示；独立改名不发 Key 或 URL，之后换域仍须重填；普通删除保留显式回执入口', async () => {
   const old = { id: 'old', enabled: false, api_type: 'openai_image', base_url: 'https://old.invalid/v1', api_keys_configured: true };
-  const snapshot = item => ({ providers: [item], catalog: { api_types: [], groups: [] } });
+  const snapshot = item => ({ providers: [item], chat_providers: [], catalog: { api_types: [], groups: [] } });
   const ui = boot({ post: () => ({ success: true, data: snapshot({ ...old, id: 'new' }) }) });
   ui.applySnapshot(snapshot(old));
   assert.match(ui.el('#provider-list').innerHTML, /已停用/);
@@ -158,7 +169,9 @@ test('停用节点仍显示；独立改名不发 Key 或 URL，之后换域仍�
   assert.equal(node.base_url_saved, 'https://old.invalid/v1');
   node.base_url = 'https://other.invalid/v1';
   assert.equal(ui.keysNeedReentry(node), true);
-  await ui.removeProvider(0);
+  const removing = ui.removeProvider(0);
+  ui.answerConfirmation('accept');
+  await removing;
   assert.deepEqual(view(ui.buildProviderPayload().deleted_provider_ids), ['new']);
   assert.equal(ui.calls.length, 1, '界面删节点只标记，按保存才写入');
 });
@@ -167,9 +180,11 @@ test('额度按行显式删除，策略行与新增未存行不会进入删除�
   let fail = true;
   const ui = boot({ get: () => ({ success: true, quotas: [] }), post: () => ({ success: !fail }) });
   ui.state.quotas = [{ user_id: 'protected', blocked: true }, { user_id: 'ordinary' }, { user_id: 'draft', isNew: true }];
-  ui.removeQuota(0);
-  ui.removeQuota(2);
-  ui.removeQuota(1);
+  await ui.removeQuota(0);
+  await ui.removeQuota(2);
+  const removing = ui.removeQuota(1);
+  ui.answerConfirmation('accept');
+  await removing;
   assert.deepEqual(ui.calls, []);
   await ui.saveQuotas();
   const expected = ['POST', 'quotas/save', { quotas: [{ user_id: 'protected', quota: 0 }], deleted_user_ids: ['ordinary'] }];

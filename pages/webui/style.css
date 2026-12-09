@@ -73,6 +73,18 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:360px;overflow:auto;b
 .task-info .task-error{color:var(--danger)}
 .task-thumb span{font-size:12px;padding:5px}
 [data-task-state="failed"],[data-task-state="delivery_failed"],[data-task-state="timed_out"],[data-task-state="no_output"]{color:var(--danger);background:color-mix(in srgb,var(--danger) 8%,var(--surface))}
+#persona-sidebar-title{margin-bottom:14px;font-size:18px}
+#provider-load-status{color:var(--danger)}
+#provider-load-status:empty{display:none}
+.binding-receipt{padding:12px 14px;border:1px solid var(--line);border-radius:9px;overflow-wrap:anywhere}
+.binding-receipt ul{margin:6px 0 0;padding-inline-start:22px}
+.protocol-fields{display:contents}
+#confirm-dialog{width:min(440px,calc(100% - 24px));max-height:calc(100% - 24px);padding:20px;border:1px solid var(--line);border-radius:13px;background:var(--surface);color:var(--text);box-shadow:var(--shadow);overflow:auto}
+#confirm-dialog::backdrop{background:#101828b3}
+#confirm-title{font-size:20px;margin-bottom:10px}
+#confirm-message{white-space:pre-line;overflow-wrap:anywhere;color:var(--text);line-height:1.5}
+.confirm-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}
+.confirm-actions button{min-height:44px}
 #image-lightbox{width:max-content;max-width:calc(100% - 24px);max-height:calc(100% - 24px);padding:16px;border:1px solid var(--line);border-radius:13px;background:var(--surface);color:var(--text);box-shadow:var(--shadow);overflow:auto}
 #image-lightbox::backdrop{background:#101828c9}
 .lightbox-head{display:flex;justify-content:space-between;align-items:center;gap:14px}
@@ -179,7 +191,9 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:360px;overflow:auto;b
 @media(min-width:1400px){.shell{max-width:none}}
 @media(max-width:760px){
   .shell{padding:16px}
-  .tab{padding-inline:8px}
+  .tabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));overflow:visible}
+  .tab{min-width:0;min-height:44px;padding-inline:8px;white-space:normal}
+  .node-fields select,.brain-selectors select,.group-fields select{min-height:44px;font-size:16px}
   #tab-personas{grid-template-columns:minmax(0,1fr)}
   .persona-list select{min-height:180px}
   header,.section-head,.provider-intro,.quota-intro{align-items:flex-start;flex-direction:column}

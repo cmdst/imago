@@ -96,12 +96,22 @@ const IDS = [
   'persona-prompt', 'persona-summary', 'summary-mode', 'summary-count', 'rebuild', 'upload',
   'save-summary', 'gallery', 'provider-list', 'provider-summary', 'provider-warnings',
   'config-groups', 'add-provider', 'optimizer-provider', 'vision-provider', 'quota-list',
-  'quota-policy', 'quota-count', 'add-quota-row', 'reference-files'
+  'quota-policy', 'quota-count', 'add-quota-row', 'reference-files',
+  'provider-load-status', 'confirm-dialog', 'confirm-message', 'confirm-accept'
 ];
 const elements = {};
 for (const id of IDS) {
   elements[id] = makeElement('div');
   elements[id].id = id;
+}
+
+const confirmDialog = elements['confirm-dialog'];
+confirmDialog.showModal = () => { confirmDialog.open = true; };
+function answerConfirmation(value) {
+  assert.equal(confirmDialog.open, true);
+  confirmDialog.open = false;
+  confirmDialog.returnValue = value;
+  confirmDialog.listeners.close.splice(0).forEach(handler => handler());
 }
 
 const document = {
@@ -537,8 +547,8 @@ async function waitReady() {
     released.api_keys_configured = true;
     released.clear_api_keys = true;
     const postedBefore = posted.length;
-    window.confirm = () => false;
     elements['save-config'].listeners.click[0]();
+    answerConfirmation('cancel');
     await sleep(30);
     assert.strictEqual(posted.length, postedBefore, '取消时不得发送保存请求');
     released = ui.state.providers.find(item => item.id === 'main');
@@ -548,8 +558,8 @@ async function waitReady() {
     released.api_keys_configured = true;
     released.clear_api_keys = true;
     released.enabled = true;
-    window.confirm = () => true;
     elements['save-config'].listeners.click[0]();
+    answerConfirmation('accept');
     await sleep(50);
     const body = posted[posted.length - 1].body;
     const entry = body.providers.find(item => item.id === 'main');
