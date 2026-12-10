@@ -11,8 +11,9 @@ t11 R2-07（本文件上半）：别名密钥是**二进制**，历史实现 `re
 * 长度边界确定：恰好 16 字节可用、15 字节视为没有密钥（不吃弱口令）；
 * 读不到/写不了时退化为 `persona-unkeyed` 且只尝试一次，异常里不含路径。
 
-t11 R2-05（本文件下半）：由 ``test/test_webui_v142_r3.js`` 用真实页面逻辑覆盖
-「切 A→B 而 B 详情未返回时，旧卡的删除/摘要保存不得写到 B」。
+t11 R2-05（本文件下半）：由 ``test/test_webui_v142_r3.js`` 在冻结 v1.4 资产上覆盖
+「切 A→B 而 B 详情未返回时，旧卡的删除/摘要保存不得写到 B」；当前 Studio 的
+测试在 ``test/browser/persona-race.cjs``。
 
 只用本地临时根与合成假值，不触网、不读写真实插件数据目录。
 """
@@ -138,9 +139,9 @@ class AliasSecretBytesTests(unittest.TestCase):
 
 
 class WebuiWriteTargetTests(unittest.TestCase):
-    """t11 R2-05：详情未就绪时不得跨人格写入（真实页面逻辑，Node VM）。"""
+    """t11 R2-05：冻结 v1.4 前端详情未就绪时不得跨人格写入。"""
 
-    def test_cross_persona_writes_are_refused_until_the_detail_lands(self) -> None:
+    def test_frozen_ui_refuses_cross_persona_writes_until_detail_lands(self) -> None:
         node = shutil_which_node()
         if node is None:
             self.skipTest("本机没有 node，跳过前端回归")

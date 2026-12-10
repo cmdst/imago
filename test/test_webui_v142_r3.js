@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
  * IMAGO·FUSION v1.4.2 R3 前端回归（无第三方依赖）：详情未就绪时的跨人格写入。
+ * 冻结 v1.4 页面契约（见 legacy-webui.cjs）；这套 DOM 桩不测试当前 Studio。
  *
  * 复现的现场事件（t11 R2-05）：界面上仍是 A 的图卡与 A 的摘要文本，用户切到 B，
  * 而 B 的详情请求还没回来；此时
@@ -24,14 +25,10 @@
 'use strict';
 
 const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
 const vm = require('vm');
+const { legacyAsset } = require('./legacy-webui.cjs');
 
-const ROOT = path.resolve(__dirname, '..');
-const APP = process.env.IMAGO_WEBUI_APP
-  ? path.resolve(process.env.IMAGO_WEBUI_APP)
-  : path.join(ROOT, 'pages', 'webui', 'app.js');
+const APP = legacyAsset('app.js', { allowRedControl: true });
 
 let passed = 0;
 let chain = Promise.resolve();
@@ -189,7 +186,7 @@ const sandbox = {
   FileReader: GateFileReader
 };
 vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(APP, 'utf8'), sandbox, { filename: APP });
+vm.runInContext(APP.source, sandbox, { filename: APP.filename });
 const ui = window.__imagoWebui;
 
 /* ------------------------------------------------------------ 事件驱动小工具 */
@@ -378,7 +375,7 @@ check('正在读文件的旧上传仍绑定点击瞬间的 A（不改成渲染�
 });
 
 check('静态守卫：写操作不得直接使用 state.current 当目标', async () => {
-  const source = fs.readFileSync(APP, 'utf8');
+  const source = APP.source;
   assert.ok(source.includes('function renderedPersonaTarget('), '必须存在"已渲染目标"helper');
   for (const endpoint of ['delete', 'summary', 'rebuild']) {
     const pattern = new RegExp("apiPost\\('" + endpoint + "'\\s*,\\s*\\{[^}]*persona_id\\s*:\\s*state\\.current");

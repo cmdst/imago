@@ -53,8 +53,9 @@ from .core import compress as reference_compress
 from .core import diagnostics as attempt_diagnostics
 from .core import echo as echo_guard
 from .core import failure_reply
-from .core.images import caption_media
+from .core.images import caption_media, raster_mime
 from .core.network import fetch_reference, materialize_result
+from .integrations.playground import MAX_REFERENCE_BYTES, MAX_REFERENCE_IMAGES
 from .core.prompt_snapshot import configured_secrets, redact_snapshot_text
 from .core.persona_lookup import companion_capacity, match_personas, split_photo_target, suggest_personas
 from .core.persona_resolve import persona_prompt, resolve_persona, runner_persona_id
@@ -117,7 +118,7 @@ def _persona_image_mime(filename: str) -> str:
     return {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}.get(Path(filename).suffix.lower(), "image/png")
 
 
-@register("imago_fusion", "Wolfycz", "IMAGO·FUSION：映相骨架 + AstrBot 原生 Provider（反代网页端）绘图", "1.5.3")
+@register("imago_fusion", "Wolfycz", "IMAGO·FUSION：映相骨架 + AstrBot 原生 Provider（反代网页端）绘图", "1.5.4")
 class ImagoFusion(Star):
     _STAGE_LABELS = {
         TaskStage.QUEUED: "排队中",
@@ -268,6 +269,10 @@ class ImagoFusion(Star):
             ("/imago_fusion/providers/toggle", api.toggle_setting, ["POST"], "即时保存配置开关"),
             ("/imago_fusion/quotas", api.quotas, ["GET"], "获取绘图额度列表"),
             ("/imago_fusion/quotas/save", api.save_quotas, ["POST"], "保存绘图额度列表"),
+            ("/imago_fusion/settings", api.settings, ["GET"], "获取脱敏插件配置"),
+            ("/imago_fusion/settings/save", api.save_settings, ["POST"], "保存插件配置"),
+            ("/imago_fusion/playground/preview-prompt", api.preview_prompt, ["POST"], "预览测试台出站提示词"),
+            ("/imago_fusion/playground/generate", api.generate_playground, ["POST"], "运行测试台绘图"),
         ):
             self.context.register_web_api(route, handler, methods, desc)
 
@@ -468,16 +473,17 @@ class ImagoFusion(Star):
         """不可绘图时仅移除本轮工具，不向 LLM 注入任务或额度信息。"""
         self._remove_unavailable_generation_tools(event, req)
 
-    async def _chat(self, umo: str, system: str, prompt: str, image_urls=None, provider_id_override: str = "", purpose: str = "chat") -> str:
+    async def _chat(self, umo: str, system: str, prompt: str, image_urls=None, provider_id_override: str = "", purpose: str = "chat", *, log_content: bool = True) -> str:
         cfg = load_config(self.raw_config)
         provider_id = provider_id_override or cfg.optimizer_provider_id
         if not provider_id and umo:
             provider_id = await self.context.get_current_chat_provider_id(umo)
         if not provider_id: raise RuntimeError("无可用 Chat Provider")
-        self._debug(
-            "[ImagoFusion] LLM请求 purpose=%s provider=%s images=%d system=%s input=%s",
-            purpose, redact_debug(provider_id), len(image_urls or []), redact_debug(system), redact_debug(prompt),
-        )
+        if log_content:
+            self._debug(
+                "[ImagoFusion] LLM请求 purpose=%s provider=%s images=%d system=%s input=%s",
+                purpose, redact_debug(provider_id), len(image_urls or []), redact_debug(system), redact_debug(prompt),
+            )
         result = await self.context.llm_generate(
             chat_provider_id=provider_id,
             prompt=prompt,
@@ -487,7 +493,8 @@ class ImagoFusion(Star):
         )
         text = getattr(result, "completion_text", None) or getattr(result, "text", None) or str(result)
         text = " ".join(text.split())
-        self._debug("[ImagoFusion] LLM响应 purpose=%s provider=%s output=%s", purpose, redact_debug(provider_id), redact_debug(text))
+        if log_content:
+            self._debug("[ImagoFusion] LLM响应 purpose=%s provider=%s output=%s", purpose, redact_debug(provider_id), redact_debug(text))
         return text
 
     async def get_persona_prompt(self, persona_id: str) -> str:
@@ -573,7 +580,7 @@ class ImagoFusion(Star):
             raise SummaryError(f"摘要未返回可用外观描述（{snippet}），请补充参考图或人设提示词后重试")
         return value
 
-    async def _generate_summary(self, persona_id: str, prompt: str, umo: str = "", reference_names=None) -> str:
+    async def _generate_summary(self, persona_id: str, prompt: str, umo: str = "", reference_names=None, *, log_content: bool = True) -> str:
         images = self._summary_image_urls(persona_id, reference_names)
         vision_provider_id = load_config(self.raw_config).vision_provider_id
         evidence = ""
@@ -581,6 +588,7 @@ class ImagoFusion(Star):
             try:
                 evidence = self._checked_summary(await self._chat(
                     umo, VISION_SYSTEM, vision_user_prompt(len(images)), images, vision_provider_id, "persona_vision",
+                    log_content=log_content,
                 ))
             except Exception as exc:
                 if persona_id.startswith("local:"):
@@ -588,7 +596,7 @@ class ImagoFusion(Star):
                 self._debug("[ImagoFusion] 多模态外观摘要失败，回退纯文本 type=%s", type(exc).__name__)
         summary = await self._chat(
             umo, SUMMARY_SYSTEM, summary_user_prompt(prompt, evidence),
-            purpose="persona_summary_with_vision" if evidence else "persona_summary_text",
+            purpose="persona_summary_with_vision" if evidence else "persona_summary_text", log_content=log_content,
         )
         return self._checked_summary(summary)
 
@@ -1210,9 +1218,12 @@ class ImagoFusion(Star):
         # v1.3.0：生成阶段会多次覆盖 task.request.prompt（配文/副脑/人格组合），
         # 这里在任何改写之前保存用户原文；参考图降级只从该值重建 final prompt。
         task.runtime["original_user_prompt"] = task.request.prompt
-        self.store.update_task_manifest(task.id, kind=task.kind, state="running", stage=TaskStage.PREPARING_REFERENCES.value)
-        await self._resolve_deferred_references(task)
-        task.runtime["input_records"] = self.store.persist_task_inputs(task.id, task.request.references)
+        dashboard = task.kind == "playground"
+        dry_run = dashboard and task.runtime.get("playground_dry_run", False)
+        if not dry_run:
+            self.store.update_task_manifest(task.id, kind=task.kind, state="running", stage=TaskStage.PREPARING_REFERENCES.value)
+            await self._resolve_deferred_references(task)
+            task.runtime["input_records"] = self.store.persist_task_inputs(task.id, task.request.references)
         task.runtime["persona_references"] = []
         # v1.4.3：正常链路不再"提前识图"——参考图按原字节随请求发送；只有**可归因到
         # 附件**的拒绝发生后，才由 scheduler._text_stage 用专用提示词做一次识图（A 腿）。
@@ -1229,6 +1240,10 @@ class ImagoFusion(Star):
             cfg.optimizer_style,
             requested_style if style_arg_consumed(cfg, use_optimizer=use_optimizer) else "",
         )
+        if dashboard:
+            # 面板没有会话路由；只允许调用已配置的副脑。
+            use_optimizer = bool(cfg.optimizer_enabled and cfg.optimizer_provider_id and task.runtime["playground_optimizer"])
+            resolved_style = task.runtime["playground_style"] or resolve_style(cfg.optimizer_style)
         task.runtime["resolved_style"] = resolved_style
         task.runtime["optimizer_in_use"] = use_optimizer
         if cfg.optimizer_style != STYLE_AUTO:
@@ -1249,9 +1264,12 @@ class ImagoFusion(Star):
             use_optimizer,
             style_arg_consumed(cfg, use_optimizer=use_optimizer),
         )
+        # 面板场景与副脑回答只在完成已知凭据脱敏后用于预览/历史，不写入 LLM 内容日志。
+        chat_options = {"log_content": False} if dashboard else {}
         if task.persona_id:
             self.scheduler.set_stage(task, TaskStage.BUILDING_PERSONA)
-            cached = self.store.get_summary(task.persona_id, task.persona_prompt)
+            summary_get = self.store.peek_summary if dry_run else self.store.get_summary
+            cached = summary_get(task.persona_id, task.persona_prompt)
             # 摘要与 Persona 提示词的绑定校验：``source_hash`` 与当前 Persona 文本一致
             # 才算"本任务可用的已验证身份文本"。不一致只降级为**不提供**身份文本，
             # 绝不拿旧摘要冒充、也不因此在正常链路里重建摘要（契约 §5.1）。
@@ -1259,11 +1277,13 @@ class ImagoFusion(Star):
                 cached
                 and str(cached.get("source_hash") or "") == self.store.prompt_hash(task.persona_prompt)
             )
-            generated = not cached and not task.persona_id.startswith("local:")
+            may_generate_summary = not dashboard or use_optimizer
+            generated = may_generate_summary and not cached and not task.persona_id.startswith("local:")
             summary = cached["summary"] if cached else ""
             if generated:
-                summary = await self._generate_summary(task.persona_id, task.persona_prompt, task.umo)
-                self.store.set_summary(task.persona_id, task.persona_prompt, summary, manual=False)
+                summary = await self._generate_summary(task.persona_id, task.persona_prompt, task.umo, **chat_options)
+                if not dry_run:
+                    self.store.set_summary(task.persona_id, task.persona_prompt, summary, manual=False)
             # B 腿凭证：只在**本任务**内绑定 task_id / persona_id / prompt 摘要 / 来源，
             # 并标记 verified。降级阶段只做纯比较读取，零模型调用（没有视觉 provider
             # 也能降级，§5.1）。
@@ -1285,16 +1305,17 @@ class ImagoFusion(Star):
                 identities.append((task.persona_id, summary))
                 verified = [(task.persona_id, summary)] if cached_fresh or generated else []
                 for member_id, member_prompt, name in members:
-                    member_cache = self.store.get_summary(member_id, member_prompt)
+                    member_cache = summary_get(member_id, member_prompt)
                     if member_cache and member_cache.get("source_hash") == self.store.prompt_hash(member_prompt):
                         member_summary = member_cache["summary"]
                         verified.append((name, member_summary))
-                    elif member_id.startswith("local:"):
+                    elif member_id.startswith("local:") or not may_generate_summary:
                         # 没有经过验证的本地角色摘要时，仅让模型按该角色自己的参考图作画。
                         member_summary = ""
                     else:
-                        member_summary = await self._generate_summary(member_id, member_prompt, task.umo)
-                        self.store.set_summary(member_id, member_prompt, member_summary, manual=False)
+                        member_summary = await self._generate_summary(member_id, member_prompt, task.umo, **chat_options)
+                        if not dry_run:
+                            self.store.set_summary(member_id, member_prompt, member_summary, manual=False)
                         verified.append((name, member_summary))
                     identities.append((name, member_summary))
                 task.runtime["collage_identities"] = tuple(verified)
@@ -1314,6 +1335,7 @@ class ImagoFusion(Star):
                         optimizer_system_prompt,
                         optimizer_input,
                         purpose="persona_scene_optimizer",
+                        **chat_options,
                     )
                     if not optimized.strip():
                         raise RuntimeError("副脑返回空内容")
@@ -1323,7 +1345,9 @@ class ImagoFusion(Star):
                     # 副脑失败降级：保留原始画面描述继续生成，不因副脑失败终止任务。
                     # 降级原因只记日志与 runtime，不进 task.errors（避免被误报为
                     # “部分图片绘制失败”）。
-                    task.runtime["optimizer_fallback"] = f"{type(exc).__name__}:{redact(str(exc))[:120]}"
+                    task.runtime["optimizer_fallback"] = (
+                        type(exc).__name__ if dashboard else f"{type(exc).__name__}:{redact(str(exc))[:120]}"
+                    )
                     logger.warning(
                         "%s task=%s 副脑调用失败，降级使用原始画面描述 type=%s",
                         self._log_prefix(task.runtime.get("source_event")),
@@ -1355,7 +1379,8 @@ class ImagoFusion(Star):
             # 前两者是正常"没有图"，读取失败必须让任务安全失败（0 provider calls），
             # 不许静默伪装成空库（t3 验收）。
             scan = self.store.scan_references(task.persona_id)
-            task.runtime["persona_alias"] = self._persona_alias(task.persona_id)
+            if not dry_run:
+                task.runtime["persona_alias"] = self._persona_alias(task.persona_id)
             task.runtime.setdefault(
                 "persona_source", attempt_diagnostics.PERSONA_SOURCE_UNKNOWN
             )
@@ -1370,13 +1395,26 @@ class ImagoFusion(Star):
                     skipped=scan.skipped,
                     reason=scan.reason,
                 )
-                self._log_persona_library(task, warn=True)
+                if not dry_run:
+                    self._log_persona_library(task, warn=True)
                 raise persona_store.PersonaReferenceError(scan.reason or "enum_failed")
             persona_references = []
+            def read_persona_reference(persona_id, name):
+                if not dashboard:
+                    return self.store.read_reference(persona_id, name)
+                used = [*task.request.references, *persona_references]
+                remaining = MAX_REFERENCE_BYTES - sum(len(item.data) for item in used)
+                if remaining <= 0 or len(used) >= MAX_REFERENCE_IMAGES:
+                    raise persona_store.PersonaReferenceError("playground_limit")
+                try:
+                    return self.store.read_reference(persona_id, name, max_bytes=min(cfg.max_upload_bytes, remaining))
+                except OverflowError:
+                    raise persona_store.PersonaReferenceError("playground_limit") from None
+
             for entry in scan.entries:
                 name = str(entry["name"])
                 try:
-                    data = self.store.read_reference(task.persona_id, name)
+                    data = read_persona_reference(task.persona_id, name)
                 except persona_store.PersonaReferenceError as error:
                     # 只有**真的读进内存**的才算可读池：读失败时 pool 报已读张数，
                     # 绝不把没读到的候选称成"读到了"。
@@ -1387,7 +1425,8 @@ class ImagoFusion(Star):
                         skipped=scan.skipped,
                         reason=error.reason,
                     )
-                    self._log_persona_library(task, warn=True)
+                    if not dry_run:
+                        self._log_persona_library(task, warn=True)
                     raise
                 mime = _persona_image_mime(name)
                 persona_references.append(ImageInput(data, mime, Path(name).name))
@@ -1405,25 +1444,28 @@ class ImagoFusion(Star):
                     skipped += member_scan.skipped
                     if member_scan.status == persona_store.REFERENCE_STATUS_ERROR:
                         self._record_persona_library(task, status=member_scan.status, pool=len(persona_references), skipped=skipped, reason=member_scan.reason)
-                        self._log_persona_library(task, warn=True)
+                        if not dry_run:
+                            self._log_persona_library(task, warn=True)
                         raise persona_store.PersonaReferenceError(member_scan.reason or "enum_failed")
                     group_size = 0
                     for entry in member_scan.entries:
                         filename = str(entry["name"])
                         try:
-                            data = self.store.read_reference(member_id, filename)
+                            data = read_persona_reference(member_id, filename)
                         except persona_store.PersonaReferenceError as exc:
                             self._record_persona_library(task, status=persona_store.REFERENCE_STATUS_ERROR, pool=len(persona_references), skipped=skipped, reason=exc.reason)
-                            self._log_persona_library(task, warn=True)
+                            if not dry_run:
+                                self._log_persona_library(task, warn=True)
                             raise
                         persona_references.append(ImageInput(data, _persona_image_mime(filename), filename))
                         group_size += 1
                     groups.append((name, group_size))
-                    logger.info(
-                        "%s task=%s 合照角色图库 alias=%s status=%s pool=%d skipped=%d",
-                        self._log_prefix(task.runtime.get("source_event")), task.id[:8],
-                        self._persona_alias(member_id), member_scan.status, group_size, member_scan.skipped,
-                    )
+                    if not dry_run:
+                        logger.info(
+                            "%s task=%s 合照角色图库 alias=%s status=%s pool=%d skipped=%d",
+                            self._log_prefix(task.runtime.get("source_event")), task.id[:8],
+                            self._persona_alias(member_id), member_scan.status, group_size, member_scan.skipped,
+                        )
                 task.runtime["persona_reference_groups"] = groups
                 self._record_persona_library(task, status=scan.status if not persona_references else persona_store.REFERENCE_STATUS_OK, pool=len(persona_references), skipped=skipped)
             task.runtime["persona_references"] = persona_references
@@ -1440,6 +1482,7 @@ class ImagoFusion(Star):
                     optimizer_system(cfg.optimizer_prompt, resolved_style, persona=False),
                     scene_optimizer_input(scene),
                     purpose="scene_optimizer",
+                    **chat_options,
                 )
                 if not optimized.strip():
                     raise RuntimeError("副脑返回空内容")
@@ -1447,7 +1490,9 @@ class ImagoFusion(Star):
             except Exception as exc:
                 # 与 Persona 路径同策略：副脑失败不终止任务，降级原因只进日志与
                 # runtime，不算作“部分图片绘制失败”。
-                task.runtime["optimizer_fallback"] = f"{type(exc).__name__}:{redact(str(exc))[:120]}"
+                task.runtime["optimizer_fallback"] = (
+                    type(exc).__name__ if dashboard else f"{type(exc).__name__}:{redact(str(exc))[:120]}"
+                )
                 logger.warning(
                     "%s task=%s 副脑调用失败，降级使用原始画面描述 type=%s",
                     self._log_prefix(task.runtime.get("source_event")),
@@ -1459,11 +1504,19 @@ class ImagoFusion(Star):
                     suffix = style_prompt_suffix(resolved_style)
                     if suffix:
                         task.request.prompt = f"{task.request.prompt}\n\n{suffix}"
+        if dashboard and not task.persona_id and not use_optimizer and cfg.fallback_style_injection:
+            suffix = style_prompt_suffix(resolved_style)
+            if suffix:
+                task.request.prompt = f"{task.request.prompt}\n\n{suffix}"
         # ── v1.4.1 C-COMPRESS：全入口压缩的**唯一**决策点 ─────────────────────
         # 此时显式（含 deferred 已解析）与 Persona 参考图都已就绪，但还没有任何
         # attempt 请求被构造。压缩结果只写 runtime 的 send_* 副本，``task.request``
         # 与 ``inputs/`` 的原素材逐字节不变（契约 §3.2 / §3.13）。
-        self._apply_reference_compression(task, cfg)
+        if dashboard and getattr(cfg.reference_compress, "enable", False):
+            # 共享同一压缩器，不阻塞面板事件循环；超时后工作线程不会再改写任务。
+            task.runtime.update(await asyncio.to_thread(self._reference_compression, task, cfg))
+        elif not dashboard:
+            self._apply_reference_compression(task, cfg)
         # 显式参考图的关系声明改在 scheduler._request_for_attempt 按本节点实际
         # 采样数量追加（reference_image_limit 采样后数量才准确，避免虚高）。
         logger.info(
@@ -1478,8 +1531,9 @@ class ImagoFusion(Star):
             # 人格观测一行：只放稳定脱敏别名、解析来源、图库状态与**可读池**张数。
             # 明确不是"实发"——逐节点实发在 ``绘图节点尝试`` 的 explicit/persona/
             # pool/limit/reason 字段，两者不可互相冒充（t3 验收）。
-            self._log_persona_library(task)
-        if cfg.llm_caption and cfg.llm_caption_pregen:
+            if not dry_run:
+                self._log_persona_library(task)
+        if not dashboard and cfg.llm_caption and cfg.llm_caption_pregen:
             # 图片 Provider 请求期间并行预生成成功版配文；失败时 _finish_task 取消，
             # 未完成时 _finalize_task 兜底清理。
             task.runtime["caption_pregen_task"] = asyncio.create_task(self._pregen_caption(task))
@@ -1491,14 +1545,17 @@ class ImagoFusion(Star):
         去重按**入站字节**做（同一张图在显式与 Persona 里重复出现时只压一次），
         压缩结果按入站 sha256 记进 ``reference_compress_map`` 便于诊断与幂等断言。
         """
+        task.runtime.update(self._reference_compression(task, cfg))
+
+    def _reference_compression(self, task: DrawTask, cfg) -> dict:
         compress_cfg = getattr(cfg, "reference_compress", None)
         if compress_cfg is None or not compress_cfg.enable:
-            return
+            return {}
         explicit = list(task.request.references)
         persona = list(task.runtime.get("persona_references", []) or [])
         combined = [*explicit, *persona]
         if not combined:
-            return
+            return {}
         position: dict[str, int] = {}
         unique: list[ImageInput] = []
         order: list[int] = []
@@ -1526,12 +1583,9 @@ class ImagoFusion(Star):
         )
         if stats is None:
             # 全组都不需要/不能压缩（含 Pillow 缺失的全局降级）：不建任何键。
-            return
+            return {}
         send = [compressed[index] for index in order]
-        task.runtime["send_references"] = send[: len(explicit)]
-        task.runtime["send_persona_references"] = send[len(explicit):]
-        task.runtime["reference_compress"] = stats
-        task.runtime["reference_compress_map"] = {
+        resize_map = {
             digest: {
                 "mime_type": compressed[index].mime_type,
                 "bytes": len(compressed[index].data or b""),
@@ -1549,6 +1603,12 @@ class ImagoFusion(Star):
             len(stats.get("failed", [])),
             bool(stats.get("target_unmet")),
         )
+        return {
+            "send_references": send[: len(explicit)],
+            "send_persona_references": send[len(explicit):],
+            "reference_compress": stats,
+            "reference_compress_map": resize_map,
+        }
 
     def _echo_gate(self, task: DrawTask, value) -> bool:
         """回吐闸：``True`` 表示这张"成品"其实是参考图原样回来，应丢弃。
@@ -1840,6 +1900,7 @@ class ImagoFusion(Star):
                 usable_output_count=0,
             )
         self.scheduler.set_stage(task, TaskStage.PROCESSING_RESULT)
+        dashboard = task.kind == "playground"
         chain = []
         output_paths = []
         task.runtime["provider_output_count"] = len(results)
@@ -1857,7 +1918,13 @@ class ImagoFusion(Star):
         upscale_state = UpscaleState()
         for result in results:
             try:
-                value = await materialize_result(self.session, result, output_dir, max_bytes=result_cfg.max_upload_bytes, block_private=result_cfg.block_private_networks)
+                if dashboard and (result.local_path or (
+                    result.data is None and not result.url.startswith(("http://", "https://", "data:", "base64://"))
+                )):
+                    # materialize_result 也供消息入口使用，非 URL 的字符串可能进入其本地路径分支。
+                    raise ValueError("面板不接受节点返回的本地文件路径")
+                output_max = min(result_cfg.max_upload_bytes, MAX_REFERENCE_BYTES) if dashboard else result_cfg.max_upload_bytes
+                value = await materialize_result(self.session, result, output_dir, max_bytes=output_max, block_private=result_cfg.block_private_networks)
                 # ── v1.4.1 C-ECHO：回吐闸在"已落盘、尚未花钱"的位置 ──────────────
                 # 被拦的 provider 原件保留在 outputs/，但不进 chain/output_paths，
                 # 也**不**再走增强/放大（一次都不调用，契约 §4.5 / §4.8）。
@@ -1866,15 +1933,22 @@ class ImagoFusion(Star):
                 # 唯一插入点：把已落盘的成品图增强后**替换** value（失败时原样返回）。
                 # 增强失败绝不写 task.errors —— 否则下面会给用户发「部分图片绘制失败。」
                 # 且调度器会把状态降级成 PARTIAL_SUCCESS。
-                if self.enhancer is not None:
+                if self.enhancer is not None and (not dashboard or task.runtime["playground_baidu"]):
                     value = await self.enhancer.apply(task, value, output_dir, enhance_cfg, enhance_state)
                 # 第 2 级：放大拿的是**上一级产物**（增强成功时是增强图，否则是原图）。
                 # 顺序不可交换（放大 2× 后再去噪 = 4 倍像素量且会顶爆增强的 5000px 上限）；
                 # 放大失败/跳过一律返回入参 ⇒ 保留上一级结果，绝不回退原图（v3.5.3）。
-                if self.upscaler is not None:
+                if self.upscaler is not None and (not dashboard or task.runtime["playground_baidu"]):
                     value = await self.upscaler.apply(task, value, output_dir, upscale_cfg, upscale_state)
+                if dashboard:
+                    if not isinstance(value, Path) or value.parent != output_dir:
+                        raise ValueError("面板成品不在当前任务目录内")
+                    binary = await asyncio.to_thread(self.store.read_staged_task_output, task.id, value.name, max_bytes=output_max)
+                    mime = await asyncio.to_thread(raster_mime, binary)
+                    task.runtime.setdefault("playground_output", (value.name, mime))
+                else:
+                    chain.append(Image.fromFileSystem(str(value)) if isinstance(value, Path) else Image.fromURL(value))
                 if isinstance(value, Path): output_paths.append(value)
-                chain.append(Image.fromFileSystem(str(value)) if isinstance(value, Path) else Image.fromURL(value))
                 self._debug("%s task=%s 生成结果已落盘 index=%d bytes=%d", self._log_prefix(task.runtime.get("source_event")), task.id[:8], len(chain), value.stat().st_size if isinstance(value, Path) else 0)
             except Exception as exc:
                 task.errors.append(type(exc).__name__)
@@ -1886,7 +1960,10 @@ class ImagoFusion(Star):
                     type(exc).__name__,
                 )
         if output_paths:
-            self.store.record_task_outputs(task.id, output_paths)
+            stored_outputs = self.store.record_task_outputs(task.id, output_paths)
+            if dashboard and task.runtime["playground_output"][0] not in {item["file"] for item in stored_outputs}:
+                task.runtime.pop("playground_output", None)
+                output_paths.clear()
         echo_state = task.runtime.get("echo_guard")
         echo_blocked = int(echo_state.get("blocked", 0)) if isinstance(echo_state, dict) else 0
         if isinstance(echo_state, dict) and int(echo_state.get("checked", 0)) > 0:
@@ -1913,11 +1990,14 @@ class ImagoFusion(Star):
             # 定成 PARTIAL_SUCCESS；全拦时用它区分 no_output 的原因（契约 §4.4）。
             echo_state["no_change"] = True
             task.errors.append(echo_guard.NO_CHANGE_MARKER)
-        usable_output_count = len(chain)
+        usable_output_count = len(output_paths) if dashboard else len(chain)
         generation_success = usable_output_count > 0
         task.runtime["generation_success"] = generation_success
         task.runtime["usable_output_count"] = usable_output_count
         task.runtime["output_processing_completed"] = True
+        if dashboard:
+            return SendOutcome(generation_success, generation_success=generation_success,
+                               usable_output_count=usable_output_count, delivery_kind="playground")
         event = task.runtime.get("source_event")
         delivery_kind = "image" if generation_success else "notification"
         delivery_prefix = f"{delivery_kind}_delivery"
@@ -2380,7 +2460,8 @@ class ImagoFusion(Star):
                 "side_send_error": str(task.runtime.get(f"{prefix}_side_send_error", "") or ""),
             }
 
-        self._settle_task_quota(task)
+        if task.kind != "playground":
+            self._settle_task_quota(task)
         charged = max(0, int(task.runtime.get("quota_charged", 0) or 0))
         refund_attempted = bool(task.runtime.get("quota_refund_attempted", False))
         # v1.4.1：把"压缩/回吐/尝试"三类诊断持久化进 task.json（脱敏、有界；只有
@@ -2480,6 +2561,16 @@ class ImagoFusion(Star):
             "timeout_elapsed": task.runtime.get("timeout_elapsed"),
             "timeout_budget": task.runtime.get("timeout_budget"),
         }
+        if task.kind == "playground":
+            task.runtime["playground_elapsed_ms"] = max(0, int((time.monotonic() - task.created_at) * 1000))
+            manifest_extra.update(
+                playground_delivery=delivery("playground_delivery"),
+                playground_mode=task.runtime["playground_mode"],
+                elapsed_ms=task.runtime["playground_elapsed_ms"],
+                node_id=task.runtime.get("playground_node", ""),
+                model=task.runtime.get("playground_model", ""),
+                final_prompt=task.runtime.get("playground_prompt_result", {}).get("final_prompt", ""),
+            )
         self.store.update_task_manifest(
             task.id,
             kind=task.kind,

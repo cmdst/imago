@@ -127,8 +127,8 @@ def _snapshot_cleaner(secrets: Iterable[str]):
     return clean
 
 
-def redact_snapshot_text(value: str, secrets: Iterable[str]) -> str:
-    return _snapshot_cleaner(secrets)(value)
+def redact_snapshot_text(value: str, secrets: Iterable[str], *, identifier: bool = False) -> str:
+    return _snapshot_cleaner(secrets)(value, identifier=identifier)
 
 
 def format_snapshot(

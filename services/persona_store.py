@@ -422,7 +422,7 @@ class PersonaStore:
 
     @classmethod
     def _delivered_outputs(cls, manifest: dict) -> Iterator[tuple[str, int]]:
-        delivery = manifest.get("image_delivery")
+        delivery = manifest.get("playground_delivery" if manifest.get("kind") == "playground" else "image_delivery")
         if (
             manifest.get("state") not in _DELIVERED_STATES
             or not isinstance(delivery, dict)
@@ -491,6 +491,15 @@ class PersonaStore:
                 raise FileNotFoundError(filename)
             return data
 
+    def read_staged_task_output(self, task_id: str, filename: str, *, max_bytes: int) -> bytes:
+        """Internal delivery validation of server-written files before final manifest commit."""
+        task_id = self._task_id(task_id)
+        if not self._valid_output_name(filename):
+            raise ValueError("文件名不安全")
+        with _open_dir(self.root) as root_fd, _open_dir(self.task_cache.name, root_fd) as cache_fd:
+            with _open_dir(task_id, cache_fd) as task_fd, _open_dir("outputs", task_fd) as output_fd:
+                return _read_regular_at(output_fd, filename, max_bytes)
+
     def list_tasks(self, limit: int = 30) -> list[dict]:
         """Project recent manifests; only confirmed delivered files contribute output fields."""
         try:
@@ -538,6 +547,14 @@ class PersonaStore:
                         "errors": [safe_label(redact_debug(error), 96) for error in errors[:5] if isinstance(error, str)] if isinstance(errors, list) else [],
                         "allocation": {},
                     })
+                    if manifest.get("kind") == "playground":
+                        items[-1].update(
+                            mode=_manifest_label(manifest.get("playground_mode")),
+                            node_id=_manifest_label(manifest.get("node_id")),
+                            model=_manifest_label(manifest.get("model")),
+                            final_prompt=str(manifest.get("final_prompt") or "")[:64000],
+                            elapsed_ms=_manifest_int(manifest.get("elapsed_ms")),
+                        )
         except OSError:
             return []
         items.sort(key=lambda item: (item["updated_at"], item["task_id"]), reverse=True)
@@ -573,7 +590,7 @@ class PersonaStore:
         return self.summaries
 
     @staticmethod
-    def _load_summaries(target: Path) -> dict[str, dict]:
+    def _load_summaries(target: Path, *, backup_corrupt: bool = True) -> dict[str, dict]:
         try:
             if not _regular_info(target.lstat()):
                 raise ValueError("外观摘要不是独立普通文件")
@@ -591,6 +608,8 @@ class PersonaStore:
             if not isinstance(value, dict) or any(not isinstance(item, dict) for item in value.values()):
                 raise ValueError("外观摘要文件应为摘要对象的映射")
         except (ValueError, RecursionError) as error:
+            if not backup_corrupt:
+                raise SummaryError("外观摘要文件损坏") from None
             # Back up the exact bytes that failed, not a second read or a re-serialization.
             try:
                 backup = PersonaStore._backup_corrupt_summary(target, raw)
@@ -648,6 +667,15 @@ class PersonaStore:
             except FileNotFoundError:
                 return None
             return self._load_summaries(target).get(persona_id)
+
+    def peek_summary(self, persona_id: str, prompt: str) -> dict | None:
+        """Fully read-only summary lookup (including on corruption) for preview."""
+        with self._write_lock:
+            try:
+                target = self._summary_file(persona_id)
+            except FileNotFoundError:
+                return None
+            return self._load_summaries(target, backup_corrupt=False).get(persona_id)
 
     def set_summary(self, persona_id: str, prompt: str, summary: str, *, manual: bool, reference_names=None) -> dict:
         summary = " ".join(summary.split())

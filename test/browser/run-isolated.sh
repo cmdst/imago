@@ -28,10 +28,10 @@ cd "$scratch/checkout"
 unshare --net --fork --kill-child sh -c '
   set -eu
   ip link set lo up
-  binary_path=$1 scratch=$2 sdk=$3 frame=$4 python=$5 playwright=$6 chrome=$7
-  shift 7
+  binary_path=$1 scratch=$2 sdk=$3 frame=$4 python=$5 playwright=$6 chrome=$7 debug=$8
+  shift 8
   exec env -i PATH="$binary_path" LANG=C.UTF-8 HOME="$scratch/home" TMPDIR="$scratch/tmp" \
     ASTRBOT_ROOT="$scratch/data" ASTRBOT_PAGE_SDK="$sdk" ASTRBOT_PLUGIN_VIEW_FRAME="$frame" \
     IMAGO_BROWSER_PYTHON="$python" IMAGO_BROWSER_PLAYWRIGHT="$playwright" IMAGO_BROWSER_CHROMIUM="$chrome" \
-    node test/browser/run.cjs "$@"
-' _ "$PATH" "$scratch" "$sdk" "$frame" "$python" "$playwright" "$chrome" "$@"
+    IMAGO_BROWSER_DEBUG="$debug" node test/browser/run.cjs "$@"
+' _ "$PATH" "$scratch" "$sdk" "$frame" "$python" "$playwright" "$chrome" "${IMAGO_BROWSER_DEBUG:-0}" "$@"

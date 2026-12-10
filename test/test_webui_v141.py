@@ -12,7 +12,8 @@
 * 新增 ``baidu_config``：一对凭据 + 两个 Boolean 开关，快照只回 ``********`` 与
   ``<key>_configured``；提交掩码或留空都不得清空已存密钥。
 
-前端部分以子进程运行 ``test/test_webui_v141.js``，验证真实 ``pages/webui/app.js``。
+v1.4 前端数据驱动契约用 Node 从 Git 读取冻结资产；当前 v1.5.4 Studio 的参考图
+设置位于独立系统设置视图，另在本文件验证其入口与字段绑定。
 """
 
 from __future__ import annotations
@@ -648,7 +649,7 @@ class TestBaiduGroup:
 
 # ---------------------------------------------------------------- 前端（真实 app.js）
 class TestCompressWebui:
-    def test_v141_js_suite_runs_against_real_app_js(self):
+    def test_v141_js_suite_runs_against_frozen_app_js(self):
         if not JS_TEST.exists():
             pytest.fail("缺少 test/test_webui_v141.js")
         result = subprocess.run(
@@ -662,18 +663,22 @@ class TestCompressWebui:
         assert "FAIL" not in result.stdout
         assert result.stdout.count("PASS") >= 10
 
-    def test_app_js_has_no_second_field_table(self):
+    def test_studio_reference_controls_use_current_schema_fields(self):
         source = (REPO_ROOT / "pages" / "webui" / "app.js").read_text(encoding="utf-8")
-        # enable 是通用控制词（默认关闭 pill / 开关联动都会用到），其余压缩专属
-        # 键名与组名一个都不许出现在前端。
-        for key in [item for item in COMPRESS_KEYS if item != "enable"]:
-            assert f"'{key}'" not in source and f'"{key}"' not in source, key
-        assert COMPRESS_GROUP not in source
-        assert FALLBACK_GROUP not in source
-        assert BAIDU_GROUP not in source
+        fields = json.loads(SCHEMA.read_text(encoding="utf-8"))
+        for group in (COMPRESS_GROUP, FALLBACK_GROUP):
+            for field in fields[group]["items"]:
+                assert f'"{group}.{field}"' in source
+        for retired in ("target_kb", "min_bytes", "max_pixels", "vision_timeout_seconds"):
+            assert retired not in source
+        for size in ("target_mb", "min_mb"):
+            assert f'type="number" step="any" class="input" data-cfg-num="{COMPRESS_GROUP}.{size}"' in source
 
-    def test_group_container_exists_and_no_inline_script(self):
+    def test_studio_settings_tabs_and_no_inline_script(self):
         html = (REPO_ROOT / "pages" / "webui" / "index.html").read_text(encoding="utf-8")
-        assert 'id="config-groups"' in html
-        assert 'id="provider-warnings"' in html
+        settings = html[html.index('id="view-settings"'):html.index('id="save-bar"')]
+        for tab in ("optimizer", "task", "reference", "baidu", "network"):
+            assert f'data-sub="{tab}"' in settings
+        assert 'id="settings-panel"' in settings
+        assert '<script src="app.js"></script>' in html
         assert "<script>" not in html

@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
  * IMAGO·FUSION v1.4.0 管理台前端回归（无第三方依赖）。
+ * 冻结 v1.4 页面契约（见 legacy-webui.cjs）；这套 DOM 桩不测试当前 Studio。
  *
  * 用 Node 内置 `vm` 载入真实的 `pages/webui/app.js`，配一个最小 DOM 桩与假 Bridge，
  * 断言“字段表从 catalog 来、保存载荷无损、停用/主节点/参数错误/移动端样式”等行为。
- * 由 `test/test_v140_webui.py` 以子进程调用，也可单独运行：`node test/test_webui_v140.js`。
+ * 由 `test/test_webui_v140.py` 以子进程调用，也可单独运行：`node test/test_webui_v140.js`。
  * v1.4.0 起实验遮挡整组删除：这里只留「参考图文字降级」单组的数据驱动渲染、
  * 保存载荷与旧快照兼容（T-U1..T-U3/T-Y1）。
  */
@@ -12,13 +13,10 @@
 
 const assert = require('assert');
 const fs = require('fs');
-const path = require('path');
 const vm = require('vm');
+const { legacyAsset } = require('./legacy-webui.cjs');
 
-const ROOT = path.resolve(__dirname, '..');
-const APP = path.join(ROOT, 'pages', 'webui', 'app.js');
-const CSS = path.join(ROOT, 'pages', 'webui', 'style.css');
-const HTML = path.join(ROOT, 'pages', 'webui', 'index.html');
+const APP = legacyAsset('app.js');
 
 let passed = 0;
 let chain = Promise.resolve();
@@ -240,7 +238,7 @@ const sandbox = {
   FileReader: class { readAsDataURL() { this.onerror(new Error('no file')); } }
 };
 vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(APP, 'utf8'), sandbox, { filename: APP });
+vm.runInContext(APP.source, sandbox, { filename: APP.filename });
 const ui = window.__imagoWebui;
 
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
@@ -586,7 +584,7 @@ async function waitReady() {
   });
 
   check('style.css 仅一个 max-width 断点且新字段区在窄屏单列', () => {
-    const css = fs.readFileSync(CSS, 'utf8');
+    const css = legacyAsset('style.css').source;
     const breaks = css.match(/@media\s*\(max-width/g) || [];
     assert.strictEqual(breaks.length, 1);
     assert.ok(css.includes('@media(max-width:760px)'));
@@ -597,7 +595,7 @@ async function waitReady() {
   });
 
   check('index.html 引入新增容器且不含内联脚本', () => {
-    const source = fs.readFileSync(HTML, 'utf8');
+    const source = legacyAsset('index.html').source;
     ['provider-summary', 'provider-warnings', 'config-groups', 'provider-list'].forEach(id => {
       assert.ok(source.includes('id="' + id + '"'), '缺少 #' + id);
     });
@@ -605,7 +603,7 @@ async function waitReady() {
   });
 
   check('app.js 不复制字段表（无 7 类型硬编码数组）', () => {
-    const source = fs.readFileSync(APP, 'utf8');
+    const source = APP.source;
     assert.ok(!source.includes("'openai_image','openai_chat'"));
     assert.ok(!source.includes('"openai_image","openai_chat"'));
     assert.ok(!source.includes("quality:'high'"));

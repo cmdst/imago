@@ -10,7 +10,8 @@ from types import SimpleNamespace
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-from quart import jsonify, request
+from quart import current_app, jsonify, request
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from ..core.config import API_TYPES, load_config
 from ..core.credential_binding import CredentialBindings, group_fingerprint, origin_of
@@ -19,6 +20,8 @@ from ..core.models import DEFAULT_FALLBACK_CAPTION_PROMPT
 from ..core.provider_defaults import PROVIDER_TYPE_DEFAULTS, provider_type_defaults
 from ..services.persona_store import ALLOWED_MIME, PersonaReferenceError
 from . import node_probe
+from .playground import PLAYGROUND_MAX_BODY_BYTES, PlaygroundError, PlaygroundService
+from .web_settings import SettingsError, save_settings, settings_snapshot
 
 # v1.4.3（R7-F1b）：保存响应要如实说明"归属没落盘"的恢复路径（不含任何 Key 信息）。
 _BINDING_FAILURE_HINTS_DEFAULT = (
@@ -98,9 +101,22 @@ def _input_error(error: _PageInputError):
     return _err(str(error), error.status, code=error.code)
 
 
-async def _json_object() -> Mapping[str, Any]:
+async def _json_object(*, max_bytes: int | None = None) -> Mapping[str, Any]:
     try:
-        body = await request.get_json(force=True)
+        if max_bytes is None:
+            body = await request.get_json(force=True)
+        else:
+            if request.content_length is not None and request.content_length > max_bytes:
+                raise RequestEntityTooLarge()
+            # Bound chunked bodies too, without raising the host's own request limit.
+            raw = bytearray()
+            async for chunk in request.body:
+                if len(raw) + len(chunk) > max_bytes:
+                    raise RequestEntityTooLarge()
+                raw.extend(chunk)
+            body = current_app.json.loads(raw)
+    except RequestEntityTooLarge as exc:
+        raise _PageInputError("请求体超过大小上限", 413, "body_too_large") from exc
     except Exception as exc:
         raise _PageInputError("请求体不是有效 JSON") from exc
     if not isinstance(body, Mapping):
@@ -744,6 +760,44 @@ class PageAPI:
         self.plugin = plugin
         self._probe_session_factory = probe_session_factory
         self._probe_resolver = probe_resolver
+        self._playground = PlaygroundService(plugin)
+
+    # ---------------------------------------------------------- 系统设置 / 创作测试台
+    async def settings(self):
+        try:
+            return _snapshot_ok(settings_snapshot(self.plugin.raw_config, self._chat_providers()))
+        except Exception:
+            return _err("读取系统设置失败", 500, code="settings_read_failed")
+
+    async def save_settings(self):
+        try:
+            body = await _json_object()
+            return _snapshot_ok(
+                save_settings(self.plugin.raw_config, body, self._chat_providers()), "系统设置已保存"
+            )
+        except _PageInputError as exc:
+            return _input_error(exc)
+        except SettingsError as exc:
+            return _err(str(exc), exc.status, code=exc.code, field=exc.field, **exc.extra)
+        except Exception:
+            return _err("保存系统设置失败", 500, code="settings_save_failed")
+
+    async def _run_playground(self, operation):
+        try:
+            body = await _json_object(max_bytes=PLAYGROUND_MAX_BODY_BYTES)
+            return jsonify(await operation(body))
+        except _PageInputError as exc:
+            return _input_error(exc)
+        except PlaygroundError as exc:
+            return _err(exc.message, exc.status, code=exc.code, task_id=exc.task_id or None)
+        except Exception:
+            return _err("创作测试台执行失败", 500, code="playground_failed")
+
+    async def preview_prompt(self):
+        return await self._run_playground(self._playground.preview_prompt)
+
+    async def generate_playground(self):
+        return await self._run_playground(self._playground.generate)
 
     # ------------------------------------------------------------------ 人设
     async def _host_persona_ids(self) -> set[str]:

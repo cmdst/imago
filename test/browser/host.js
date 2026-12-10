@@ -8,6 +8,7 @@
     'providers', 'providers/save', 'providers/rename', 'providers/test', 'providers/toggle',
     'quotas', 'quotas/save', 'personas', 'personas/create', 'personas/delete',
     'detail', 'upload', 'delete', 'preview', 'rebuild', 'summary', 'tasks', 'task-image',
+    'settings', 'settings/save', 'playground/preview-prompt', 'playground/generate',
   ]);
   const apiPrefix = '/api/v1/plugins/extensions/imago_fusion/';
   const stats = Object.create(null);

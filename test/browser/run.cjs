@@ -4,6 +4,7 @@ const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { dirname, join } = require('node:path');
 const { createInterface } = require('node:readline');
+const { personaRace } = require('./persona-race.cjs');
 
 const use = (name, fallback) => process.env[name] || (existsSync(fallback) ? fallback : undefined);
 const sdk = process.env.ASTRBOT_PAGE_SDK;
@@ -21,7 +22,7 @@ function verify(ok, label = 'assertion') {
 async function check(label, action) {
   try { return await action(); } catch (error) {
     if (error instanceof CheckFailure) throw error;
-    throw new CheckFailure(label);
+    throw new CheckFailure(label, {cause: error});
   }
 }
 
@@ -56,7 +57,7 @@ async function fixture(scenario, options, test, respond = () => undefined) {
       const request = route.request();
       const destination = request.url();
       if (!destination.startsWith(url)) return route.abort();
-      const injected = respond(request.method(), new URL(destination).pathname);
+      const injected = await respond(request.method(), new URL(destination).pathname, request);
       return injected === undefined ? route.continue() : route.fulfill({status: 200, json: injected});
     });
     const page = await context.newPage();
@@ -99,15 +100,22 @@ function timeout(ms) {
 }
 
 async function providersGet({el, waitCount}) {
+  await check('providers-tab', () => openTab({el}, 'providers'));
   await check('providers-http-200', () => waitCount('GET', 'providers'));
-  await check('providers-tab', () => el('[data-tab="providers"]').click());
   await check('providers-populated', () => el('#provider-list').getByText('fixture-node', {exact: true}).waitFor());
-  verify((await el('#config-groups').textContent()).includes('参考图压缩'));
-  verify(await el('#optimizer-provider option[value="fixture-provider"]').count() === 1);
-  verify(await el('#vision-provider option[value="fixture-provider"]').count() === 1);
+  await openTab({el}, 'settings');
+  await has(el('#settings-panel'), '副脑提示词优化');
+  await el('[data-sub=reference]').click();
+  await has(el('#settings-panel'), '参考图压缩');
 }
 
-const tab = ({el}, name) => el(`[data-tab="${name}"]`);
+const tab = ({el}, name) => el(`[data-view="${name}"]`);
+async function openTab(ui, name, touch = false) {
+  const activate = locator => touch ? locator.tap() : locator.click();
+  const menu = ui.el('#menu-btn');
+  if (await menu.isVisible() && !(await ui.el('#sidebar').evaluate(el => el.classList.contains('open')))) await activate(menu);
+  await activate(tab(ui, name));
+}
 const has = (locator, text) => locator.filter({hasText: text}).waitFor({state: 'visible'});
 const node = ({el}, id) => el('.provider-node').filter({has: el('.provider-title-line strong').getByText(id, {exact: true})});
 const expand = async row => {
@@ -115,24 +123,22 @@ const expand = async row => {
 };
 const nodeExists = (ui, id) => node(ui, id).waitFor({state: 'visible'});
 const nodeAbsent = (ui, id) => node(ui, id).waitFor({state: 'detached'});
-const notice = (ui, text) => has(ui.el('#notice'), text);
+const notice = (ui, text) => has(ui.el('#toast-wrap'), text);
 
 async function providersEmpty(ui) {
-  await tab(ui, 'providers').click();
+  await openTab(ui, 'providers');
   await ui.waitCount('GET', 'providers');
   await has(ui.el('#provider-list'), '尚未添加图片生成节点');
-  await has(ui.el('#config-groups'), '参考图压缩');
   verify(await ui.el('#add-provider').isEnabled(), 'empty-allows-creation');
   verify(await ui.el('#provider-load-status').isHidden(), 'empty-is-not-error');
 }
 
 async function providersError(ui) {
-  await tab(ui, 'providers').click();
+  await openTab(ui, 'providers');
   await ui.waitCount('GET', 'providers', 500);
   await has(ui.el('#provider-load-status'), '读取节点配置失败，请重试。');
   verify(await ui.el('#add-provider').isDisabled(), 'error-blocks-creation');
   verify(!(await ui.el('#provider-list').textContent()).includes('尚未添加图片生成节点'), 'error-is-not-empty');
-  verify(await ui.el('#config-groups [data-group]').count() === 0, 'no-invalid-catalog');
 }
 
 const API_PATH = '/api/v1/plugins/extensions/imago_fusion/';
@@ -149,7 +155,7 @@ const syntheticProviderReply = (method, endpoint, missing) => (actualMethod, pat
   actualMethod === method && path === `${API_PATH}${endpoint}` ? providerEnvelope(missing) : undefined;
 
 async function providersInvalidGet(ui, message) {
-  await tab(ui, 'providers').click();
+  await openTab(ui, 'providers');
   await ui.waitCount('GET', 'providers');
   await has(ui.el('#provider-load-status'), message);
   verify(await ui.el('#add-provider').isDisabled(), 'invalid-envelope-blocks-creation');
@@ -157,53 +163,53 @@ async function providersInvalidGet(ui, message) {
 }
 
 async function providersInvalidSave(ui, message) {
-  await tab(ui, 'providers').click();
+  await openTab(ui, 'providers');
   const existing = node(ui, 'fixture-http');
   await expand(existing);
   const model = existing.locator('[data-field="model"]');
   await model.fill('fixture-draft');
-  await ui.el('#save-config').click();
+  await ui.el('#btn-save-all').click();
   await ui.waitCount('POST', 'providers/save');
   await notice(ui, message);
-  verify(await ui.el('#save-config').isEnabled(), 'invalid-envelope-keeps-dirty');
+  verify(await ui.el('#btn-save-all').isEnabled(), 'invalid-envelope-keeps-dirty');
   verify(await model.inputValue() === 'fixture-draft', 'invalid-envelope-keeps-draft');
 }
 
 async function providersWrite(ui) {
   const {el, count, waitCount} = ui;
-  await tab(ui, 'providers').click();
+  await openTab(ui, 'providers');
   await nodeExists(ui, 'fixture-http');
   const http = node(ui, 'fixture-http');
   await expand(http);
   await http.locator('[data-field="base_url"]').fill('');
   await http.locator('[data-field="api_keys"]').fill('synthetic-fixture-only');
-  await el('#save-config').click();
+  await el('#btn-save-all').click();
   await waitCount('POST', 'providers/save', 400);
   await notice(ui, '不会发往新域');
-  verify(await el('#save-config').isEnabled(), 'save-rejection-keeps-draft');
+  verify(await el('#btn-save-all').isEnabled(), 'save-rejection-keeps-draft');
   verify(await count('POST', 'providers/save') === 0, 'save-rejection-no-success');
   await http.locator('[data-field="base_url"]').fill('https://fixture.invalid/v1');
   await http.locator('[data-field="model"]').fill('fixture-model-updated');
-  await el('[data-payload="baidu"] [data-group-field="enable_enhance"]').check();
-  await el('#save-config').click();
+  await el('#btn-save-all').click();
   await waitCount('POST', 'providers/save');
   await notice(ui, '节点配置已保存');
-  await has(el('#provider-warnings'), '未成对齐全');
   await has(el('#provider-warnings'), '凭据绑定已登记');
-  verify(await el('#save-config').isDisabled(), 'save-clears-dirty');
+  verify(await el('#btn-save-all').isDisabled(), 'save-clears-dirty');
   await expand(http);
   verify(await http.locator('[data-field="model"]').inputValue() === 'fixture-model-updated', 'save-returns-snapshot');
   verify(await http.locator('[data-field="api_keys"]').inputValue() === '', 'save-never-refills-credential');
 
-  const renameForm = http.locator('form[data-provider-rename]');
-  await renameForm.locator('input[name="new_id"]').fill('fixture-reserved');
-  await renameForm.getByRole('button', {name: '仅改名'}).click();
+  const rename = async id => {
+    await http.locator('[data-provider-rename]').click();
+    await el('#modal-input').fill(id);
+    await el('#modal-confirm').click();
+  };
+  await rename('fixture-reserved');
   await waitCount('POST', 'providers/rename', 409);
   await notice(ui, '既有凭据归属冲突或不可核验');
   await nodeExists(ui, 'fixture-http');
   await nodeAbsent(ui, 'fixture-reserved');
-  await renameForm.locator('input[name="new_id"]').fill('fixture-renamed');
-  await renameForm.getByRole('button', {name: '仅改名'}).click();
+  await rename('fixture-renamed');
   await waitCount('POST', 'providers/rename');
   await nodeExists(ui, 'fixture-renamed');
   await nodeAbsent(ui, 'fixture-http');
@@ -211,7 +217,7 @@ async function providersWrite(ui) {
   await has(el('#provider-summary'), '当前主节点：「fixture-renamed」');
   verify(await count('POST', 'providers/save') === 1, 'rename-does-not-save-other-fields');
   await ui.page.reload({waitUntil: 'domcontentloaded'});
-  await tab(ui, 'providers').click();
+  await openTab(ui, 'providers');
   await nodeExists(ui, 'fixture-renamed');
   const renamed = node(ui, 'fixture-renamed');
   await expand(renamed);
@@ -219,32 +225,31 @@ async function providersWrite(ui) {
   // A successful rename must migrate the binding so that a later deletion can forget it.
   await confirm(ui, renamed.locator('[data-provider-delete]'), '标记为删除', 'accept', 'POST', 'providers/save');
   await nodeAbsent(ui, 'fixture-renamed');
-  await el('#save-config').click();
+  await el('#btn-save-all').click();
   await waitCount('POST', 'providers/save');
   await has(el('#provider-warnings'), '凭据绑定已清除：fixture-renamed');
   await has(el('#provider-summary'), '当前主节点：「fixture-node」');
   await ui.page.reload({waitUntil: 'domcontentloaded'});
-  await tab(ui, 'providers').click();
+  await openTab(ui, 'providers');
   await nodeAbsent(ui, 'fixture-renamed');
   await has(el('#provider-summary'), '当前主节点：「fixture-node」');
-  await el('#add-provider').click();
+  await createProviderDraft(ui, 'fixture-renamed');
   const fresh = el('.provider-node').filter({has: el('[data-field="id"]:not([readonly])')});
-  await fresh.locator('[data-field="id"]').fill('fixture-renamed');
   await fresh.locator('[data-field="base_url"]').fill('https://fresh.invalid/v1');
   await fresh.locator('[data-field="api_keys"]').fill('synthetic-new-fixture');
-  await el('#save-config').click();
+  await el('#btn-save-all').click();
   await waitCount('POST', 'providers/save');
   await notice(ui, '节点配置已保存');
   await has(el('#provider-warnings'), '凭据绑定已登记');
   await ui.page.reload({waitUntil: 'domcontentloaded'});
-  await tab(ui, 'providers').click();
+  await openTab(ui, 'providers');
   await nodeExists(ui, 'fixture-renamed');
   await has(el('#provider-summary'), '当前主节点：「fixture-node」');
   const recreated = node(ui, 'fixture-renamed');
   await expand(recreated);
   await recreated.locator('[data-field="base_url"]').fill('https://other.invalid/v1');
   const priorSaves = await count('POST', 'providers/save', 0);
-  await el('#save-config').click();
+  await el('#btn-save-all').click();
   await notice(ui, '目标主机已变更');
   verify(await count('POST', 'providers/save', 0) === priorSaves, 'recreated-node-host-change-is-blocked');
 }
@@ -258,15 +263,15 @@ async function configObservation(ui, paths, writes, label) {
 }
 
 const providerField = (row, field) => row.locator(`[data-field="${field}"]`);
-const groupField = (ui, group, field) => ui.el(`[data-payload="${group}"] [data-group-field="${field}"]`);
+const setting = (ui, kind, path) => ui.el(`[data-cfg-${kind}="${path}"]`);
 const probeStatus = (row, state) => row.locator(`[data-probe-status][data-state="${state}"]`);
-const providerSave = ui => ui.el('[data-provider-save]');
+const providerSave = ui => ui.el('#btn-save-all');
 const equalInput = async (input, expected, label) => verify(await input.inputValue() === expected, label);
-const saveButtonSettled = ui => ui.el('[data-provider-save]:disabled').waitFor();
+const saveButtonSettled = ui => ui.el('#btn-save-all:disabled').waitFor();
 
 async function openProviders(ui, id, touch = false) {
   const activate = locator => touch ? locator.tap() : locator.click();
-  await activate(tab(ui, 'providers'));
+  await openTab(ui, 'providers', touch);
   const row = node(ui, id);
   await row.waitFor();
   await activate(row.locator('[data-expand]'));
@@ -294,9 +299,11 @@ async function modelProbe(ui, width, touch) {
 
   const filter = row.locator('[data-probe-filter]');
   await filter.fill('nothing-matching');
-  verify(await row.locator('[data-probe-model]').count() === 0, 'probe-filter-no-match');
+  await check('probe-filter-no-match', () => has(row.locator('[data-probe-result]'), '没有匹配的模型'));
+  verify(await row.locator('[data-probe-model]:visible').count() === 0, 'probe-filter-hides-all');
   await filter.fill('AURORA');
-  verify(await row.locator('[data-probe-model]').count() === 2, 'probe-search-filters-case-insensitively');
+  await row.locator('[data-probe-model="nebula-v1"]').waitFor({state: 'hidden'});
+  verify(await row.locator('[data-probe-model]:visible').count() === 2, 'probe-search-filters-case-insensitively');
   verify(await filter.evaluate(input => input === document.activeElement), 'probe-filter-stable-focus');
   await activate(row.locator('[data-probe-use="aurora-v2"]'));
   await activate(row.locator('[data-probe-add="aurora-v1"]'));
@@ -309,8 +316,8 @@ async function modelProbe(ui, width, touch) {
   await configObservation(ui, [], 0, 'draft-models');
 
   verify(await providerSave(ui).evaluate(button => Boolean(
-    document.querySelector('#config-groups').compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING,
-  )), 'bottom-save-follows-config-groups');
+    document.querySelector('#provider-list').compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING,
+  )), 'bottom-save-follows-node-editor');
   await activate(providerSave(ui));
   await ui.waitCount('POST', 'providers/save');
   await notice(ui, '节点配置已保存');
@@ -362,14 +369,27 @@ async function probeUnsupportedAndChangedOrigin(ui) {
   verify(result.probeResolves === 0 && result.probeRequests === 0, 'blocked-probes-never-leave-backend');
 }
 
+// The visible switch is the label; its 0x0 native input stays keyboard-focusable.
+async function flipSwitch(input) {
+  await input.focus();
+  await input.press('Space');
+}
+
+async function createProviderDraft(ui, id) {
+  await ui.el('#add-provider').click();
+  await ui.el('#modal-input').fill(id);
+  await ui.el('#modal-confirm').click();
+  await nodeExists(ui, id);
+}
+
 async function toggle(ui, control, value, requestIndex, paths) {
   const focus = await control.elementHandle();
   try {
     verify(await control.isChecked() !== value, 'switch-changes-actual-value');
-    await control.click();
+    await flipSwitch(control);
     await ui.waitCount('POST', 'providers/toggle', 200, requestIndex);
     await notice(ui, '开关已保存');
-    await control.locator(':scope[aria-busy="false"]').waitFor();
+    await control.and(ui.el('[aria-busy="false"]')).waitFor({state: 'attached'});
     verify(await control.isChecked() === value, 'switch-reflects-persisted-value');
     verify(await focus.evaluate(input => input.isConnected && input === document.activeElement), 'switch-retains-focus');
     verify(await ui.count('POST', 'providers/toggle', 0) === requestIndex, 'one-toggle-post-per-change');
@@ -385,46 +405,35 @@ async function immediateToggles(ui) {
   const http = node(ui, 'fixture-http');
   await expand(http);
   const model = providerField(http, 'model');
-  const compressSize = groupField(ui, 'reference_compress', 'max_edge');
-  const debug = groupField(ui, 'task', 'debug_mode');
   const paths = [];
-  // Unrelated unsaved controls must not hitchhike on any of the immediate writes.
   await model.fill('draft-http-model');
-  await compressSize.fill('2048');
-  await configObservation(ui, [], 0, 'draft-fields');
+  await configObservation(ui, [], 0, 'draft-model');
   await toggle(ui, providerField(native, 'enabled'), false, 1, paths.concat('providers/0/enabled'));
   paths.push('providers/0/enabled');
   await toggle(ui, providerField(native, 'stream'), true, 2, paths.concat('providers/0/stream'));
   paths.push('providers/0/stream');
   await toggle(ui, providerField(http, 'enable_proxy'), true, 3, paths.concat('providers/1/enable_proxy'));
   paths.push('providers/1/enable_proxy');
-  await toggle(ui, groupField(ui, 'reference_compress', 'enable'), false, 4, paths.concat('reference_compress_config/enable'));
-  paths.push('reference_compress_config/enable');
-  await toggle(ui, debug, true, 5, paths.concat('task_config/debug_mode'));
   await equalInput(model, 'draft-http-model', 'provider-draft-survives-toggles');
-  await equalInput(compressSize, '2048', 'config-group-draft-survives-toggles');
   verify(await providerSave(ui).isEnabled(), 'toggle-does-not-clear-form-dirty');
 
   await ui.page.reload({waitUntil: 'domcontentloaded'});
   const reloaded = await openProviders(ui, 'fixture-node');
   await expand(http);
   verify(!(await providerField(reloaded, 'enabled').isChecked()) && await providerField(reloaded, 'stream').isChecked() &&
-    await providerField(http, 'enable_proxy').isChecked() && await debug.isChecked() &&
-    !(await groupField(ui, 'reference_compress', 'enable').isChecked()), 'five-switch-states-survive-reload');
+    await providerField(http, 'enable_proxy').isChecked(), 'three-switch-states-survive-reload');
   await equalInput(model, 'saved-http-model', 'provider-draft-never-persisted');
-  await equalInput(compressSize, '1536', 'group-draft-never-persisted');
   verify(await providerSave(ui).isDisabled(), 'no-dirty-form-on-reload');
 
-  await ui.el('#add-provider').click();
+  await createProviderDraft(ui, 'fixture-local-draft');
   const fresh = ui.el('.provider-node').filter({has: ui.el('[data-field="id"]:not([readonly])')});
-  await providerField(fresh, 'id').fill('fixture-local-draft');
   const enabled = providerField(fresh, 'enabled');
-  await enabled.setChecked(!(await enabled.isChecked()));
+  await flipSwitch(enabled);
   const proxy = providerField(fresh, 'enable_proxy');
-  await proxy.setChecked(!(await proxy.isChecked()));
+  await flipSwitch(proxy);
   verify(await ui.count('POST', 'providers/toggle', 0) === 0 && await ui.count('POST', 'providers/save', 0) === 0,
     'new-node-switches-are-draft-only');
-  await configObservation(ui, paths.concat('task_config/debug_mode'), 5, 'new-node-no-backend-write');
+  await configObservation(ui, paths, 3, 'new-node-no-backend-write');
 }
 
 async function toggleRollback(ui) {
@@ -433,10 +442,10 @@ async function toggleRollback(ui) {
   const proxy = providerField(row, 'enable_proxy');
   await model.fill('draft-after-failure');
   verify(!(await proxy.isChecked()), 'rollback-starts-off');
-  await proxy.click();
+  await flipSwitch(proxy);
   await ui.waitCount('POST', 'providers/toggle', 500);
   await notice(ui, '已恢复原状态');
-  await proxy.locator(':scope[aria-busy="false"]').waitFor();
+  await proxy.and(ui.el('[aria-busy="false"]')).waitFor({state: 'attached'});
   verify(!(await proxy.isChecked()) && await proxy.getAttribute('aria-checked') === 'false', 'switch-ui-rolled-back');
   await equalInput(model, 'draft-after-failure', 'failed-toggle-keeps-draft');
   verify(await providerSave(ui).isEnabled(), 'failed-toggle-keeps-form-dirty');
@@ -454,29 +463,29 @@ async function toggleRollback(ui) {
 }
 
 async function confirm(ui, button, text, choice, method, endpoint, before = 0) {
-  const dialog = ui.el('#confirm-dialog');
+  const dialog = ui.el('#modal-backdrop');
   await button.click();
   await has(dialog, text);
-  verify(await dialog.evaluate(element => element.matches(':modal')), 'real-in-document-modal');
+  verify(await dialog.evaluate(element => element.querySelector('[role=dialog][aria-modal=true]') !== null), 'real-in-document-modal');
   verify(await ui.count(method, endpoint, 0) === before, 'no-request-before-confirmation');
-  await dialog.locator(`#confirm-${choice}`).click();
+  await dialog.locator(choice === 'accept' ? '#modal-confirm' : '#modal-cancel').click();
   await dialog.waitFor({state: 'hidden'});
 }
 
 async function confirmations(ui) {
   const {el, count, waitCount} = ui;
-  await tab(ui, 'providers').click();
+  await openTab(ui, 'providers');
   await nodeExists(ui, 'fixture-node');
   const existing = node(ui, 'fixture-node');
   await expand(existing);
   const clear = existing.locator('[data-field="clear_api_keys"]');
   await clear.check();
-  await confirm(ui, el('#save-config'), '休眠的 HTTP API Key', 'cancel', 'POST', 'providers/save');
+  await confirm(ui, el('#btn-save-all'), '休眠的 HTTP API Key', 'cancel', 'POST', 'providers/save');
   await notice(ui, '已取消清空密钥');
   verify(!(await clear.isChecked()), 'cancel-resets-clear-flag');
   verify(await count('POST', 'providers/save', 0) === 0, 'cancel-clear-no-write');
   await clear.check();
-  await confirm(ui, el('#save-config'), '休眠的 HTTP API Key', 'accept', 'POST', 'providers/save');
+  await confirm(ui, el('#btn-save-all'), '休眠的 HTTP API Key', 'accept', 'POST', 'providers/save');
   await waitCount('POST', 'providers/save');
   await notice(ui, '节点配置已保存');
   await clear.waitFor({state: 'detached'});
@@ -488,26 +497,26 @@ async function confirmations(ui) {
   await confirm(ui, deleteNode, '标记为删除', 'accept', 'POST', 'providers/save', 1);
   await nodeAbsent(ui, 'fixture-node');
   verify(await count('POST', 'providers/save', 0) === 1, 'node-delete-staged');
-  await el('#save-config').click();
+  await el('#btn-save-all').click();
   await waitCount('POST', 'providers/save', 200, 2);
   await notice(ui, '节点配置已保存');
 
-  await tab(ui, 'quotas').click();
+  await openTab(ui, 'quotas');
   await waitCount('GET', 'quotas');
-  const quotaDelete = el('#quota-list').getByRole('button', {name: '删除 fixture-user'});
+  const quotaDelete = el('#quota-list [data-qdel="fixture-user"]');
   await confirm(ui, quotaDelete, '额度记录标记为删除', 'cancel', 'POST', 'quotas/save');
   await quotaDelete.waitFor();
   await confirm(ui, quotaDelete, '额度记录标记为删除', 'accept', 'POST', 'quotas/save');
   await quotaDelete.waitFor({state: 'detached'});
   verify(await count('POST', 'quotas/save', 0) === 0, 'quota-delete-staged');
-  await el('#save-quotas').click();
+  await el('#btn-save-all').click();
   await waitCount('POST', 'quotas/save');
-  await has(el('#quota-count'), '0 条记录');
-  await el('#save-quotas').locator(':scope:disabled').waitFor({state: 'attached'});
+  await has(el('#quota-list'), '没有匹配的用户额度记录');
+  await saveButtonSettled(ui);
   await ui.page.reload({waitUntil: 'domcontentloaded'});
-  await tab(ui, 'quotas').click();
-  await has(el('#quota-list'), '暂无额度记录');
-  await tab(ui, 'providers').click();
+  await openTab(ui, 'quotas');
+  await has(el('#quota-list'), '没有匹配的用户额度记录');
+  await openTab(ui, 'providers');
   await has(el('#provider-list'), '尚未添加图片生成节点');
 }
 
@@ -521,11 +530,12 @@ async function loadedImage(locator, expectedWidth) {
 
 async function personasAndMedia(ui) {
   const {el, waitCount, count} = ui;
-  await has(el('.persona-list h2'), '人设与本地角色');
+  await openTab(ui, 'personas');
   await has(el('#persona-title'), 'fixture-astrbot');
-  verify(await el('#delete-persona').isHidden(), 'astrbot-persona-not-deletable');
-  await el('#local-persona-name').fill('fixture-local');
-  await el('#create-persona').getByRole('button', {name: '创建本地角色'}).click();
+  await check('astrbot-persona-not-deletable', () => el('#delete-persona').waitFor({state: 'hidden'}));
+  await el('#btn-open-create-persona').click();
+  await el('#modal-input').fill('fixture-local');
+  await el('#modal-confirm').click();
   await waitCount('POST', 'personas/create');
   await has(el('#persona-title'), 'fixture-local');
   await el('#reference-files').evaluate(async input => {
@@ -548,7 +558,7 @@ async function personasAndMedia(ui) {
   await el('#gallery [data-preview-reference]').click();
   await loadedImage(el('#lightbox-image'), 480);
   await waitCount('GET', 'preview', 200, 2);
-  await el('#close-lightbox').click();
+  await el('#lightbox-close').click();
 
   const summary = el('#persona-summary');
   await summary.fill('fixture-manual-summary');
@@ -563,7 +573,7 @@ async function personasAndMedia(ui) {
   await check('rebuild-summary-mode', () => has(el('#summary-mode'), '自动摘要'));
   verify(await summary.inputValue() === 'fixture-automatic-summary', 'automatic-summary-reloaded');
 
-  await el('#gallery [data-delete]').click();
+  await confirm(ui, el('#gallery [data-delete]'), '移除', 'accept', 'POST', 'delete');
   await waitCount('POST', 'delete');
   await has(el('#gallery'), '尚无参考图');
   await confirm(ui, el('#delete-persona'), '删除本地角色', 'cancel', 'POST', 'personas/delete');
@@ -572,9 +582,9 @@ async function personasAndMedia(ui) {
   await confirm(ui, el('#delete-persona'), '删除本地角色', 'accept', 'POST', 'personas/delete');
   await waitCount('POST', 'personas/delete');
   await has(el('#persona-title'), 'fixture-astrbot');
-  verify(await el('#persona-select option[value="fixture-local"]').count() === 0, 'deleted-persona-leaves-sidebar');
+  verify(await el('#persona-cards').getByText('fixture-local', {exact: true}).count() === 0, 'deleted-persona-leaves-sidebar');
 
-  await tab(ui, 'tasks').click();
+  await openTab(ui, 'tasks');
   await waitCount('GET', 'tasks');
   await has(el('#task-status'), '共 1 条任务');
   await has(el('#task-list'), '成功');
@@ -583,7 +593,7 @@ async function personasAndMedia(ui) {
   await el('#task-list [data-task-preview]').click();
   await loadedImage(el('#lightbox-image'), 480);
   await waitCount('GET', 'task-image', 200, 2);
-  await el('#close-lightbox').click();
+  await el('#lightbox-close').click();
 }
 
 async function changeFocused(locator, fill, touch) {
@@ -599,32 +609,111 @@ async function changeFocused(locator, fill, touch) {
   }
 }
 
+async function changeCustomSelect(row, field, value, touch) {
+  const select = row.locator(`[data-node-select="${field}"]`);
+  const activate = locator => touch ? locator.tap() : locator.click();
+  await activate(select.locator('.cselect-trigger'));
+  await activate(select.locator(`[data-val="${value}"]`));
+  verify(await select.locator(`[data-val="${value}"]`).evaluate(option => option.classList.contains('selected')),
+    'custom-select-change-applied');
+  verify(await select.locator('.cselect-trigger').evaluate(el => el === document.activeElement),
+    'custom-select-restores-focus');
+}
+
 async function responsive(ui, touch) {
   const {el} = ui;
-  verify(await el('.shell').evaluate((element, expected) => (
+  verify(await el('.app').evaluate((element, expected) => (
     (navigator.maxTouchPoints > 0) === expected &&
     (innerWidth <= 430) === expected &&
     document.documentElement.scrollWidth <= innerWidth
   ), touch), 'viewport-touch-and-no-overflow');
-  await has(el('.persona-list h2'), '人设与本地角色');
-  verify(await el('.persona-list').getByLabel('搜索 Persona').isVisible(), 'sidebar-search');
-  verify(await el('.persona-list').getByLabel('本地角色名称').isVisible(), 'sidebar-create');
   const activate = locator => touch ? locator.tap() : locator.click();
-  await activate(tab(ui, 'providers'));
+  if (touch) verify(await el('#menu-btn').evaluate(button => button.getBoundingClientRect().left > innerWidth / 2), 'right-hand-drawer');
+  const currentTheme = await el('html').getAttribute('data-theme');
+  await activate(el('#theme-toggle'));
+  verify(await el('html').getAttribute('data-theme') !== currentTheme, 'theme-switch');
+  await openTab(ui, 'personas', touch);
+  verify(await el('#persona-search').isVisible(), 'persona-search');
+  verify(await el('#btn-open-create-persona').isVisible(), 'persona-create');
+  await openTab(ui, 'providers', touch);
   await nodeExists(ui, 'fixture-node');
   const row = node(ui, 'fixture-node');
   await activate(row.locator('[data-expand]'));
   await changeFocused(row.locator('[data-field="astrbot_provider_id"]'), 'fixture-aux', touch);
-  await changeFocused(row.locator('[data-field="api_type"]'), 'openai_image', touch);
+  await changeCustomSelect(row, 'api_type', 'openai_image', touch);
   await row.locator('[data-field="base_url"]').waitFor();
-  await changeFocused(row.locator('[data-field="api_type"]'), 'astrbot_native', touch);
+  await changeCustomSelect(row, 'api_type', 'astrbot_native', touch);
   await row.locator('[data-field="astrbot_provider_id"]').waitFor();
-  await changeFocused(el('[data-fallback-vision]'), 'fixture-provider', touch);
-  await activate(tab(ui, 'personas'));
-  verify(await el('#vision-provider').inputValue() === 'fixture-provider', 'vision-selects-stay-linked');
-  await changeFocused(el('#vision-provider'), 'fixture-aux', touch);
-  await activate(tab(ui, 'providers'));
-  verify(await el('[data-fallback-vision]').inputValue() === 'fixture-aux', 'vision-reverse-sync');
+  await openTab(ui, 'settings', touch);
+  await activate(el('[data-sub=reference]'));
+  verify(await el('[data-cfg-range="reference_compress_config.max_edge"]').isVisible(), 'compression-sliders');
+}
+
+async function settingsSave(ui) {
+  await openTab(ui, 'settings');
+  await ui.waitCount('GET', 'settings');
+  const optimizer = setting(ui, 'bool', 'optimizer_config.enable_optimizer');
+  const prompt = setting(ui, 'str', 'optimizer_config.optimizer_prompt');
+  const before = await optimizer.isChecked();
+  await prompt.fill('fixture-optimizer-draft');
+  await flipSwitch(optimizer);
+  await ui.waitCount('POST', 'settings/save');
+  await notice(ui, '开关已保存');
+  await equalInput(prompt, 'fixture-optimizer-draft', 'settings-switch-keeps-unrelated-draft');
+  await configObservation(ui, ['optimizer_config'], 1, 'single-switch-commit');
+  await ui.el('[data-sub="baidu"]').click();
+  const apiKey = setting(ui, 'str', 'baidu_config.api_key');
+  const secret = setting(ui, 'str', 'baidu_config.secret_key');
+  await equalInput(apiKey, '', 'api-key-not-refilled');
+  await equalInput(secret, '', 'secret-key-not-refilled');
+  verify((await apiKey.getAttribute('placeholder')).includes('********'), 'key-mask');
+  await ui.el('#btn-save-all').click();
+  await ui.waitCount('POST', 'settings/save', 200, 2);
+  await saveButtonSettled(ui);
+  verify(await ui.count('POST', 'providers/save', 0) === 0, 'settings-do-not-write-providers');
+  await ui.page.reload({waitUntil: 'domcontentloaded'});
+  await openTab(ui, 'settings');
+  await prompt.waitFor();
+  await equalInput(prompt, 'fixture-optimizer-draft', 'draft-after-explicit-save');
+  verify(await optimizer.isChecked() === !before, 'settings-switch-survives-reload');
+}
+
+async function settingsRollback(ui) {
+  await openTab(ui, 'settings');
+  const field = setting(ui, 'bool', 'optimizer_config.enable_optimizer');
+  const before = await field.isChecked();
+  const prompt = setting(ui, 'str', 'optimizer_config.optimizer_prompt');
+  await prompt.fill('fixture-rollback-draft');
+  await flipSwitch(field);
+  await ui.waitCount('POST', 'settings/save', 500);
+  await field.and(ui.el('[aria-busy="false"]')).waitFor({state: 'attached'});
+  verify(await field.isChecked() === before, 'failed-settings-switch-restored');
+  await equalInput(prompt, 'fixture-rollback-draft', 'failed-settings-switch-keeps-draft');
+  const observed = await ui.observations();
+  verify(observed.diskMatchesMemory && !observed.changedConfigPaths.length, 'failed-settings-switch-restores-disk');
+}
+
+async function playgroundFlow(ui) {
+  const {el} = ui;
+  await openTab(ui, 'playground');
+  await el('#pg-prompt').fill('fixture-scene <not-a-tag>');
+  if (await el('#pg-use-opt').isChecked()) await flipSwitch(el('#pg-use-opt'));
+  await el('#pg-dry-run').click();
+  await ui.waitCount('POST', 'playground/preview-prompt');
+  await has(el('#pg-final-prompt'), 'fixture-outbound: fixture-scene <not-a-tag>');
+  await has(el('#pg-prompt-layers'), '用户描述');
+  await has(el('#pg-payload-stats'), '0 张');
+  verify(await el('#pg-prompt-layers not-a-tag').count() === 0, 'preview-layers-escape-text');
+  verify(await el('#pg-result-img').isHidden() && (await ui.observations()).generationRequests === 0,
+    'preview-does-not-generate');
+  await el('#pg-run-btn').click();
+  await ui.waitCount('POST', 'playground/generate');
+  await loadedImage(el('#pg-result-img'), 480);
+  await has(el('#pg-stage-meta'), 'fixture-node');
+  await openTab(ui, 'tasks');
+  await has(el('#task-list'), 'fixture-node');
+  await loadedImage(el('#task-list img'), 360);
+  verify((await ui.observations()).generationRequests === 1, 'generate-writes-one-history-item');
 }
 
 const desktop = {viewport: {width: 1280, height: 900}};
@@ -661,6 +750,10 @@ const cases = {
   'providers-probe-unsupported-and-cross-origin': ['probe', desktop, probeUnsupportedAndChangedOrigin],
   'providers-immediate-toggles-and-drafts': ['toggle', desktop, immediateToggles],
   'providers-toggle-rollback': ['toggle-fail', desktop, toggleRollback],
+  'settings-save-and-switch': ['settings', desktop, settingsSave],
+  'settings-switch-rollback': ['settings-fail', desktop, settingsRollback],
+  'playground-dry-run-and-history': ['normal', desktop, playgroundFlow],
+  'persona-race': () => personaRace({fixture, check, verify}),
 };
 
 async function run() {
@@ -673,10 +766,14 @@ async function run() {
   }
   for (const name of requested.length ? requested : Object.keys(cases)) {
     try {
-      await check('browser-scenario', () => fixture(...cases[name]));
+      const scenario = cases[name];
+      await check('browser-scenario', () => typeof scenario === 'function' ? scenario() : fixture(...scenario));
       console.log(`PASS ${name}`);
     } catch (error) {
       console.error(`FAIL ${name}${error instanceof CheckFailure ? ` ${error.message}` : ''}`);
+      if (process.env.IMAGO_BROWSER_DEBUG === '1') {
+        console.error((error.cause?.stack || error.stack).split('\n').filter(line => /\bat .*test\/browser\//.test(line)).join('\n'));
+      }
       process.exitCode = 1;
     }
   }

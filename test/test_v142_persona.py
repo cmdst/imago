@@ -5,7 +5,8 @@
 * **绑定**：上传/命令/工具都必须绑定「已核对的那个 Persona ID」。WebUI 的目标在
   **点击那一瞬**锁定，FileReader 期间与之后切换 Persona 都不改变归属；迟到的完成
   回调不得清空/刷新"已经不是它"的文件与界面（基线 a1056441 的 3/3 错绑复现见
-  ``test/test_webui_v142.js``，本文件只负责在门禁里跑它）。
+  ``test/test_webui_v142.js``，历史前端用例固定到 v1.4 资产；当前 Studio 竞态见
+  ``test/browser/persona-race.cjs``）。
 * **图库**：只读本 Persona 的目录，不搬旧图、不跨人格借库、不改原图。缺目录、
   空库、枚举/读取失败三者**必须分开**：前两者是正常"没有图"，后者必须安全失败
   （0 provider calls），不许静默伪装成空库。
@@ -22,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import stat
 import random
 import re
@@ -1790,15 +1792,14 @@ class PersonaTrimNoticeTests(unittest.IsolatedAsyncioTestCase):
 
 
 # ======================================================================
-# 8. 前端：真实 app.js 的绑定回归（含基线红证）
+# 8. 历史前端：冻结 v1.4 绑定回归（含修复前基线红证）
 # ======================================================================
 class WebuiBindingTests(unittest.TestCase):
     def _run_node(self, app_js=None):
-        env = None
+        env = dict(os.environ)
+        env.pop("IMAGO_WEBUI_APP", None)
         if app_js is not None:
-            import os
-
-            env = dict(os.environ, IMAGO_WEBUI_APP=str(app_js))
+            env["IMAGO_WEBUI_APP"] = str(app_js)
         return subprocess.run(
             ["node", str(JS_TEST)],
             capture_output=True,
@@ -1808,7 +1809,7 @@ class WebuiBindingTests(unittest.TestCase):
             check=False,
         )
 
-    def test_v142_js_suite_runs_against_real_app_js(self):
+    def test_v142_js_suite_runs_against_frozen_app_js(self):
         if not JS_TEST.exists():
             self.fail("缺少 test/test_webui_v142.js")
         result = self._run_node()
@@ -1819,26 +1820,24 @@ class WebuiBindingTests(unittest.TestCase):
     def test_same_suite_turns_red_on_the_frozen_baseline(self):
         """红证：同一份用例在基线 a1056441 的 app.js 上必须失败（3/3 错绑）。"""
 
-        repo = REPO_ROOT
-        probe = subprocess.run(
-            ["git", "-C", str(repo), "cat-file", "-e", f"{BASELINE_COMMIT}^{{commit}}"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if probe.returncode != 0:
-            self.skipTest("当前检出没有基线提交，跳过红证（不影响绿证）")
-        baseline = subprocess.run(
-            ["git", "-C", str(repo), "show", f"{BASELINE_COMMIT}:pages/webui/app.js"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(baseline.returncode, 0, baseline.stderr)
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "app-baseline.js"
-            path.write_text(baseline.stdout, encoding="utf-8")
+        frozen_dir = os.environ.get("IMAGO_LEGACY_WEBUI_DIR")
+        if frozen_dir:
+            path = Path(frozen_dir).resolve() / f"red-{BASELINE_COMMIT[:8]}.js"
+            self.assertTrue(path.read_text(encoding="utf-8").strip(), "冻结红证不能为空")
             result = self._run_node(path)
+        else:
+            baseline = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "show", f"{BASELINE_COMMIT}:pages/webui/app.js"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if baseline.returncode != 0:
+                self.skipTest("当前检出没有基线提交，跳过红证（不影响绿证）")
+            with TemporaryDirectory() as directory:
+                path = Path(directory) / "app-baseline.js"
+                path.write_text(baseline.stdout, encoding="utf-8")
+                result = self._run_node(path)
         combined = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0, "基线必须红：同一用例不能放过错绑")
         self.assertIn("FAIL", combined)

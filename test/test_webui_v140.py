@@ -1,8 +1,8 @@
 """IMAGO·FUSION 双配置面回归（v1.4.0 建立，v1.4.3 逐条改写）。
 
 覆盖双界面契约的读写形状：catalog 单一来源、三态保存、密钥不回显、类型切换、
-主节点停用语义、三组参考图策略与原子性；并以子进程运行
-``test/test_webui_v140.js``，验证真实 ``app.js`` 的渲染与载荷。
+主节点停用语义、三组参考图策略与原子性；旧页面渲染与载荷由
+``test/test_webui_v140.js`` 在冻结的 v1.4 资产上验证，当前 Studio 的页面契约单独验证。
 
 v1.4.3 改写说明（逐条按批准行为替换，不删用例凑绿）：
 * 节点级 ``custom_params`` 整体退役 —— 快照不再下发 ``params``/``param_errors``/
@@ -1092,8 +1092,12 @@ class TestWebuiAssets:
         webui = REPO_ROOT / "pages" / "webui"
         assert (webui / "_page.json").exists()
         html = (webui / "index.html").read_text(encoding="utf-8")
-        for element_id in ("provider-list", "provider-summary", "provider-warnings", "config-groups"):
-            assert f'id="{element_id}"' in html
+        provider_view = html[html.index('id="view-providers"'):html.index('id="view-quotas"')]
+        for element_id in ("provider-list", "provider-summary", "provider-warnings"):
+            assert f'id="{element_id}"' in provider_view
+        assert 'id="settings-panel"' not in provider_view
+        settings_view = html[html.index('id="view-settings"'):html.index('id="save-bar"')]
+        assert 'id="settings-panel"' in settings_view
 
     def test_app_js_syntax(self):
         result = subprocess.run(
@@ -1108,22 +1112,29 @@ class TestWebuiAssets:
             assert f"{api_type}:" not in source
         assert "PARAM_FIELDS" not in source
 
-    def test_single_mobile_breakpoint(self):
-        css = (REPO_ROOT / "pages" / "webui" / "style.css").read_text(encoding="utf-8")
-        # 唯一移动断点仍是 760px；1400px 只是宽屏放宽，prefers-color-scheme 非布局断点。
-        assert css.count("(max-width") == 1
-        assert "(max-width:760px)" in css.replace(" ", "") or "(max-width: 760px)" in css
-        assert css.count("(min-width") == 1
+    def test_studio_mobile_drawer_uses_right_edge(self):
+        webui = REPO_ROOT / "pages" / "webui"
+        html = (webui / "index.html").read_text(encoding="utf-8")
+        topbar_right = html[html.index('class="topbar-right"'):html.index('</header>')]
+        assert 'id="menu-btn"' in topbar_right
+        css = "".join((webui / "style.css").read_text(encoding="utf-8").split())
+        mobile = css.split("@media(max-width:820px){", 1)[1].split("@media", 1)[0]
+        sidebar_rule = mobile.split(".sidebar{", 1)[1].split("}", 1)[0]
+        assert "right:0" in sidebar_rule and "left:auto" in sidebar_rule
+        assert "transform:translateX(100%)" in sidebar_rule
+        assert ".sidebar.open{transform:translateX(0)}" in mobile
 
-    def test_mobile_block_collapses_new_grids(self):
-        css = (REPO_ROOT / "pages" / "webui" / "style.css").read_text(encoding="utf-8")
-        start = css.index("@media(max-width:760px)")
-        block = css[start:]
-        assert ".group-fields{grid-template-columns:1fr}" in block.replace(" ", "")
-        assert ".node-fields,.brain-selectors" in block.replace(" ", "") or ".node-fields" in block
+    def test_studio_mobile_grid_and_node_header_stack(self):
+        css = "".join((REPO_ROOT / "pages" / "webui" / "style.css").read_text(encoding="utf-8").split())
+        tablet = css.split("@media(max-width:1080px){", 1)[1].split("@media", 1)[0]
+        assert ".pg-layout,.persona-layout{grid-template-columns:1fr}" in tablet
+        mobile = css.split("@media(max-width:820px){", 1)[1].split("@media", 1)[0]
+        assert ".grid-2,.grid-3{grid-template-columns:1fr}" in mobile
+        assert "flex-direction:column" in mobile.split(".node-head{", 1)[1].split("}", 1)[0]
+        assert "border-top:" in mobile.split(".node-actions{", 1)[1].split("}", 1)[0]
         assert "overflow-x:auto" in css  # 宽表自身横滚，不撑破页面
 
-    def test_node_regression_suite(self, tmp_path):
+    def test_frozen_catalog_rendering_against_live_legacy_api(self, tmp_path):
         if not JS_TEST.exists():
             pytest.fail("缺少 test/test_webui_v140.js")
         # v1.4.3：catalog 由真实 PageAPI 快照生成后桥接给 Node —— 前端夹具一旦

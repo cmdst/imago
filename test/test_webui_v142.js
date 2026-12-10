@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
  * IMAGO·FUSION v1.4.2 管理台前端回归（无第三方依赖）。
+ * 冻结 v1.4 页面契约（见 legacy-webui.cjs）；这套 DOM 桩不测试当前 Studio。
  *
  * 复现并守住 t2 的真实页面事件（`pages/webui/app.js`，基线 a1056441）：
  *   「选 A → 点击上传 → FileReader 挂起 → 切到 B → 放行」
@@ -14,20 +15,16 @@
  *
  * 同一份用例可在基线上跑出红：把 `IMAGO_WEBUI_APP` 指向基线那份 app.js 即可
  * （例如 `git show a1056441:pages/webui/app.js > /tmp/app-base.js`）。
- * 由 `test/test_webui_v142.py` 以子进程调用，也可单独运行：
+ * 由 `test/test_v142_persona.py` 以子进程调用，也可单独运行：
  * `node test/test_webui_v142.js`。
  */
 'use strict';
 
 const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
 const vm = require('vm');
+const { legacyAsset } = require('./legacy-webui.cjs');
 
-const ROOT = path.resolve(__dirname, '..');
-const APP = process.env.IMAGO_WEBUI_APP
-  ? path.resolve(process.env.IMAGO_WEBUI_APP)
-  : path.join(ROOT, 'pages', 'webui', 'app.js');
+const APP = legacyAsset('app.js', { allowRedControl: true });
 
 let passed = 0;
 let chain = Promise.resolve();
@@ -228,7 +225,7 @@ const sandbox = {
   FileReader: GateFileReader
 };
 vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(APP, 'utf8'), sandbox, { filename: APP });
+vm.runInContext(APP.source, sandbox, { filename: APP.filename });
 const ui = window.__imagoWebui;
 
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
@@ -505,14 +502,14 @@ async function runRace({ round, fileForA = 'a.png', fileForB = null }) {
   });
 
   check('静态守卫：upload 的 persona_id 不得直读活值 state.current', () => {
-    const source = fs.readFileSync(APP, 'utf8');
+    const source = APP.source;
     assert.ok(!/apiPost\(\s*'upload'\s*,\s*\{\s*persona_id\s*:\s*state\.current/.test(source),
       'upload 载荷必须用点击时锁定的快照，不能把 live state.current 直接塞进 payload');
     assert.ok(/persona_id\s*:\s*personaId/.test(source), 'upload 载荷应使用锁定的 personaId');
   });
 
   check('静态守卫：详情/预览必须按请求代次判定，不得直读活值', () => {
-    const source = fs.readFileSync(APP, 'utf8');
+    const source = APP.source;
     assert.ok(/function personaRequestCurrent\(/.test(source), '缺少"这一代请求是否仍最新"的判定');
     assert.ok(/seq===personaRequestSeq/.test(source), '代次比较必须包含请求序号');
     assert.ok(!/apiGet\(\s*'preview'\s*,\s*\{\s*persona_id\s*:\s*state\.current/.test(source),
@@ -524,7 +521,7 @@ async function runRace({ round, fileForA = 'a.png', fileForB = null }) {
   });
 
   check('静态守卫：迟到回调只在目标未变时才清空/重载', () => {
-    const source = fs.readFileSync(APP, 'utf8');
+    const source = APP.source;
     assert.ok(/state\.current\s*!==\s*personaId/.test(source), '需要显式的"目标是否已变"判定');
     assert.ok(/sameFiles\(/.test(source), '清空文件选择前必须比较文件集是否还是原来那批');
   });

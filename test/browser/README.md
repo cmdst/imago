@@ -21,7 +21,7 @@ bash test/browser/run-isolated.sh
 
 - Chromium 加载真实插件页面、未修改的 SDK 字节；最小父页面运行从 **外部** AstrBot v4.30.3 `PluginViewFrame.vue` 在内存提取的 `api:get` / `api:post` 原式代码（来源窗口、消息来源和请求派发、Axios 成功展开 `response.data?.data ?? response.data` 与错误回复）。仅将 Axios 的 HTTP 传输接到 loopback，模板采用真实沙箱 / referrerpolicy；实际断言 `event.origin === 'null'` 和父页不可访问子文档，**无 `allow-modals` 或 `allow-same-origin`**。没有运行 Vue Dashboard、Axios 鉴权链、AstrBot 实例或其他桥接动作，也不包含任何上游源码或摘录。
 - 默认请求经临时 `127.0.0.1` 端口进入真实 Quart `PageAPI`。Persona、额度、凭据绑定使用实际存储；配置容器写入临时 JSON，可回读磁盘、比较只变更的字段路径及内存一致性。故障注入在首次配置写入磁盘后抛错，回滚由业务代码完成。配置值和凭据不经观测端点返回；不记录请求/响应正文、日志、HAR、trace、截图、图片或用户数据。
-- `providers/test` 执行真实验证、凭据复用判断、列表解析和状态处理；仅替换上游 DNS 和 HTTP 客户端为无网络的合成响应，观测解析及请求次数。测试不连接真实上游、不出图。`providers/toggle` 执行真实单字段更新与落盘。只有旧的四个响应格式场景拦截单个浏览器 HTTP 响应，其他场景均不伪造插件端点。
+- `providers/test` 执行真实验证、凭据复用判断、列表解析和状态处理；上游 DNS 和 HTTP 客户端替换为无网络的合成响应。`providers/toggle` 与 `settings/save` 执行真实配置写入。测试台在真实 PageAPI 下使用离线生图替身，不调用计费服务。旧的四个响应格式场景会拦截单个 HTTP 响应；Persona 竞态场景延迟真实的 HTTP 请求或响应。
 
 ## 场景
 
@@ -40,3 +40,6 @@ bash test/browser/run-isolated.sh
 | `providers-probe-unsupported-and-cross-origin` | 不支持的协议不会解析/出站；改址无新 Key 时 UI 不发 POST，直接通过同一不透明 iframe 的 SDK 发请求也由真实 API 拒绝，两层均无出站。 |
 | `providers-immediate-toggles-and-drafts` | 启用、流式、代理、参考图压缩及 debug 各只落盘一个目标字段，焦点和不相关草稿不动；新节点开关无后端写。 |
 | `providers-toggle-rollback` | 配置写入后故意失败，真实 HTTP 500；界面、内存和磁盘恢复，草稿保留，刷新仍为旧值。 |
+| `settings-save-and-switch` / `settings-switch-rollback` | 脱敏设置回读；部分保存与独立开关的即时落盘；写入失败后回滚且不丢未提交草稿。 |
+| `playground-dry-run-and-history` | 预览返回分层与参考图统计且不写历史、不调用生图；点击真实试跑进入真实 PageAPI，使用合成生图替身并通过任务画廊回读结果。 |
+| `persona-race` | 延迟详情和上传响应，切换角色后不允许旧请求改写新角色的草稿或文件选择。 |

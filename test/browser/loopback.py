@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib.util
 import io
 import json
@@ -36,6 +37,7 @@ spec.loader.exec_module(package)
 
 from imago_fusion.core.credential_binding import CredentialBindings
 from imago_fusion.core.models import QuotaConfig
+from imago_fusion.integrations.playground import PlaygroundError
 from imago_fusion.integrations.web_api import PageAPI
 from imago_fusion.services.persona_store import PersonaStore
 from imago_fusion.services.quota_store import QuotaStore
@@ -142,6 +144,7 @@ class FixturePlugin:
         self.bindings = CredentialBindings(root)
         self.scenario = scenario
         self.upstream = FakeProbeUpstream(scenario)
+        self.generation_requests = 0
         self.context = SimpleNamespace(get_all_providers=self.get_all_providers)
         providers = [
             {"id": "fixture-node", "api_type": "astrbot_native", "astrbot_provider_id": "fixture-provider"}
@@ -166,13 +169,25 @@ class FixturePlugin:
                 outputs=[{"file": name, "size": len(image)}],
                 image_delivery={"attempted": True, "success": True},
             )
+        if scenario == "persona-race":
+            for persona_id in ("persona-a", "persona-b"):
+                directory = self.store.persona_dir(persona_id)
+                directory.mkdir(parents=True)
+                (directory / "shared.png").write_bytes(make_image())
+                self.store.set_summary(persona_id, "", f"{persona_id}-summary", manual=True)
+            (self.store.persona_dir("persona-a") / "a-only.png").write_bytes(make_image())
         config = {"providers": providers}
         if scenario in {"toggle", "toggle-fail"}:
             providers[0].update(enabled=True, stream=False)
             providers[1].update(enabled=True, enable_proxy=False, model="saved-http-model")
+        if scenario in {"settings", "settings-fail"}:
             config["task_config"] = {"debug_mode": False, "max_concurrent_tasks": 3}
             config["reference_compress_config"] = {"enable": True, "max_edge": 1536}
-        self.raw_config = FixtureConfig(root / "config.json", config, fail_once=scenario == "toggle-fail")
+        if scenario in {"settings", "settings-fail"}:
+            config["baidu_config"] = {"api_key": "synthetic-baidu-key", "secret_key": "synthetic-baidu-secret"}
+        self.raw_config = FixtureConfig(
+            root / "config.json", config, fail_once=scenario in {"toggle-fail", "settings-fail"},
+        )
         self.initial_config = json.loads(self.raw_config.path.read_bytes())
         self.initial_bindings = self._binding_bytes()
 
@@ -192,6 +207,7 @@ class FixturePlugin:
             "probeResolves": self.upstream.resolves,
             "probeRequests": self.upstream.requests,
             "validProbeRequests": self.upstream.valid_requests,
+            "generationRequests": self.generation_requests,
         }
 
     def get_all_providers(self):
@@ -201,6 +217,8 @@ class FixturePlugin:
         return [ProviderFixture(), ProviderFixtureSecondary()]
 
     async def list_persona_ids(self):
+        if self.scenario == "persona-race":
+            return ["persona-a", "persona-b"]
         return ["fixture-astrbot"] if self.scenario == "media" else []
 
     async def get_persona_prompt(self, persona_id):
@@ -215,8 +233,42 @@ class FixturePlugin:
         return item["summary"]
 
 
+class FixturePlayground:
+    """Deterministic end of the browser contract; real pipeline is tested separately."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    async def preview_prompt(self, body):
+        if not body.get("prompt") or body.get("mode") not in {"t2i", "i2i", "persona"}:
+            raise PlaygroundError("请输入画面描述", 400, "invalid_prompt")
+        return {
+            "success": True, "ok": True, "final_prompt": f'fixture-outbound: {body["prompt"]}',
+            "layers": [{"tag": "用户描述", "text": body["prompt"]}],
+            "reference_stats": {"count": len(body.get("reference_images", [])), "raw_kb": 0,
+                                "estimated_kb": 0, "compress_enabled": True},
+        }
+
+    async def generate(self, body):
+        preview = await self.preview_prompt(body)
+        self.plugin.generation_requests += 1
+        task_id = "b2" * 8
+        image, name = make_image(), "playground.png"
+        (self.plugin.store.task_output_dir(task_id) / name).write_bytes(image)
+        self.plugin.store.update_task_manifest(
+            task_id, state="succeeded", kind="playground", node_id="fixture-node", model="fixture-model",
+            final_prompt=preview["final_prompt"], elapsed_ms=5,
+            outputs=[{"file": name, "size": len(image)}],
+            playground_delivery={"attempted": True, "success": True},
+        )
+        return {**preview, "task_id": task_id, "node_id": "fixture-node", "model": "fixture-model",
+                "elapsed_ms": 5, "image": {"mime_type": "image/png", "data_url":
+                    "data:image/png;base64," + base64.b64encode(image).decode("ascii")}}
+
+
 def create_app(plugin, sdk, dashboard):
     api = PageAPI(plugin, probe_session_factory=plugin.upstream.session, probe_resolver=plugin.upstream.resolve)
+    api._playground = FixturePlayground(plugin)
     app = Quart(__name__)
     app.logger.disabled = True
     for route, method, handler in (
@@ -237,6 +289,10 @@ def create_app(plugin, sdk, dashboard):
         ("rebuild", "POST", api.rebuild),
         ("summary", "POST", api.set_summary),
         ("tasks", "GET", api.tasks),
+        ("settings", "GET", api.settings),
+        ("settings/save", "POST", api.save_settings),
+        ("playground/preview-prompt", "POST", api.preview_prompt),
+        ("playground/generate", "POST", api.generate_playground),
         ("task-image", "GET", api.task_image),
     ):
         app.add_url_rule(PREFIX + route, route, handler, methods=[method])

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
  * IMAGO·FUSION v1.4.2 定向收尾回归（无第三方依赖）：详情已换、旧预览仍在写窗口。
+ * 冻结 v1.4 页面契约（见 legacy-webui.cjs）；这套 DOM 桩不测试当前 Studio。
  *
  * 现场事件（t25，承 t11 R2-05 / t19 R3）：
  *   A 的详情与图库已渲染（卡片、选集都是 A 的）→ 用户切到 B →
@@ -25,14 +26,10 @@
 'use strict';
 
 const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
 const vm = require('vm');
+const { legacyAsset } = require('./legacy-webui.cjs');
 
-const ROOT = path.resolve(__dirname, '..');
-const APP = process.env.IMAGO_WEBUI_APP
-  ? path.resolve(process.env.IMAGO_WEBUI_APP)
-  : path.join(ROOT, 'pages', 'webui', 'app.js');
+const APP = legacyAsset('app.js', { allowRedControl: true });
 
 let passed = 0;
 let chain = Promise.resolve();
@@ -194,7 +191,7 @@ const sandbox = {
   FileReader: GateFileReader
 };
 vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(APP, 'utf8'), sandbox, { filename: APP });
+vm.runInContext(APP.source, sandbox, { filename: APP.filename });
 const ui = window.__imagoWebui;
 
 /* ------------------------------------------------------------ 事件驱动小工具 */
@@ -413,7 +410,7 @@ check('上传点击时绑定不回退：读文件期间切换仍发点击时的 
 });
 
 check('静态守卫：图库归属必须单独登记，写操作按代次 + 归属双重校验', async () => {
-  const source = fs.readFileSync(APP, 'utf8');
+  const source = APP.source;
   assert.ok(source.includes('function renderedGalleryTarget('), '必须存在"已渲染图库目标"helper');
   assert.ok((source.match(/state\.galleryPersona\s*=/g) || []).length >= 2,
     '图库归属必须在两处提交点（空库 / 有卡片）登记');

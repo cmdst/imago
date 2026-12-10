@@ -1,111 +1,484 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>IMAGO·FUSION 管理台</title>
-  <link rel="stylesheet" href="style.css">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>IMAGO·FUSION Studio — v1.5.4</title>
+<link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <div class="aurora aurora-a"></div><div class="aurora aurora-b"></div>
-  <main class="shell">
-    <header>
-      <div><p class="eyebrow">IMAGO·FUSION</p><h1>素材、任务、节点与额度管理</h1></div>
-      <div class="top-actions"><p id="notice" role="status" tabindex="-1"></p><button id="save-config" type="button" disabled>保存配置</button></div>
-    </header>
-    <nav class="tabs" aria-label="管理分类">
-      <button class="tab active" data-tab="personas" aria-current="true">人设审阅</button>
-      <button class="tab" data-tab="tasks">任务记录</button>
-      <button class="tab" data-tab="providers">节点管理</button>
-      <button class="tab" data-tab="quotas">额度管理</button>
+<div class="app">
+  <!-- Sidebar -->
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="brand-mark">IF</div>
+      <div>
+        <div class="brand-title">IMAGO·FUSION</div>
+        <div class="brand-sub">Studio Console <span class="v-tag">v1.5.4</span></div>
+      </div>
+    </div>
+
+    <div class="nav-group-label">创作与资产</div>
+    <nav class="nav-list" id="nav-list">
+      <button type="button" class="nav-item active" data-view="playground" data-tab="playground">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"/></svg>
+        <span>创作测试台</span>
+        <span class="nav-badge new">NEW</span>
+      </button>
+      <button type="button" class="nav-item" data-view="personas" data-tab="personas">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        <span>人设与素材库</span>
+        <span class="nav-badge" id="badge-personas">0</span>
+      </button>
+      <button type="button" class="nav-item" data-view="tasks" data-tab="tasks">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>任务画廊</span>
+        <span class="nav-badge" id="badge-tasks">0</span>
+      </button>
+
+      <div class="nav-group-label" style="margin-top:8px">调度与治理</div>
+      <button type="button" class="nav-item" data-view="providers" data-tab="providers">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><circle cx="7" cy="6.5" r="1"/><circle cx="7" cy="17.5" r="1"/></svg>
+        <span>绘图节点</span>
+        <span class="nav-badge" id="badge-providers">0</span>
+      </button>
+      <button type="button" class="nav-item" data-view="quotas" data-tab="quotas">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+        <span>额度与名单</span>
+      </button>
+      <button type="button" class="nav-item" data-view="settings" data-tab="settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>系统与管线设置</span>
+      </button>
     </nav>
 
-    <section id="tab-personas" class="panel active">
-      <aside class="persona-list" aria-labelledby="persona-sidebar-title">
-        <h2 id="persona-sidebar-title">人设与本地角色</h2>
-        <label>搜索 Persona<input id="persona-search" type="search" placeholder="输入 Persona ID"></label>
-        <select id="persona-select" size="14" aria-label="Persona 列表"></select>
-        <form id="create-persona" class="persona-create">
-          <label>本地角色名称<input id="local-persona-name" placeholder="输入名称" required></label>
-          <button type="submit">创建本地角色</button>
-        </form>
-      </aside>
-      <div class="persona-detail">
-        <div class="section-head"><div><p class="eyebrow">当前 Persona</p><h2 id="persona-title">请选择</h2></div><button id="delete-persona" type="button" class="quiet-danger" hidden disabled>删除本地角色</button></div>
-        <article class="card"><h3>完整 Persona Prompt</h3><pre id="persona-prompt">尚未选择 Persona</pre></article>
-        <article class="card"><h3>Persona 摘要 Provider</h3><p>识图 Provider 仅在此页面勾选参考图并手动重建摘要时调用。</p><div class="brain-selectors"><label>副脑 Provider<select id="optimizer-provider"></select></label><label>Persona 识图 Provider<select id="vision-provider"></select></label></div></article>
-        <article class="card summary-card"><div class="card-title"><div><h3>外观摘要</h3><p>LLM 自动摘要会被约束为简短外观描述；手工覆写不限字数，由你自行审阅和编辑。</p></div><span id="summary-mode" class="pill"></span></div><textarea id="persona-summary" rows="5" placeholder="尚无摘要"></textarea><div class="actions"><span id="summary-count">0 字符</span><div class="summary-buttons"><button id="rebuild" disabled>重建外观摘要</button><button id="save-summary" disabled>保存手工覆写</button></div></div></article>
-        <article class="card">
-          <div class="reference-heading"><h3>Persona 参考图</h3><p>支持 PNG、JPEG、WebP 和 GIF，可一次选择多张。</p></div>
-          <div class="upload"><input id="reference-files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple><button id="upload" disabled>上传所选图片</button></div>
-          <p class="reference-note">勾选的图片仅在手动点击“重建外观摘要”时交给识图模型；未勾选的图片仍可作为 T2I 参考图。</p><div id="gallery" class="gallery"><p class="empty">尚无参考图</p></div>
-        </article>
+    <div class="sidebar-footer">
+      <div class="status-chip" id="sidebar-primary-chip">
+        <span class="dot"></span>
+        <span id="sidebar-primary-text">主节点：读取中</span>
       </div>
-    </section>
+      <div class="status-chip">
+        <span class="dot" id="sidebar-compress-dot"></span>
+        <span id="sidebar-compress-text">参考图压缩：读取中</span>
+      </div>
+    </div>
+  </aside>
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
 
-    <section id="tab-tasks" class="panel">
-      <div class="card">
-        <div class="section-head tasks-head">
-          <div><h2>最近 30 条任务</h2><p>显示任务状态与已交付的结果图。点击缩略图查看原图。</p></div>
-          <button id="refresh-tasks" type="button">刷新任务</button>
+  <!-- Main -->
+  <div class="main-wrap">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div style="min-width:0">
+          <h1 class="page-title" id="topbar-title">创作测试台</h1>
+          <p class="page-desc" id="topbar-desc">测试文生图、图生图与人设合照，查看真实出站提示词与参考图压缩预估</p>
         </div>
-        <p id="task-status" role="status"></p>
-        <div id="task-list" class="task-list"></div>
       </div>
-    </section>
+      <div class="topbar-right">
+        <span class="pill accent bridge-pill" id="bridge-status-pill" role="status">正在连接 AstrBot</span>
+        <button type="button" class="btn btn-icon" id="theme-toggle" title="切换深色 / 浅色主题" aria-label="切换主题">
+          <svg id="theme-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+        </button>
+        <button type="button" class="menu-btn" id="menu-btn" aria-controls="sidebar" aria-expanded="false" aria-label="打开导航菜单" title="打开导航菜单">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        </button>
+      </div>
+    </header>
 
-    <section id="tab-providers" class="panel">
-      <div class="provider-management">
-        <div id="provider-editor">
-          <div class="provider-intro">
-            <div>
-              <h2>渠道、顺序与参考图策略</h2>
-              <p>主节点失效时，平台按回退顺序选择启用且配置完整的节点。已保存的节点开关立即生效；地址、模型与新建节点需保存配置。</p>
+    <main class="content">
+      <!-- VIEW 1: PLAYGROUND -->
+      <section class="view active" id="view-playground">
+        <div class="pg-layout">
+          <div class="card stack">
+            <div class="card-head" style="margin-bottom:0">
+              <div>
+                <h2 class="card-title">生成参数与场景输入</h2>
+                <p class="card-sub">可仅预览提示词，或运行真实节点试跑</p>
+              </div>
+              <div class="segmented" id="pg-mode-seg">
+                <button type="button" class="seg-btn active" data-mode="t2i">文生图</button>
+                <button type="button" class="seg-btn" data-mode="i2i">图生图</button>
+                <button type="button" class="seg-btn" data-mode="persona">人设合照</button>
+              </div>
             </div>
-            <button id="add-provider" type="button" disabled>新建节点</button>
-          </div>
-          <p id="provider-load-status" role="alert"></p>
-          <div id="provider-summary" class="provider-summary" role="status"></div>
-          <div id="provider-warnings" class="provider-warnings" aria-live="polite"></div>
-          <div id="provider-list" class="provider-list"><p class="empty">正在读取节点……</p></div>
-          <div id="config-groups" class="config-groups"></div>
-        </div>
-        <footer class="provider-footer">
-          <p id="provider-save-state" tabindex="-1">没有待保存的配置更改。</p>
-          <button type="button" data-provider-save disabled>保存配置</button>
-        </footer>
-      </div>
-    </section>
 
-    <section id="tab-quotas" class="panel">
-      <div class="quota-management">
-        <div class="quota-intro">
-          <div><p class="eyebrow">额度管理</p><h2>ID 对应额度</h2><p>点击列名排序；黑名单和无限白名单在插件配置中维护。用户仅按 ID 识别。删除普通记录后需保存额度；名单用户须先从对应策略移出。</p></div>
-          <button id="add-quota-row" type="button">新增 ID</button>
+            <div class="field">
+              <div class="row" style="justify-content:space-between">
+                <label class="field-label" for="pg-prompt">画面需求 / 原始提示词</label>
+                <div class="row" style="gap:5px">
+                  <button type="button" class="btn btn-sm btn-ghost pg-preset" data-text="黄昏云端之上的玻璃花房，点亮温暖提灯，远方弯月高悬，电影级光影">预设：云端花房</button>
+                  <button type="button" class="btn btn-sm btn-ghost pg-preset" data-text="在秋日银杏公园长椅旁微笑回眸，夕阳洒在头发与针织开衫上，柔和景深">预设：秋日人像</button>
+                </div>
+              </div>
+              <textarea id="pg-prompt" class="textarea" rows="3" placeholder="输入想生成的画面描述…"></textarea>
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <span class="field-label">目标生图节点</span>
+                <div id="pg-node-select"></div>
+              </div>
+              <div class="field">
+                <span class="field-label">成像基准风格 <span class="tip" data-tip="默认跟随「系统设置 → 副脑与识图」中的 optimizer_style，也可在此临时覆写测试。">?</span></span>
+                <div id="pg-style-select"></div>
+              </div>
+            </div>
+
+            <div class="field">
+              <span class="field-label">画面比例</span>
+              <div class="segmented" id="pg-ratio-seg">
+                <button type="button" class="seg-btn active" data-ratio="1:1">1:1</button>
+                <button type="button" class="seg-btn" data-ratio="3:4">3:4</button>
+                <button type="button" class="seg-btn" data-ratio="4:3">4:3</button>
+                <button type="button" class="seg-btn" data-ratio="16:9">16:9</button>
+                <button type="button" class="seg-btn" data-ratio="9:16">9:16</button>
+              </div>
+            </div>
+
+            <!-- Persona & Companion Picker -->
+            <div id="pg-persona-block" class="stack" style="display:none;gap:12px;padding:14px;border-radius:12px;background:var(--surface-2);border:1px solid var(--border)">
+              <div class="field">
+                <span class="field-label">主角色（自动注入外观摘要与参考图）</span>
+                <div class="chip-list" id="pg-main-persona-chips"></div>
+              </div>
+              <div class="field">
+                <span class="field-label">合照客串角色 <span class="pill" id="pg-companion-limit">—</span></span>
+                <div class="chip-list" id="pg-companion-chips"></div>
+              </div>
+            </div>
+
+            <!-- I2I Upload Block -->
+            <div id="pg-i2i-block" class="stack" style="display:none;gap:10px">
+              <span class="field-label">输入参考图（图生图 / 风格参考）</span>
+              <label class="dropzone" id="pg-dropzone" tabindex="0">
+                <input type="file" id="pg-file-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--accent-2)"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                <span style="font-weight:650">点击选择或拖拽参考图到此处</span>
+                <span style="font-size:12px;color:var(--text-3)">支持 PNG / JPEG / WebP / GIF</span>
+              </label>
+              <div class="chip-list" id="pg-i2i-thumbs"></div>
+            </div>
+
+            <!-- Quick Pipeline Toggles -->
+            <div class="grid-2" style="gap:10px">
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <div class="toggle-label">经由副脑润色</div>
+                  <div class="toggle-desc">调用副脑整理出站提示词</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="pg-use-opt" checked><span class="switch-track"></span><span class="switch-thumb"></span></label>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <div class="toggle-label">百度增强后处理</div>
+                  <div class="toggle-desc">出图后执行清晰度增强</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="pg-use-baidu"><span class="switch-track"></span><span class="switch-thumb"></span></label>
+              </div>
+            </div>
+
+            <div class="row" style="justify-content:flex-end;padding-top:4px">
+              <button type="button" class="btn btn-accent-soft" id="pg-dry-run">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                仅预览最终提示词
+              </button>
+              <button type="button" class="btn btn-primary" id="pg-run-btn">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+                运行测试出图
+              </button>
+            </div>
+          </div>
+
+          <!-- Right: Stage + Prompt Inspector -->
+          <div class="card">
+            <div class="card-head" style="margin-bottom:12px">
+              <div>
+                <h2 class="card-title">出图预览与提示词透视镜</h2>
+                <p class="card-sub">点击画面打开高清灯箱；下方实时拆解最终发送给上游模型的完整文本</p>
+              </div>
+              <span class="pill good" id="pg-status-pill">就绪</span>
+            </div>
+
+            <div class="canvas-stage" id="pg-stage">
+              <button id="pg-result-zoom" class="image-preview" type="button" hidden aria-label="查看试跑结果大图"><img id="pg-result-img" hidden alt="生成预览"></button>
+              <span id="pg-stage-empty" class="empty">尚未生成图像</span>
+               <div class="stage-overlay" id="pg-overlay" role="status">
+                <div class="spinner"></div>
+                <div id="pg-overlay-text" style="font-weight:700">正在组装提示词…</div>
+                <div style="font-size:12px;color:var(--text-2)" id="pg-overlay-sub">等待插件返回结果…</div>
+              </div>
+            </div>
+
+            <div class="stage-meta" id="pg-stage-meta"></div>
+
+            <div class="prompt-inspector">
+              <div class="pi-head">
+                <span style="font-weight:700;font-size:13px;display:flex;align-items:center;gap:6px">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--accent-2)"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                  最终出站提示词预览 (Final Outbound Prompt)
+                </span>
+                <button type="button" class="btn btn-sm" id="pg-copy-prompt">复制全文</button>
+              </div>
+              <div class="pi-body">
+                <div class="pi-final" id="pg-final-prompt"></div>
+                <div class="pi-layers" id="pg-prompt-layers"></div>
+                <div class="row" style="justify-content:space-between;font-size:12px;color:var(--text-2);padding-top:4px;border-top:1px solid var(--border)" id="pg-payload-stats"></div>
+              </div>
+            </div>
+          </div>
         </div>
-        <div id="quota-policy" class="quota-policy"></div>
-        <div class="quota-table" role="table" aria-label="绘图额度">
-          <div class="quota-row quota-head" role="row"><button type="button" class="quota-sort" data-quota-sort="user_id">用户 ID<span class="sort-indicator">↕</span></button><button type="button" class="quota-sort" data-quota-sort="status">状态<span class="sort-indicator">↕</span></button><button type="button" class="quota-sort" data-quota-sort="quota">额度<span class="sort-indicator">↕</span></button><button type="button" class="quota-sort" data-quota-sort="last_refresh_date">刷新日期<span class="sort-indicator">↕</span></button><button type="button" class="quota-sort" data-quota-sort="last_checkin_date">签到日期<span class="sort-indicator">↕</span></button><span>操作</span></div>
-          <div id="quota-list"><p class="empty">正在读取额度……</p></div>
+      </section>
+
+      <!-- VIEW 2: PERSONAS -->
+      <section class="view" id="view-personas">
+        <div class="persona-layout">
+          <div class="card card-sm">
+            <div class="card-head" style="margin-bottom:12px">
+              <h2 class="card-title">角色列表</h2>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-open-create-persona" disabled>+ 新建本地角色</button>
+            </div>
+            <input type="search" id="persona-search" class="input" placeholder="搜索角色名称…">
+            <div class="segmented" id="persona-filter-seg" style="margin-top:10px;width:100%;display:grid;grid-template-columns:repeat(3,1fr)">
+              <button type="button" class="seg-btn active" data-src="all">全部</button>
+              <button type="button" class="seg-btn" data-src="persona">AstrBot</button>
+              <button type="button" class="seg-btn" data-src="local">本地角色</button>
+            </div>
+            <div class="persona-cards" id="persona-cards"></div>
+          </div>
+
+          <div class="stack" id="persona-detail-pane">
+            <div class="card">
+              <div class="card-head" style="margin-bottom:12px">
+                <div>
+                  <div class="row" style="gap:8px">
+                    <h2 class="card-title" id="persona-title" style="font-size:18px">请选择角色</h2>
+                    <span class="pill accent" id="p-detail-source" hidden>角色来源</span>
+                  </div>
+                  <p class="card-sub" id="p-detail-sub">全局副脑与识图 Provider 已移至「系统与管线设置」，本页专注单角色素材与摘要管理</p>
+                </div>
+                <div class="row">
+                  <button type="button" class="btn btn-sm btn-accent-soft" id="btn-send-persona-pg">送入测试台</button>
+                  <button type="button" class="btn btn-sm btn-danger" id="delete-persona" hidden>删除本地角色</button>
+                </div>
+              </div>
+
+              <details class="fold">
+                <summary>
+                  <span>查看完整 Persona Prompt</span>
+                  <span style="font-size:12px;color:var(--text-3)">点击展开 / 收起</span>
+                </summary>
+                <div class="fold-body">
+                  <pre id="persona-prompt" style="margin:0;white-space:pre-wrap;font-family:var(--font-sans);color:var(--text-2);font-size:13px;line-height:1.65"></pre>
+                </div>
+              </details>
+            </div>
+
+            <div class="card">
+              <div class="card-head" style="margin-bottom:12px">
+                <div>
+                  <h3 class="card-title">外观摘要 <span class="pill" id="summary-mode">未设置</span></h3>
+                  <p class="card-sub">LLM 自动摘要保持精炼外观描述；手工覆写不限字数，立即用于生图注入</p>
+                </div>
+                <span style="font-size:12px;color:var(--text-3);font-variant-numeric:tabular-nums" id="summary-count">0 字符</span>
+              </div>
+              <textarea id="persona-summary" class="textarea" rows="4" placeholder="输入或重建角色外观摘要…"></textarea>
+              <div class="row" style="justify-content:flex-end;margin-top:12px">
+                <button type="button" class="btn" id="rebuild" disabled>用已勾选参考图重建摘要</button>
+                <button type="button" class="btn btn-primary" id="save-summary" disabled>保存手工覆写</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head" style="margin-bottom:12px">
+                <div>
+                  <h3 class="card-title">Persona 参考图 <span class="pill" id="p-ref-count">0 张</span></h3>
+                  <p class="card-sub">点击卡片左上角勾选参与「重建摘要」的参考图；未勾选的图片仍照常用于文生图参考</p>
+                </div>
+              </div>
+              <label class="dropzone" id="p-dropzone" tabindex="0">
+                <input type="file" id="reference-files" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--accent-2)"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                <span style="font-weight:650">拖拽图片到此处，或点击上传（支持 PNG / JPEG / WebP / GIF）</span>
+              </label>
+              <div class="row" style="justify-content:flex-end"><button type="button" class="btn btn-sm" id="upload" disabled>上传所选图片</button></div>
+               <div class="gallery-grid" id="gallery"></div>
+            </div>
+          </div>
         </div>
-        <div class="quota-footer"><span id="quota-count">0 条记录</span><button id="save-quotas" type="button" disabled>保存额度</button></div>
-      </div>
-    </section>
-  </main>
-  <p id="provider-toast" class="provider-toast" aria-hidden="true" hidden></p>
-  <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
-    <h2 id="confirm-title">确认操作</h2>
-    <p id="confirm-message"></p>
-    <form method="dialog" class="confirm-actions">
-      <button id="confirm-cancel" type="submit" value="cancel" class="quiet-button" autofocus>取消</button>
-      <button id="confirm-accept" type="submit" value="accept">确认删除</button>
-    </form>
-  </dialog>
-  <dialog id="image-lightbox" aria-labelledby="lightbox-title">
-    <div class="lightbox-head"><h2 id="lightbox-title">图像预览</h2><button id="close-lightbox" type="button" autofocus>关闭预览</button></div>
-    <p id="lightbox-status" role="status"></p>
-    <img id="lightbox-image" alt="" hidden>
-  </dialog>
-  <script src="app.js"></script>
+      </section>
+
+      <!-- VIEW 3: TASKS -->
+      <section class="view" id="view-tasks">
+        <div class="grid-4" id="task-kpis"></div>
+        <div class="card" style="margin-top:16px">
+          <div class="row" style="justify-content:space-between">
+            <div class="segmented" id="task-filter-seg">
+              <button type="button" class="seg-btn active" data-state="all">全部任务</button>
+              <button type="button" class="seg-btn" data-state="succeeded">已交付</button>
+              <button type="button" class="seg-btn" data-state="running">进行中</button>
+              <button type="button" class="seg-btn" data-state="failed">失败 / 超时</button>
+            </div>
+            <div class="row">
+              <input type="search" id="task-search" class="input" style="width:220px" placeholder="搜索任务 ID 或描述…">
+              <button type="button" class="btn" id="btn-refresh-tasks">刷新列表</button>
+            </div>
+          </div>
+          <p id="task-status" class="card-sub" role="status"></p>
+           <div class="tasks-grid" id="task-list"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: PROVIDERS -->
+      <section class="view" id="view-providers">
+        <div class="card" style="margin-bottom:16px">
+          <div class="row" style="justify-content:space-between">
+            <div>
+              <h2 class="card-title">生图节点与回退队列</h2>
+              <p class="card-sub">开关切换（启用 / 代理 / 流式）立即生效；修改地址、模型、排序或新建节点后由底部保存条统一提交</p>
+            </div>
+            <button type="button" class="btn btn-primary" id="add-provider" disabled>+ 新建节点</button>
+          </div>
+        </div>
+        <div id="provider-editor">
+           <p id="provider-load-status" class="card-sub" role="status"></p>
+           <div id="provider-summary" class="card-sub"></div>
+           <div class="stack" id="provider-list"></div>
+           <div id="provider-warnings" role="status"></div>
+         </div>
+      </section>
+
+      <!-- VIEW 5: QUOTAS -->
+      <section class="view" id="view-quotas">
+        <div class="stack">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">额度与签到策略</h2>
+                <p class="card-sub">在此管理额度限制、刷新目标与签到区间</p>
+              </div>
+            </div>
+            <div class="grid-3" style="margin-bottom:16px">
+              <div class="toggle-row">
+                <div class="toggle-info"><div class="toggle-label">启用绘图额度</div><div class="toggle-desc">开启后普通用户生图扣减额度</div></div>
+                <label class="switch"><input type="checkbox" id="q-enable"><span class="switch-track"></span><span class="switch-thumb"></span></label>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info"><div class="toggle-label">每日自动刷新</div><div class="toggle-desc">低于目标值时每日重置补齐</div></div>
+                <label class="switch"><input type="checkbox" id="q-daily-refresh"><span class="switch-track"></span><span class="switch-thumb"></span></label>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info"><div class="toggle-label">启用每日签到</div><div class="toggle-desc">允许用户通过签到随机领额度</div></div>
+                <label class="switch"><input type="checkbox" id="q-checkin"><span class="switch-track"></span><span class="switch-thumb"></span></label>
+              </div>
+            </div>
+            <div class="grid-3">
+              <div class="field"><span class="field-label">每日刷新目标额度</span><div class="stepper" data-stepper="quota_config.daily_quota_target" data-min="0"><button type="button" data-step="-1">−</button><input type="number" id="q-daily-target"><button type="button" data-step="1">+</button></div></div>
+              <div class="field"><span class="field-label">每日签到下限</span><div class="stepper" data-stepper="quota_config.daily_checkin_quota_min" data-min="0"><button type="button" data-step="-1">−</button><input type="number" id="q-checkin-min"><button type="button" data-step="1">+</button></div></div>
+              <div class="field"><span class="field-label">每日签到上限</span><div class="stepper" data-stepper="quota_config.daily_checkin_quota_max" data-min="0"><button type="button" data-step="-1">−</button><input type="number" id="q-checkin-max"><button type="button" data-step="1">+</button></div></div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <h3 class="card-title" style="margin-bottom:6px">无限额度白名单</h3>
+              <p class="card-sub" style="margin-bottom:10px">输入用户 ID 按回车添加，名单内用户不消耗额度</p>
+              <div class="tag-box" id="whitelist-tags"></div>
+            </div>
+            <div class="card">
+              <h3 class="card-title" style="margin-bottom:6px">绘图黑名单</h3>
+              <p class="card-sub" style="margin-bottom:10px">输入用户 ID 按回车添加，名单内用户禁止触发绘图</p>
+              <div class="tag-box" id="blacklist-tags"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h3 class="card-title">用户额度明细</h3>
+                <p class="card-sub">支持按列排序与大尺寸步进器直接调整数值</p>
+              </div>
+              <div class="row">
+                <input type="search" id="quota-search" class="input" style="width:200px" placeholder="筛选用户 ID…">
+                <button type="button" class="btn btn-primary" id="btn-add-quota-user" disabled>+ 新增用户 ID</button>
+              </div>
+            </div>
+            <p id="quota-status" class="card-sub" role="status"></p>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th><button type="button" data-qsort="user_id">用户 ID ↕</button></th>
+                    <th>状态</th>
+                    <th><button type="button" data-qsort="quota">当前额度 ↕</button></th>
+                    <th>上次刷新</th>
+                    <th>上次签到</th>
+                    <th style="width:90px">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="quota-list"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 6: FULL SETTINGS -->
+      <section class="view" id="view-settings">
+        <div class="card" style="margin-bottom:16px;padding:12px 16px">
+          <div class="segmented" id="settings-sub-seg" style="width:100%;display:flex">
+            <button type="button" class="seg-btn active" data-sub="optimizer">副脑与识图</button>
+            <button type="button" class="seg-btn" data-sub="task">任务与配文</button>
+            <button type="button" class="seg-btn" data-sub="reference">参考图压缩与降级</button>
+            <button type="button" class="seg-btn" data-sub="baidu">百度图像增强</button>
+            <button type="button" class="seg-btn" data-sub="network">网络代理与存储</button>
+          </div>
+        </div>
+        <div id="settings-panel"></div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<!-- Unified Floating Save Bar -->
+<div class="save-bar" id="save-bar">
+  <span class="dot warn"></span>
+  <span id="save-bar-text" style="font-weight:650;font-size:13.5px">有未保存的配置更改</span>
+  <div class="row" style="gap:8px">
+    <button type="button" class="btn btn-sm btn-ghost" id="btn-discard-all">放弃更改</button>
+    <button type="button" class="btn btn-sm btn-primary" id="btn-save-all">保存全部配置</button>
+  </div>
+</div>
+
+<!-- Toasts -->
+<div class="toast-wrap" id="toast-wrap" role="status" aria-live="polite"></div>
+
+<!-- In-page Modal (No native confirm/prompt) -->
+<div class="modal-backdrop" id="modal-backdrop">
+  <div class="modal-box" id="modal-box" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-desc">
+    <h3 id="modal-title" style="margin:0 0 8px;font-size:17px">确认操作</h3>
+    <p id="modal-desc" style="margin:0 0 14px;color:var(--text-2);font-size:13.5px"></p>
+    <div id="modal-input-wrap" style="display:none;margin-bottom:14px">
+      <input type="text" id="modal-input" class="input" placeholder="">
+    </div>
+    <div class="row" style="justify-content:flex-end">
+      <button type="button" class="btn" id="modal-cancel">取消</button>
+      <button type="button" class="btn btn-primary" id="modal-confirm">确认</button>
+    </div>
+  </div>
+</div>
+
+<!-- Lightbox -->
+<div class="modal-backdrop" id="lightbox-backdrop">
+  <div class="modal-box lightbox-box" role="dialog" aria-modal="true" aria-labelledby="lightbox-title">
+    <div class="row" style="justify-content:space-between">
+      <strong id="lightbox-title">图像预览</strong>
+      <button type="button" class="btn btn-sm" id="lightbox-close">关闭</button>
+    </div>
+    <p id="lightbox-status" class="card-sub" role="status"></p>
+     <img id="lightbox-image" hidden alt="原图预览">
+  </div>
+</div>
+
+<script src="app.js"></script>
 </body>
 </html>

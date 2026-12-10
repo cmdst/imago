@@ -162,6 +162,7 @@ class ReferencePlan:
     library_status: str = ""
     # 内存传给文字腿作同节点归因；不进入 as_record/manifest（角色名不是诊断字段）。
     persona_groups: tuple[tuple[str, int], ...] = ()
+    raw_reference_bytes: int = 0
 
     @property
     def total(self) -> int:
@@ -333,6 +334,11 @@ class TaskScheduler:
         handle.add_done_callback(lambda _: self._archive(task.id))
         return task.id
 
+    async def submit_and_wait(self, task: DrawTask) -> None:
+        """Use the same bounded queue; HTTP disconnect does not cancel a paid task."""
+        task_id = self.submit(task)
+        await asyncio.shield(self.tasks[task_id][1])
+
     def _archive(self, task_id: str) -> None:
         item = self.tasks.pop(task_id, None)
         if not item:
@@ -363,16 +369,45 @@ class TaskScheduler:
         return TaskScheduler._plan_attempt_request(task, provider, cfg).request
 
     @staticmethod
+    def _playground_size(ratio: str, provider) -> str:
+        """Bridge the dashboard aspect control to adapters with a dedicated size slot."""
+        if not ratio:
+            return ""
+        api_type = getattr(provider, "api_type", "")
+        if api_type == "gemini_official":
+            return ratio  # Gemini's existing size path accepts aspect strings directly.
+        if api_type == "openai_image":
+            width, height = map(int, ratio.split(":"))
+            if width == height:
+                return "1024x1024"
+            if provider.model == "dall-e-3":
+                return "1792x1024" if width > height else "1024x1792"
+            if provider.model != "dall-e-2":
+                return "1536x1024" if width > height else "1024x1536"
+        if api_type == "dashscope_multimodal":
+            pixels = {
+                "1:1": (1024, 1024), "3:4": (768, 1024), "4:3": (1024, 768),
+                "9:16": (576, 1024), "16:9": (1024, 576),
+            }.get(ratio)
+            if pixels:
+                separator = "x" if "x" in provider.default_size.lower() else "*"
+                return f"{pixels[0]}{separator}{pixels[1]}"
+        # xAI/Custom use request.aspect_ratio directly. Chat/Native have no aspect slot.
+        return ""
+
+    @staticmethod
     def _plan_attempt_request(task: DrawTask, provider, cfg) -> ReferencePlan:
         """算出**一次 adapter 调用**的参考图实发计划（显式优先 + 人格按限额补位）。
 
-        显式参考永远在前。单人/普通绘图保留不截显式图的兼容语义；合照遵守
-        节点总限额，先给显式图，再按角色顺序轮转剩余名额。``0`` 表示不限。
+        显式参考永远在前。聊天的单人/普通绘图保留不截显式图的兼容语义；合照和
+        测试台遵守节点总限额，先给显式图，再按角色顺序轮转剩余名额。``0`` 表示不限。
         """
         # v1.4.1 C-COMPRESS：主流程在 ``_prepare`` 末尾把"发往 provider 的副本"算好并
         # 放进 runtime（``send_references`` / ``send_persona_references``）。这里优先取
         # 副本；缺失时退回原图（例如压缩关闭、单元测试直接调本方法）。**不得**在这里
         # 现场压缩——同一任务多次 attempt 会重复解码，且违反"一次性"约束（§3.13）。
+        original_explicit = task.request.references
+        original_persona = task.runtime.get("persona_references", ()) or ()
         explicit_references = list(
             task.runtime["send_references"]
             if "send_references" in task.runtime
@@ -386,7 +421,7 @@ class TaskScheduler:
         library_status = str(task.runtime.get("persona_library_status", "") or "")
         limit = max(0, int(getattr(provider, "reference_image_limit", 0) or 0))
         collage = "persona_reference_groups" in task.runtime
-        if collage and limit > 0:
+        if limit > 0 and (collage or task.kind == "playground"):
             explicit_references = explicit_references[:limit]
         persona_budget = max(0, limit - len(explicit_references)) if limit else len(persona_references)
         persona_groups: tuple[tuple[str, int], ...] = ()
@@ -439,8 +474,15 @@ class TaskScheduler:
         task.runtime["current_persona_reference_count"] = len(selected_persona)
         task.runtime["current_reference_count"] = len(references)
         task.runtime["current_reference_reason"] = reason
+        raw_reference_bytes = 0
+        size = task.request.size
+        if task.kind == "playground":
+            originals = {id(send): raw for send, raw in zip(explicit_references, original_explicit)}
+            originals.update({id(send): raw for send, raw in zip(persona_references, original_persona)})
+            raw_reference_bytes = sum(len(originals.get(id(image), image).data) for image in references)
+            size = TaskScheduler._playground_size(task.request.aspect_ratio, provider) or size
         return ReferencePlan(
-            request=replace(task.request, references=references, prompt=prompt),
+            request=replace(task.request, references=references, prompt=prompt, size=size),
             explicit_count=len(explicit_references),
             persona_count=len(selected_persona),
             persona_pool=persona_pool,
@@ -449,6 +491,7 @@ class TaskScheduler:
             reason=reason,
             library_status=library_status,
             persona_groups=persona_groups,
+            raw_reference_bytes=raw_reference_bytes,
         )
 
     @staticmethod
@@ -621,7 +664,9 @@ class TaskScheduler:
         )
         task.runtime["generation_success"] = generation_success
         task.runtime["usable_output_count"] = max(0, usable_output_count)
-        prefix = "image_delivery" if delivery_kind == "image" else "notification_delivery"
+        prefix = {
+            "image": "image_delivery", "playground": "playground_delivery",
+        }.get(delivery_kind, "notification_delivery")
         success = bool(getattr(outcome, "success", outcome))
         error = str(getattr(outcome, "error", "") or "")
         dispatched = getattr(outcome, "dispatched_image_count", None)
@@ -650,6 +695,8 @@ class TaskScheduler:
         return generation_success
 
     async def _send_terminal_notice(self, task: DrawTask) -> None:
+        if task.kind == "playground":
+            return
         task.runtime["runner_started"] = True
         try:
             outcome = await self.runner(task, [])
@@ -765,26 +812,43 @@ class TaskScheduler:
         }
 
     def _snapshot_for_attempt(self, task, attempt, plan: ReferencePlan, config):
+        observed = False
+
         def observe(prompt: str = plan.request.prompt, native_provider=None) -> None:
+            nonlocal observed
+            observed = True
             try:
+                capture = task.runtime.get("playground_capture")
+                if not capture and not config.debug_mode:
+                    return
                 secrets = configured_secrets(config)
                 model = attempt.model
                 if native_provider is not None:
                     secrets.update(native_secrets(getattr(native_provider, "provider_config", None)))
                     get_model = getattr(native_provider, "get_model", None)
                     if callable(get_model):
-                        model = get_model() or model
-                groups = plan.persona_groups or ((task.persona_id, plan.persona_count),)
-                snapshot = format_snapshot(
-                    task_id=task.id, node=attempt.id, model=model, protocol=attempt.api_type,
-                    prompt=prompt, explicit_count=plan.explicit_count,
-                    persona_groups=groups, secrets=secrets,
-                )
-                self.prompt_log(task, snapshot)
+                        try:
+                            model = get_model() or model
+                        except Exception:
+                            pass
+                if capture:
+                    capture(prompt, attempt, model, secrets)
+                if config.debug_mode:
+                    groups = plan.persona_groups or ((task.persona_id, plan.persona_count),)
+                    snapshot = format_snapshot(
+                        task_id=task.id, node=attempt.id, model=model, protocol=attempt.api_type,
+                        prompt=prompt, explicit_count=plan.explicit_count,
+                        persona_groups=groups, secrets=secrets,
+                    )
+                    self.prompt_log(task, snapshot)
             except Exception:  # 观测失败不得改变绘图流程，更不能回退打印原始正文。
                 return
 
-        return observe
+        def ensure_observed() -> None:
+            if not observed:
+                observe()
+
+        return observe, ensure_observed
 
     async def _call_attempt(
         self, task, attempt, adapter, plan: ReferencePlan, key, config, trace, *,
@@ -799,15 +863,19 @@ class TaskScheduler:
                     _ProxySession(self.session, proxy_url)
                     if attempt.enable_proxy and proxy_url else self.session
                 )
-                if config.debug_mode:
-                    observe = self._snapshot_for_attempt(task, attempt, plan, config)
+                capture = task.runtime.get("playground_capture")
+                if config.debug_mode or capture:
+                    observe, ensure_observed = self._snapshot_for_attempt(task, attempt, plan, config)
                     if isinstance(adapter, NativeAdapter):
                         adapter.prompt_snapshot = observe
                     else:
                         # HTTP 协议只编码图像或调整文字/图片块位置，不改 prompt 或图片相对顺序。
                         # 在 POST 到达后记录，不预跑 adapter、不解析 JSON/表单，也不接触底层凭据。
                         session = _SnapshotSession(session, observe)
-                return await adapter.generate(session, plan.request, key)
+                result = await adapter.generate(session, plan.request, key)
+                if capture and result:
+                    ensure_observed()
+                return result
         except asyncio.CancelledError as exc:
             # 外层总时钟或用户取消都会先表现为取消。只留脱敏事实，交给外层确证；
             # 用户取消绝不变成超时，也不触发下一腿。
@@ -1512,11 +1580,11 @@ class TaskScheduler:
                 pass
         return "请检查该节点的地址与 API Key 后重试"
 
-    def _credential_scoped(self, task: DrawTask, providers: list) -> list:
+    def _credential_scoped(self, task: DrawTask, providers: list, *, record: bool = True) -> list:
         """按"凭据与主机绑定"过滤节点（T8-F2）；缺失绑定对象时原样返回。"""
         bindings = self.bindings
         if bindings is None:
-            return list(providers)
+            return [] if task.kind == "playground" else list(providers)
         allowed = []
         for provider in providers:
             try:
@@ -1524,9 +1592,15 @@ class TaskScheduler:
             except Exception as exc:  # 绑定判定是旁路：出错不得拦住绘图
                 self.debug(task, "task=%s 凭据绑定判定异常 node=%s type=%s",
                            task.id[:8], provider.id, type(exc).__name__)
-                ok, reason = True, ""
+                ok, reason = (False, "binding_unavailable") if task.kind == "playground" else (True, "")
             if ok:
                 allowed.append(provider)
+                continue
+            if not record:
+                continue
+            if task.kind == "playground":
+                # 跳过不可用的候选不是一张图的生成失败；不给画廊写原始配置或异常。
+                self.warn(task, "测试台跳过凭据未通过校验的节点")
                 continue
             task.errors.append(f"credential:{provider.id}:{reason}")
             self.warn(
@@ -1535,6 +1609,39 @@ class TaskScheduler:
                 provider.id, reason, self._credential_hint(reason),
             )
         return allowed
+
+    def _route_providers(self, task, config, *, record: bool = True) -> list:
+        providers = available_providers(config)
+        explicit = task.runtime.get("playground_node_id") if task.kind == "playground" else ""
+        if explicit:
+            # 显式使用真实节点 ID，而非模板/模型覆写或主节点回退。
+            providers = [provider for provider in providers if provider.id == explicit]
+        providers = self._credential_scoped(task, providers, record=record)
+        if explicit:
+            return providers[:1]
+        primary_id = str(task.runtime.get("primary_provider_id", ""))
+        # ``模板名/模型名`` 覆写：仅当开关开启且前缀确实是已配置模板名时生效，因此
+        # ``cpa_Gemini/web-gemini-image`` 这类原生 id 不会被劫持（DESIGN §4 A4）。
+        override_model = ""
+        if primary_id and matches_template(providers, primary_id, enabled=config.template_override):
+            primary_id, _, override_model = primary_id.partition("/")
+            override_model = override_model.strip()
+        if primary_id:
+            primary = next((item for item in providers if item.id == primary_id), None)
+            if primary is not None:
+                providers = [primary, *(item for item in providers if item.id != primary_id)]
+                if override_model:
+                    # 覆写只作用于主节点：把它插到该节点的模型尝试序列最前面，失败后
+                    # 仍按 available_models 回退。
+                    providers[0] = replace(primary, model=override_model)
+        return providers
+
+    def preview_provider(self, task, config):
+        return next(iter(self._route_providers(task, config, record=False)), None)
+
+    def preview_attempt(self, task, provider, config) -> ReferencePlan:
+        """Build the same first-outbound reference plan without invoking an adapter."""
+        return self._plan_attempt_request(task, provider, config)
 
     async def _generate(self, task: DrawTask, remaining: float | None = None) -> list[ImageResult]:
         config = self.config_getter()
@@ -1552,31 +1659,11 @@ class TaskScheduler:
             if fallback is not None else 0
         )
         # v1.3.0 F1：停用节点完全不参与路由；"完整"口径与 load_config 一致。
-        providers = available_providers(config)
-        # v1.4.3（T8-F2）：宿主管理页可以只改地址就保存，插件 WebAPI 的换域拦截
-        # 管不到那条链。这里在使用凭据前统一复核"地址变了吗、Key 换了吗"，未换
-        # Key 却换了主机的一律不参与本轮路由（拒绝发给新域），并在任务里留一条
-        # 可归因的告警；显式换了 Key 或同主机节点不受影响。
-        providers = self._credential_scoped(task, providers)
+        providers = self._route_providers(task, config)
         if not providers:
             rejected = [tuple(item[len("credential:"):].rsplit(":", 1)) for item in task.errors if item.startswith("credential:") and ":" in item[len("credential:"):]]
             task.runtime["no_nodes_notice"] = credential_failure_text(rejected)
             raise ConfigurationError("没有可用的绘图节点（全部停用、配置不完整或凭据待重填）")
-        primary_id = str(task.runtime.get("primary_provider_id", ""))
-        # ``模板名/模型名`` 覆写：仅当开关开启且前缀确实是已配置模板名时生效，因此
-        # ``cpa_Gemini/web-gemini-image`` 这类原生 id 不会被劫持（DESIGN §4 A4）。
-        override_model = ""
-        if primary_id and matches_template(providers, primary_id, enabled=config.template_override):
-            primary_id, _, override_model = primary_id.partition("/")
-            override_model = override_model.strip()
-        if primary_id:
-            primary = next((item for item in providers if item.id == primary_id), None)
-            if primary is not None:
-                providers = [primary, *(item for item in providers if item.id != primary_id)]
-                if override_model:
-                    # 覆写只作用于主节点：把它插到该节点的模型尝试序列最前面，失败后
-                    # 仍按 available_models 回退。
-                    providers[0] = replace(primary, model=override_model)
         last_error = None
         last_error_node = ""
         no_output_error = None

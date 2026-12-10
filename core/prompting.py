@@ -700,3 +700,36 @@ FALLBACK_NOTICE_TEXT = "（本次参考图未能随请求提交，已改用文�
 def fallback_notice_text(kind: str) -> str:
     """按判定种类取收尾文案；未知种类用中性兜底，不猜原因。"""
     return FALLBACK_NOTICE_TEXTS.get(str(kind or ""), FALLBACK_NOTICE_TEXT)
+
+
+def playground_prompt_layers(task, final_prompt: str, *, api_type: str) -> list[tuple[str, str]]:
+    """Explain parts already composed by prepare/the outbound plan, never rebuild the prompt."""
+    original = task.runtime.get("original_user_prompt", "")
+    layers = [("原始提示词", original)]
+    prepared = task.request.prompt
+    if final_prompt == prepared or final_prompt.startswith(prepared + "\n\n"):
+        base = prepared
+        relation = final_prompt[len(prepared):].strip()
+    else:
+        # Winning text fallback may replace both attachment declarations and the optimized scene.
+        base, relation = final_prompt, ""
+    style_suffix = style_prompt_suffix(task.runtime.get("resolved_style", ""))
+    main, sep, scene = base.partition("\nCurrent scene: ") if task.persona_id else ("", "", base)
+    if sep:
+        layers.append(("角色外观", main))
+    else:
+        scene = base
+    if style_suffix and "\n\n" + style_suffix in scene:
+        scene, _, tail = scene.partition("\n\n" + style_suffix)
+        layers.append(("风格基准", style_suffix + tail))
+    if scene != original:
+        layers.append(("实际画面提示词", scene))
+    if relation:
+        layers.append(("参考图声明", relation))
+    if api_type == "astrbot_native":
+        layers.append(("原生节点说明", "此处显示提交给 AstrBot 宿主的提示词。宿主或上游可能再次处理；原生适配器不单独发送画幅参数。"))
+    elif api_type == "openai_chat" and task.request.aspect_ratio:
+        layers.append(("画幅说明", "当前对话接口不单独发送画幅参数；可在提示词中描述所需画幅。"))
+    elif api_type == "openai_image" and task.request.aspect_ratio:
+        layers.append(("画幅说明", "图像接口的可用尺寸取决于模型；按最接近的横竖方向选择模型预设，不保证精确比例。"))
+    return layers

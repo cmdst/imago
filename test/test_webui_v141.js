@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
  * IMAGO·FUSION v1.4.1 管理台前端回归（无第三方依赖）。
+ * 冻结 v1.4 页面契约（见 legacy-webui.cjs）；这套 DOM 桩不测试当前 Studio。
  *
  * 用 Node 内置 `vm` 载入真实的 `pages/webui/app.js`，配最小 DOM 桩与假 Bridge，
  * 验证 `reference_compress_config` 这一组是**纯数据驱动**地出现在「参考图策略」里：
@@ -11,14 +12,10 @@
 'use strict';
 
 const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
 const vm = require('vm');
+const { legacyAsset } = require('./legacy-webui.cjs');
 
-const ROOT = path.resolve(__dirname, '..');
-const APP = path.join(ROOT, 'pages', 'webui', 'app.js');
-const CSS = path.join(ROOT, 'pages', 'webui', 'style.css');
-const HTML = path.join(ROOT, 'pages', 'webui', 'index.html');
+const APP = legacyAsset('app.js');
 
 let passed = 0;
 let chain = Promise.resolve();
@@ -272,7 +269,7 @@ const sandbox = {
   FileReader: class { readAsDataURL() { this.onerror(new Error('no file')); } }
 };
 vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(APP, 'utf8'), sandbox, { filename: APP });
+vm.runInContext(APP.source, sandbox, { filename: APP.filename });
 const ui = window.__imagoWebui;
 
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
@@ -462,7 +459,7 @@ function fakeGroupInput(payload, key, value, type) {
   });
 
   check('app.js 不复制压缩组字段表（纯数据驱动）', () => {
-    const source = fs.readFileSync(APP, 'utf8');
+    const source = APP.source;
     ['target_mb', 'min_mb', 'jpeg_quality', 'keep_alpha', 'max_edge'].forEach(key => {
       assert.ok(
         !source.includes("'" + key + "'") && !source.includes('"' + key + '"'),
@@ -475,7 +472,7 @@ function fakeGroupInput(payload, key, value, type) {
   });
 
   check('样式仍只有一个 max-width 断点，组字段在窄屏单列', () => {
-    const css = fs.readFileSync(CSS, 'utf8');
+    const css = legacyAsset('style.css').source;
     assert.strictEqual((css.match(/@media\s*\(max-width/g) || []).length, 1);
     assert.ok(css.includes('@media(max-width:760px)'));
     const mobile = css.slice(css.indexOf('@media(max-width:760px)'));
@@ -489,7 +486,7 @@ function fakeGroupInput(payload, key, value, type) {
   });
 
   check('index.html 仍无内联脚本，样式只来自 style.css', () => {
-    const source = fs.readFileSync(HTML, 'utf8');
+    const source = legacyAsset('index.html').source;
     assert.ok(source.includes('id="config-groups"'));
     assert.ok(!/<script(?![^>]*src=)/.test(source), '不得出现内联脚本');
     assert.ok(!/\son[a-z]+=/.test(source), '不得出现内联事件');
