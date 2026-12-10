@@ -413,7 +413,11 @@ def test_group_defs_match_schema_keys(group):
     schema = _schema()
     declared = {field["key"] for field in GROUP_DEFS[group]["fields"]}
 
-    assert declared == set(schema[group]["items"])
+    schema_only = {"enable_color_enhance", "enable_contrast_enhance", "enable_dehaze"} if group == "baidu_config" else set()
+    assert declared.isdisjoint(schema_only)
+    assert declared | schema_only == set(schema[group]["items"])
+    for switch in schema_only:
+        assert schema[group]["items"][switch]["default"] is False
     assert len(declared) == len(GROUP_DEFS[group]["fields"])
     assert not (declared & RETIRED_GROUP_KEYS[group])
 

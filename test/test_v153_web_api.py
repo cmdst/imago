@@ -358,6 +358,9 @@ def test_catalog_exposes_supported_types_and_task_debug(env):
     ({"id": "native", "field": "stream", "value": True}, "providers", 1),
     ({"group": "task", "field": "debug_mode", "value": True}, "task_config", None),
     ({"group": "baidu", "field": "enable_enhance", "value": True}, "baidu_config", None),
+    ({"group": "baidu", "field": "enable_color_enhance", "value": True}, "baidu_config", None),
+    ({"group": "baidu", "field": "enable_contrast_enhance", "value": False}, "baidu_config", None),
+    ({"group": "baidu", "field": "enable_dehaze", "value": True}, "baidu_config", None),
     ({"group": "reference_compress", "field": "enable", "value": False}, "reference_compress_config", None),
     ({"group": "reference_fallback", "field": "notify_user", "value": False}, "reference_fallback_config", None),
 ])

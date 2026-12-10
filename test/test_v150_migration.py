@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent))
 
+from imago_fusion.core.config import load_config  # noqa: E402
 from imago_fusion.tools.migrate_v143 import build_plan, migrate_file  # noqa: E402
 
 
@@ -30,6 +31,16 @@ class PersonaMigrationTests(unittest.TestCase):
                 self.assertEqual(retry.blocks, [])
                 self.assertEqual(retry.config, plan.config)
                 self.assertEqual(retry.actions, [])
+
+    def test_legacy_migration_has_no_new_billing_and_needs_no_rewrite(self):
+        plan = build_plan({"enhance_config": {}})
+        self.assertEqual(plan.blocks, [])
+        for switch in ("enable_color_enhance", "enable_contrast_enhance", "enable_dehaze"):
+            self.assertNotIn(switch, plan.config["baidu_config"])
+            self.assertIs(getattr(load_config(plan.config).baidu, switch), False)
+        retry = build_plan(plan.config)
+        self.assertEqual(retry.actions, [])
+        self.assertEqual(retry.config, plan.config)
 
     def test_missing_persona_group_is_not_materialized(self):
         plan = build_plan({"enhance_config": {}})

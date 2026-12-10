@@ -101,6 +101,7 @@ class SchemaShapeTests(unittest.TestCase):
         baidu = schema["baidu_config"]["items"]
         self.assertEqual(set(baidu), {
             "api_key", "secret_key", "enable_enhance", "enable_upscale",
+            "enable_color_enhance", "enable_contrast_enhance", "enable_dehaze",
             "timeout_seconds", "enable_proxy", "max_image_mb",
         })
         self.assertEqual(baidu["enable_enhance"]["default"], False)

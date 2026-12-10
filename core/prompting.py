@@ -702,17 +702,12 @@ def fallback_notice_text(kind: str) -> str:
     return FALLBACK_NOTICE_TEXTS.get(str(kind or ""), FALLBACK_NOTICE_TEXT)
 
 
-def playground_prompt_layers(task, final_prompt: str, *, api_type: str) -> list[tuple[str, str]]:
+def playground_prompt_layers(task, final_prompt: str, *, api_type: str, relation: str = "") -> list[tuple[str, str]]:
     """Explain parts already composed by prepare/the outbound plan, never rebuild the prompt."""
     original = task.runtime.get("original_user_prompt", "")
     layers = [("原始提示词", original)]
-    prepared = task.request.prompt
-    if final_prompt == prepared or final_prompt.startswith(prepared + "\n\n"):
-        base = prepared
-        relation = final_prompt[len(prepared):].strip()
-    else:
-        # Winning text fallback may replace both attachment declarations and the optimized scene.
-        base, relation = final_prompt, ""
+    # The selected attempt carries the exact appended declaration, including on a rewritten prompt.
+    base = final_prompt.removesuffix("\n\n" + relation) if relation else final_prompt
     style_suffix = style_prompt_suffix(task.runtime.get("resolved_style", ""))
     main, sep, scene = base.partition("\nCurrent scene: ") if task.persona_id else ("", "", base)
     if sep:

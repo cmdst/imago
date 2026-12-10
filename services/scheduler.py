@@ -37,7 +37,7 @@ from ..core.prompting import (
     reference_caption_user_prompt,
     reference_relation_suffix,
 )
-from ..core.prompt_snapshot import configured_secrets, format_snapshot, native_secrets
+from ..core.prompt_snapshot import configured_secrets, format_snapshot, native_secrets, redact_snapshot_text
 from ..core.references import CAPTION_MAX_IMAGES, classify_rejection
 from ..core.security import safe_label
 from ..providers import ADAPTERS, NativeAdapter
@@ -163,6 +163,7 @@ class ReferencePlan:
     # 内存传给文字腿作同节点归因；不进入 as_record/manifest（角色名不是诊断字段）。
     persona_groups: tuple[tuple[str, int], ...] = ()
     raw_reference_bytes: int = 0
+    relation: str = ""
 
     @property
     def total(self) -> int:
@@ -294,6 +295,7 @@ class TaskScheduler:
         warn=None,
         bindings=None,
         prompt_log=None,
+        safety_rewriter=None,
     ):
         self.config_getter = config_getter
         self.session = session
@@ -305,6 +307,7 @@ class TaskScheduler:
         # 签名：``captioner(task, config, prompt_text, images, *, timeout, max_chars) -> str``；
         # 返回空串表示识图失败，调用方据此判 ``vision_failed``，绝不伪造成功。
         self.captioner = captioner
+        self.safety_rewriter = safety_rewriter
         self.info = info or (lambda *args, **kwargs: None)
         self.warn = warn or (lambda *args, **kwargs: None)
         # 专用 INFO 接口不二次清洗已经脱敏的完整正文；保留旧调用方的 INFO hook 兼容。
@@ -460,16 +463,19 @@ class TaskScheduler:
             reason = REFERENCE_REASON_COVERS
         references = [*explicit_references, *selected_persona]
         prompt = task.request.prompt
-        # 关闭时保留任务 prompt 的原始字节；开启时仅在当前节点的副本上写实际映射。
+        # 关闭时保留原文；关系层与出站提示词使用同一份、按本腿实际图片顺序拼装的文本。
+        relation = ""
         if cfg.inject_reference_note:
-            suffix = ""
-            if collage and selected_persona:
-                if prompting.COLLAGE_REFERENCE_MARKER not in prompt:
-                    suffix = prompting.collage_reference_suffix(len(explicit_references), persona_groups)
-            elif explicit_references and REFERENCE_RELATION_SUFFIX not in prompt:
-                suffix = reference_relation_suffix(len(explicit_references), len(selected_persona))
-            if suffix:
-                prompt = f"{prompt}\n\n{suffix}"
+            if collage and selected_persona and prompting.COLLAGE_REFERENCE_MARKER not in prompt:
+                relation = prompting.collage_reference_suffix(len(explicit_references), persona_groups)
+            elif explicit_references and not (collage and selected_persona) and REFERENCE_RELATION_SUFFIX not in prompt:
+                relation = reference_relation_suffix(len(explicit_references), len(selected_persona))
+            elif selected_persona and task.kind == "playground" and not collage and not explicit_references:
+                relation = prompting.collage_reference_suffix(0, ((task.persona_id, len(selected_persona)),))
+                if relation in prompt:
+                    relation = ""
+            if relation:
+                prompt = f"{prompt}\n\n{relation}"
         task.runtime["current_explicit_reference_count"] = len(explicit_references)
         task.runtime["current_persona_reference_count"] = len(selected_persona)
         task.runtime["current_reference_count"] = len(references)
@@ -492,6 +498,7 @@ class TaskScheduler:
             library_status=library_status,
             persona_groups=persona_groups,
             raw_reference_bytes=raw_reference_bytes,
+            relation=relation,
         )
 
     @staticmethod
@@ -819,9 +826,7 @@ class TaskScheduler:
             observed = True
             try:
                 capture = task.runtime.get("playground_capture")
-                if not capture and not config.debug_mode:
-                    return
-                secrets = configured_secrets(config)
+                secrets = configured_secrets(config) | task.runtime.get("playground_secrets", set())
                 model = attempt.model
                 if native_provider is not None:
                     secrets.update(native_secrets(getattr(native_provider, "provider_config", None)))
@@ -831,8 +836,14 @@ class TaskScheduler:
                             model = get_model() or model
                         except Exception:
                             pass
+                task.runtime["diagnostic_secrets"] = secrets
+                task.runtime["outbound_prompt"] = redact_snapshot_text(prompt, secrets)[:64000]
+                task.runtime["outbound_original"] = redact_snapshot_text(
+                    task.runtime.get("original_user_prompt", ""), secrets,
+                )[:16000]
+                task.runtime["outbound_references"] = (plan.request.references, plan.explicit_count)
                 if capture:
-                    capture(prompt, attempt, model, secrets)
+                    capture(prompt, attempt, model, secrets, plan)
                 if config.debug_mode:
                     groups = plan.persona_groups or ((task.persona_id, plan.persona_count),)
                     snapshot = format_snapshot(
@@ -864,14 +875,12 @@ class TaskScheduler:
                     if attempt.enable_proxy and proxy_url else self.session
                 )
                 capture = task.runtime.get("playground_capture")
-                if config.debug_mode or capture:
-                    observe, ensure_observed = self._snapshot_for_attempt(task, attempt, plan, config)
-                    if isinstance(adapter, NativeAdapter):
-                        adapter.prompt_snapshot = observe
-                    else:
-                        # HTTP 协议只编码图像或调整文字/图片块位置，不改 prompt 或图片相对顺序。
-                        # 在 POST 到达后记录，不预跑 adapter、不解析 JSON/表单，也不接触底层凭据。
-                        session = _SnapshotSession(session, observe)
+                observe, ensure_observed = self._snapshot_for_attempt(task, attempt, plan, config)
+                if isinstance(adapter, NativeAdapter):
+                    adapter.prompt_snapshot = observe
+                else:
+                    # Reuse the real transport boundary; do not inspect JSON, auth or multipart.
+                    session = _SnapshotSession(session, observe)
                 result = await adapter.generate(session, plan.request, key)
                 if capture and result:
                     ensure_observed()
@@ -910,6 +919,82 @@ class TaskScheduler:
             raise ProviderTimeout(f"绘图请求超时 kind={kind}", status=entry["status"]) from None
         finally:
             self._record_adapter_subcalls(task, adapter)
+
+    @staticmethod
+    def _public_attempt_failure(exc, verdict) -> tuple[str, str]:
+        # Never serialize the remote body, arbitrary code, headers or exception string.
+        status = getattr(exc, "status", None)
+        if verdict.kind == "safety":
+            return (str(status) if type(status) is int else "content_policy", "上游内容安全策略拒绝了本次请求。")
+        code = str(status) if type(status) is int and 400 <= status <= 599 else ""
+        if not code:
+            code = ("provider_timeout" if isinstance(exc, ProviderTimeout) else
+                    "no_output" if isinstance(exc, NoOutputError) else
+                    "network_error" if getattr(exc, "source", "") == "transport" else "provider_error")
+        if status == 400:
+            summary = {"image_invalid": "上游拒绝了参考图参数。", "image_unsupported": "该节点不接受附件图片。"}.get(
+                verdict.kind, "上游拒绝了请求参数（HTTP 400）。")
+        else:
+            summary = failure_notice(exc, debug=True)
+        return code, summary
+
+    async def _attempt_with_softening(self, task, attempt, adapter, plan, key, config, trace, *,
+                                      deadline, budget, budget_kind="node_budget"):
+        try:
+            return await self._call_attempt(task, attempt, adapter, plan, key, config, trace,
+                                            deadline=deadline, budget=budget, budget_kind=budget_kind)
+        except ProviderError as exc:
+            verdict = classify_rejection(exc, api_type=attempt.api_type, model=attempt.model)
+            code, reason = self._public_attempt_failure(exc, verdict)
+            task.runtime["attempt_failure"] = (code, reason)
+            status = getattr(exc, "status", None)
+            # A transport/timeout/429/5xx must never enter the optimizer, even if its
+            # response contains policy-looking strings. Keep the task-wide budget and cap.
+            if (self.safety_rewriter is None or not config.optimizer_enabled
+                    or task.runtime.get("safety_rewrite_attempted")
+                    or (task.kind == "playground" and not task.runtime.get("playground_optimizer"))
+                    or isinstance(exc, ProviderTimeout) or getattr(exc, "source", "") == "transport"
+                    or isinstance(exc.__cause__, (TimeoutError, OSError, _AiohttpClientError))
+                    or status in (408, 429) or (type(status) is int and status >= 500)
+                    or (status != 400 and verdict.kind != "safety")):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or task.state == TaskState.CANCELLED:
+                raise
+            task.runtime["safety_rewrite_attempted"] = True
+            number = task.runtime.get("reference_plan_seq", 1)
+            clean = task.runtime.get("outbound_prompt") or redact_snapshot_text(plan.request.prompt, configured_secrets(config))
+            # Keep the relationship statement out of the rewrite: it is reattached
+            # verbatim, and the retry uses the same model, key and reference images.
+            if plan.relation:
+                clean = clean.removesuffix("\n\n" + redact_snapshot_text(plan.relation, configured_secrets(config)))
+            try:
+                async with asyncio.timeout(min(20.0, budget, remaining)):
+                    revised = await self.safety_rewriter(task, clean, attempt=number, error_code=code, reason=reason)
+            except Exception:
+                revised = ""
+            if not isinstance(revised, str) or not revised.strip() or revised.strip() == clean.strip():
+                raise
+            if time.monotonic() >= deadline:
+                raise TimeoutError() from None
+            prompt = revised.strip()[:16000]
+            if plan.relation:
+                prompt += "\n\n" + plan.relation
+            retry = replace(plan, request=replace(plan.request, prompt=prompt))
+            self._record_reference_plan(task, retry, node=attempt.id, model=attempt.model, kind="safety_rewrite")
+            retry_trace = diagnostics.AttemptTrace().begin()
+            token = diagnostics.push(retry_trace)
+            try:
+                return await self._call_attempt(task, attempt, ADAPTERS[attempt.api_type](attempt), retry, key,
+                                                config, retry_trace, deadline=deadline,
+                                                budget=min(budget, max(0, deadline - time.monotonic())),
+                                                budget_kind=budget_kind)
+            except ProviderError as retry_error:
+                retry_verdict = classify_rejection(retry_error, api_type=attempt.api_type, model=attempt.model)
+                task.runtime["attempt_failure"] = self._public_attempt_failure(retry_error, retry_verdict)
+                raise
+            finally:
+                diagnostics.pop(token)
 
     def _record_failure(self, task: DrawTask, exc: BaseException) -> None:
         """普通失败结算（异常路径的唯一入口，TIMED_OUT 不走这里）。"""
@@ -1436,7 +1521,7 @@ class TaskScheduler:
                     task, text_plan, node=attempt.id, model=model,
                     kind="text_fallback", route=route,
                 )
-                results = await self._call_attempt(
+                results = await self._attempt_with_softening(
                     task, attempt, adapter, text_plan, key, config, text_trace,
                     deadline=deadline, budget=min(float(attempt.timeout), remaining),
                     budget_kind="text_stage_budget",
@@ -1753,7 +1838,7 @@ class TaskScheduler:
                     plan_record = self._record_reference_plan(
                         task, plan, node=attempt.id, model=model, route=route
                     )
-                    results = await self._call_attempt(
+                    results = await self._attempt_with_softening(
                         task, attempt, adapter, plan, key, config, trace,
                         deadline=deadline, budget=attempt.timeout,
                     )
@@ -1907,7 +1992,8 @@ class TaskScheduler:
                             error_type=type(exc).__name__,
                         )
                     )
-                    wrapped = ProviderError(f"网络请求失败 ({type(exc).__name__})")
+                    task.runtime["attempt_failure"] = ("network_error", "连接绘图节点失败，请检查网络。")
+                    wrapped = ProviderError(f"网络请求失败 ({type(exc).__name__})", source="transport")
                     last_error = wrapped
                     last_error_node = attempt.id
                     task.runtime.setdefault("attempt_errors", []).append(

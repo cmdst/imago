@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from ..core.config import STYLE_OPTIONS
 
 MASKED_SECRET = "********"
+BAIDU_EXTENSION_SWITCHES = frozenset({"enable_color_enhance", "enable_contrast_enhance", "enable_dehaze"})
 _BAIDU_SECRETS = frozenset({"api_key", "secret_key"})
 _CLEAR_FIELDS = {f"clear_{key}": key for key in _BAIDU_SECRETS}
 _MISSING = object()
@@ -41,6 +42,7 @@ _GROUPS: dict[str, dict[str, Any]] = {
     },
     "baidu_config": {
         "api_key": "", "secret_key": "", "enable_enhance": False, "enable_upscale": False,
+        "enable_color_enhance": False, "enable_contrast_enhance": False, "enable_dehaze": False,
         "timeout_seconds": 20, "enable_proxy": False, "max_image_mb": 10,
     },
     "quota_config": {

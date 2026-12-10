@@ -1,4 +1,4 @@
-"""百度「图像清晰度增强」的网络层：token 单飞缓存、增强请求、失败降级。
+"""百度图像增强链：共享 token 单飞缓存，逐级预检、请求与失败降级。
 
 接入点只有一处（``main.py`` 的 ``_finish_task``）：图片已经由
 ``core.network.materialize_result`` 落盘成 ``Path``，这里把它增强后**另存**一份新
@@ -10,7 +10,7 @@
 1. 增强失败**绝不**写 ``task.errors``。两处消费者会因此说谎：``main.py`` 会给用户
    发「部分图片绘制失败。」（实际每张图都发出去了），``services/scheduler.py`` 会把
    状态降级成 ``PARTIAL_SUCCESS``（影响额度退回判定与部署回执）。增强统计只写
-   ``task.runtime["enhance"]``。
+   ``task.runtime`` 下的各项独立统计。
 2. **绝不吞** ``asyncio.CancelledError``。``_finish_task`` 跑在调度器的
    ``asyncio.timeout(remaining)`` 里，外层超时靠 CancelledError 传播；这里只
    ``except Exception``（``TimeoutError`` 是 Exception 子类会被接住，
@@ -34,7 +34,8 @@ from pathlib import Path
 
 from . import enhance as enhance_logic
 from .errors import EnhanceError, EnhanceSkipped
-from .security import redact
+from .images import raster_mime
+from .models import EnhanceConfig
 
 # token 提前 5 分钟视为过期（时钟偏斜余量）。
 TOKEN_SKEW_SECONDS = 300
@@ -44,6 +45,24 @@ DEFAULT_TOKEN_TTL = 2592000
 TRANSIENT_BACKOFF_SECONDS = 0.5
 # 这些 kind 一旦出现就本任务熔断：服务真不可用时，N 张图 × 超时会把任务拖成超时。
 CIRCUIT_KINDS = frozenset({"token", "permission", "quota", "transient"})
+
+# 清晰度含服务端去噪，保留既有第一步；这里只定义增强链，2× 放大由调用方最后执行。
+# 文档：ai.baidu.com/ai-doc/IMAGEPROCESS/{5k4i6mzqk,Tk9l4kll7,ek3bclnzn}
+# 去雾：cloud.baidu.com/doc/IMAGEPROCESS/s/8k3bclp1l
+@dataclass(frozen=True, slots=True)
+class Operation:
+    switch: str
+    key: str
+    name: str
+    url: str
+
+
+_DEFINITION = Operation("enabled", "enhance", "清晰度增强", enhance_logic.ENHANCE_URL)
+EXTENSION_OPERATIONS = (
+    Operation("enable_color_enhance", "color_enhance", "色彩增强", enhance_logic.COLOR_ENHANCE_URL),
+    Operation("enable_contrast_enhance", "contrast_enhance", "对比度增强", enhance_logic.CONTRAST_ENHANCE_URL),
+    Operation("enable_dehaze", "dehaze", "去雾", enhance_logic.DEHAZE_URL),
+)
 
 
 @dataclass
@@ -56,6 +75,7 @@ class EnhanceState:
     failures: list[str] = field(default_factory=list)
     circuit_open: bool = False
     log_id: int = 0
+    extensions: dict[str, EnhanceState] = field(default_factory=dict)
 
 
 def _int_or(value: object, default: int) -> int:
@@ -66,7 +86,7 @@ def _int_or(value: object, default: int) -> int:
 
 
 class BaiduEnhancer:
-    """百度「图像清晰度增强」客户端（token 单飞缓存 + 一次增强 + 降级语义）。
+    """百度图像增强客户端；各增强操作复用连接池、token 缓存和请求协议。
 
     Args:
         session: 共享的 ``aiohttp.ClientSession``（由 ``main.initialize()`` 创建，
@@ -88,9 +108,6 @@ class BaiduEnhancer:
         # 每个缓存键一把锁：并发任务只有一个协程真正打 token 接口（单飞）。
         self._locks: dict[str, asyncio.Lock] = {}
         self._warned: set[str] = set()
-        # 最近一次增强响应的 log_id：只进 task.runtime["enhance"]["log_id"]（排障用），
-        # 不进 INFO 汇总行；apply() 在 await 之后同步取走，不存在跨任务串值。
-        self._last_log_id: int = 0
 
     # ------------------------------------------------------------------ token
 
@@ -144,7 +161,9 @@ class BaiduEnhancer:
         }
         try:
             async with asyncio.timeout(budget):
-                async with self.session.post(enhance_logic.TOKEN_URL, params=params, **self._proxy_kwargs(cfg, runtime_cfg)) as response:
+                async with self.session.post(
+                    enhance_logic.TOKEN_URL, params=params, allow_redirects=False, **self._proxy_kwargs(cfg, runtime_cfg)
+                ) as response:
                     payload = await response.json(content_type=None)
         except asyncio.CancelledError:
             raise
@@ -154,15 +173,12 @@ class BaiduEnhancer:
             raise EnhanceError("token", "token_payload_invalid")
         token = str(payload.get("access_token") or "").strip()
         if not token:
-            detail = str(payload.get("error_description") or payload.get("error") or "unknown")
-            # 文案点明最常见的原因：两把 key 不在同一个应用下。只放常量与错误码。
             self._warn_once(
                 "token:credentials",
-                "增强 失败：用 API Key / Secret Key 换取 access_token 被拒（%s），"
-                "两把 key 必须属于同一个「图像增强与特效」应用；本次任务不再增强。",
-                redact(detail),
+                "百度增强 失败：用 API Key / Secret Key 换取 access_token 被拒，"
+                "两把 key 必须属于同一个「图像增强与特效」应用。",
             )
-            raise EnhanceError("token", f"token:{redact(detail)}")
+            raise EnhanceError("token", "token_rejected")
         expires_in = _int_or(payload.get("expires_in"), DEFAULT_TOKEN_TTL)
         if expires_in <= 0:
             expires_in = DEFAULT_TOKEN_TTL
@@ -178,47 +194,48 @@ class BaiduEnhancer:
         重试一次；传输层失败（连接/DNS/TLS/读超时）**不重试**（时间已花掉，直接降级）。
         """
         runtime_cfg = runtime_cfg if runtime_cfg is not None else self._runtime_config()
+        output, mime, _ = await self._process(
+            data, cfg, _DEFINITION, timeout=timeout, runtime_cfg=runtime_cfg,
+            max_output_bytes=enhance_logic.output_byte_limit(runtime_cfg),
+        )
+        return output, mime
+
+    async def _process(
+        self, data: bytes, cfg: EnhanceConfig, operation: Operation, *,
+        timeout: float | None, runtime_cfg, max_output_bytes: int,
+    ) -> tuple[bytes, str, int]:
+        async def request(token: str) -> tuple[bytes, str, int]:
+            payload = await self._exchange(data, token, cfg, operation, runtime_cfg=runtime_cfg)
+            output, mime = enhance_logic.decode_payload(payload, expected_max_bytes=max_output_bytes)
+            return output, mime, _int_or(payload.get("log_id"), 0)
+
         token = await self.token(cfg, timeout=timeout, runtime_cfg=runtime_cfg)
         try:
-            payload = await self._exchange(data, token, cfg, timeout=timeout, runtime_cfg=runtime_cfg)
+            return await request(token)
         except EnhanceError as exc:
-            if exc.kind == "token":  # HTTP 401
+            if exc.kind == "token":
                 token = await self._refresh_token(cfg, timeout=timeout, runtime_cfg=runtime_cfg)
-                payload = await self._exchange(data, token, cfg, timeout=timeout, runtime_cfg=runtime_cfg)
-            elif exc.kind == "transient" and str(exc.detail).startswith("http_"):
+            elif exc.kind == "transient" and not exc.detail.startswith("transport:"):
                 await asyncio.sleep(TRANSIENT_BACKOFF_SECONDS)
-                payload = await self._exchange(data, token, cfg, timeout=timeout, runtime_cfg=runtime_cfg)
             else:
                 raise
-        code = enhance_logic.error_code_of(payload)
-        if code in enhance_logic.TOKEN_ERROR_CODES:
-            token = await self._refresh_token(cfg, timeout=timeout, runtime_cfg=runtime_cfg)
-            payload = await self._exchange(data, token, cfg, timeout=timeout, runtime_cfg=runtime_cfg)
-            code = enhance_logic.error_code_of(payload)
-            if code in enhance_logic.TOKEN_ERROR_CODES:
-                raise EnhanceError("token", "token_rejected_after_refresh", code=code)
-        elif code in enhance_logic.TRANSIENT_ERROR_CODES:
-            await asyncio.sleep(TRANSIENT_BACKOFF_SECONDS)
-            payload = await self._exchange(data, token, cfg, timeout=timeout, runtime_cfg=runtime_cfg)
-        decoded = enhance_logic.decode_payload(payload, expected_max_bytes=self._max_output_bytes(runtime_cfg))
-        # log_id 只落 task.runtime["enhance"]（排障用），不进 INFO 汇总行也不进 WARNING。
-        self._last_log_id = _int_or(payload.get("log_id"), 0) if isinstance(payload, dict) else 0
-        return decoded
+        return await request(token)
 
     async def _refresh_token(self, cfg, *, timeout: float | None, runtime_cfg=None) -> str:
         self.invalidate(cfg)
         return await self.token(cfg, force=True, timeout=timeout, runtime_cfg=runtime_cfg)
 
-    async def _exchange(self, data: bytes, token: str, cfg, *, timeout: float | None = None, runtime_cfg=None):
+    async def _exchange(self, data: bytes, token: str, cfg, operation: Operation, *, runtime_cfg=None):
         """POST 一次增强接口，返回响应 JSON（``error_code`` 未判，交上层分类）。"""
         # aiohttp 的 data=dict 自动做 application/x-www-form-urlencoded 编码；
         # 不用 json=（会被拒），不手写 Content-Type（不覆盖它）。
         form = {"image": enhance_logic.encode_image(data)}
         try:
             async with self.session.post(
-                enhance_logic.ENHANCE_URL,
+                operation.url,
                 params={"access_token": token},
                 data=form,
+                allow_redirects=False,
                 **self._proxy_kwargs(cfg, runtime_cfg),
             ) as response:
                 status = int(getattr(response, "status", 200) or 200)
@@ -233,7 +250,7 @@ class BaiduEnhancer:
             raise EnhanceError("transient", f"transport:{type(exc).__name__}") from exc
         if status == 401:
             raise EnhanceError("token", f"http_{status}", code=status)
-        if status >= 400 or payload is None:
+        if status >= 300 or payload is None:
             raise EnhanceError("transient", f"http_{status}", code=status)
         if not isinstance(payload, dict):
             raise EnhanceError("unknown", "payload_not_object")
@@ -241,108 +258,106 @@ class BaiduEnhancer:
 
     # ------------------------------------------------------------------ apply
 
-    async def apply(self, task, value, out_dir: Path, cfg, state: EnhanceState):
-        """把一张成品图增强；**永远返回一个可用的值**（失败时原样返回 ``value``）。
-
-        Args:
-            task: ``DrawTask``（只用 ``runtime`` 与 ``created_at``，**不改** state/stage）。
-            value: ``materialize_result`` 的返回值；只有 ``Path`` 才会增强。
-            out_dir: 任务输出目录（``PersonaStore.task_output_dir``）。
-            cfg: ``EnhanceConfig``（``_finish_task`` 循环外只取一次）。
-            state: 本任务的增强统计（``EnhanceState``）。
-
-        Returns:
-            增强成功时是新落盘的 ``Path``；关闭/未配置/跳过/失败一律返回入参。
-        """
-        # Z0：开关关闭时连 runtime 键都不建、零网络、零日志。
-        if not cfg.enabled:
+    async def apply(self, task, value, out_dir: Path, cfg: EnhanceConfig, state: EnhanceState):
+        """依序处理已启用项；任一步失败保留该步输入，不影响其他端点。"""
+        if not cfg.any_enabled:
             return value
         if not cfg.configured:
-            # 已开启但 key 不全 ⇒ 视为未配置：零网络，整插件生命周期只告警一次。
             self._warn_once(
                 "unconfigured",
-                "增强 已在配置里开启，但 API Key / Secret Key 未填全，本轮不增强（发送原图）。",
+                "百度增强 已在配置里开启，但 API Key / Secret Key 未填全，保留原图。",
             )
             return value
-        if state.circuit_open or not isinstance(value, Path):
+        if not isinstance(value, Path):
             return value
-        # 每张图只解析一次运行时配置（generation_timeout / max_upload_bytes /
-        # proxy_url 都从这里取），避免逐图重复 load_config（main.py:1220 同一教训）。
         runtime_cfg = self._runtime_config()
+        output_limit = enhance_logic.output_byte_limit(
+            runtime_cfg, task.runtime.get(enhance_logic.BAIDU_MAX_OUTPUT_BYTES),
+        )
+        if cfg.enabled:
+            value = await self._apply_one(task, value, out_dir, cfg, state, _DEFINITION, runtime_cfg, output_limit)
+        for operation in EXTENSION_OPERATIONS:
+            if getattr(cfg, operation.switch):
+                stage = state.extensions.setdefault(operation.key, EnhanceState())
+                value = await self._apply_one(task, value, out_dir, cfg, stage, operation, runtime_cfg, output_limit)
+        return value
+
+    async def _apply_one(
+        self, task, value: Path, out_dir: Path, cfg: EnhanceConfig, state: EnhanceState,
+        operation: Operation, runtime_cfg, output_limit: int,
+    ) -> Path:
+        if state.circuit_open:
+            return value
+        label = "增强" if operation == _DEFINITION else operation.name
         try:
             data = value.read_bytes()
         except OSError:
             state.skipped.append("read_failed")
-            self._record(task, state)
-            self._debug_log(task, "增强 跳过 reason=read_failed")
+            self._record(task, state, operation)
+            self._debug_log(task, f"{label} 跳过 reason=read_failed")
             return value
         ok, reason, detail = enhance_logic.plan(data, cfg, remaining=self._remaining(task, runtime_cfg, cfg))
         if not ok:
             state.skipped.append(reason)
-            self._record(task, state)
-            self._debug_log(task, "增强 跳过 index=%d reason=%s %s", len(state.skipped), reason, detail)
+            self._record(task, state, operation)
+            self._debug_log(task, f"{label} 跳过 index=%d reason=%s %s", len(state.skipped), reason, detail)
             return value
         state.attempted += 1
         budget = self._budget(task, runtime_cfg, cfg)
         started = time.monotonic()
         try:
             async with asyncio.timeout(budget):
-                enhanced, mime = await self.enhance(data, cfg, timeout=budget, runtime_cfg=runtime_cfg)
+                enhanced, mime, state.log_id = await self._process(
+                    data, cfg, operation, timeout=budget, runtime_cfg=runtime_cfg, max_output_bytes=output_limit,
+                )
+                if operation != _DEFINITION:
+                    # 不能把坏响应换成成品；原有清晰度客户端仍保留历史响应判定。
+                    if enhance_logic.sniff_mime(enhanced) is None:
+                        raise EnhanceError("unknown", "image_format")
+                    try:
+                        mime = await asyncio.to_thread(raster_mime, enhanced)
+                    except (ValueError, OverflowError):
+                        raise EnhanceError("unknown", "image_invalid") from None
         except EnhanceSkipped as exc:
             state.skipped.append(exc.reason)
-            self._record(task, state)
-            self._debug_log(task, "增强 跳过 index=%d reason=%s %s", len(state.skipped), exc.reason, redact(exc.detail))
+            self._record(task, state, operation)
+            self._debug_log(task, f"{label} 跳过 index=%d reason=%s %s", len(state.skipped), exc.reason, exc.detail)
             return value
         except EnhanceError as exc:
             state.failures.append(f"{exc.kind}:{exc.code or '-'}")
             if exc.kind in CIRCUIT_KINDS:
                 state.circuit_open = True
-            self._record(task, state)
-            self._debug_log(task, "增强 失败 index=%d kind=%s code=%s detail=%s", state.attempted, exc.kind, exc.code or "-", redact(exc.detail))
-            self._warn_for(exc)
+            self._record(task, state, operation)
+            self._debug_log(task, f"{label} 失败 index=%d kind=%s code=%s detail=%s", state.attempted, exc.kind, exc.code or "-", exc.detail)
+            self._warn_for(exc, operation, label)
             return value
         except TimeoutError:
-            # 单图预算耗尽：不再重试，本任务熔断（N 张图 × 超时会把任务拖超时）。
             state.failures.append("timeout")
             state.circuit_open = True
-            self._record(task, state)
-            self._debug_log(task, "增强 失败 index=%d kind=timeout budget=%.1fs", state.attempted, budget)
-            self._warn_once("timeout", "增强 超时（单张预算 %.0f s），本次任务改为发送原图。", budget)
+            self._record(task, state, operation)
+            self._debug_log(task, f"{label} 失败 index=%d kind=timeout budget=%.1fs", state.attempted, budget)
+            self._warn_once(f"{operation.key}:timeout", f"{label} 超时（单张预算 %.0f s），保留上一级结果。", budget)
             return value
         except Exception as exc:
-            # 兜底：任何未预期异常都降级，绝不拖累出图。CancelledError 会绕过本分支。
+            # CancelledError 不在 Exception 中，由调用方处理任务取消。
             state.failures.append(type(exc).__name__)
-            self._record(task, state)
-            self._debug_log(task, "增强 失败 index=%d kind=exception type=%s detail=%s", state.attempted, type(exc).__name__, redact(str(exc)))
+            self._record(task, state, operation)
+            self._debug_log(task, f"{label} 失败 index=%d kind=exception type=%s", state.attempted, type(exc).__name__)
             return value
-        # 走到这里说明增强成功返回了解码后的字节与 MIME（失败分支都已 return）。
-        state.log_id = self._last_log_id
-        max_output_bytes = self._max_output_bytes(runtime_cfg)
-        if max_output_bytes > 0 and len(enhanced) > max_output_bytes:
-            # 输出超过存储上限：跳过（不是失败），发原图。
-            state.skipped.append("output_oversize")
-            self._record(task, state)
-            self._debug_log(task, "增强 跳过 index=%d reason=output_oversize bytes=%d limit=%d", state.attempted, len(enhanced), max_output_bytes)
-            return value
-        suffix = mime_suffix(mime).lstrip(".")
-        out = out_dir / f"{uuid.uuid4().hex}.{suffix}"
+        out = out_dir / f"{uuid.uuid4().hex}{mime_suffix(mime)}"
         try:
             out.write_bytes(enhanced)
         except OSError as exc:
             state.failures.append("write")
-            self._record(task, state)
-            self._debug_log(task, "增强 失败 index=%d kind=write type=%s", state.attempted, type(exc).__name__)
+            self._record(task, state, operation)
+            self._debug_log(task, f"{label} 失败 index=%d kind=write type=%s", state.attempted, type(exc).__name__)
             return value
         state.succeeded += 1
-        self._record(task, state)
+        self._record(task, state, operation)
         self._debug_log(
             task,
-            "增强 完成 index=%d in_bytes=%d out_bytes=%d cost=%.1fs log_id=%s",
-            state.succeeded,
-            len(data),
-            len(enhanced),
-            time.monotonic() - started,
-            state.log_id or "-",
+            f"{label} 完成 index=%d in_bytes=%d out_bytes=%d cost=%.1fs log_id=%s",
+            state.succeeded, len(data), len(enhanced), time.monotonic() - started, state.log_id or "-",
         )
         return out
 
@@ -380,13 +395,6 @@ class BaiduEnhancer:
         remaining = self._remaining(task, runtime_cfg, cfg)
         return max(1.0, min(float(cfg.timeout_seconds), remaining - enhance_logic.BUDGET_MARGIN_SECONDS))
 
-    def _max_output_bytes(self, runtime_cfg=None) -> int:
-        runtime_cfg = runtime_cfg if runtime_cfg is not None else self._runtime_config()
-        try:
-            return max(0, int(getattr(runtime_cfg, "max_upload_bytes", 0) or 0))
-        except (TypeError, ValueError):
-            return 0
-
     def _debug_log(self, task, message, *args) -> None:
         """写插件 DEBUG 日志（注入的回调自带脱敏与前缀；未注入时静默）。"""
         if self._debug is not None:
@@ -400,55 +408,25 @@ class BaiduEnhancer:
         if self._warn is not None:
             self._warn(message, *args)
 
-    def _warn_for(self, exc: EnhanceError) -> None:
+    def _warn_for(self, exc: EnhanceError, operation: Operation, label: str) -> None:
         code = exc.code or "-"
-        if exc.kind == "permission":
-            if exc.code == 6:
-                self._warn_once(
-                    "permission:6",
-                    "增强 失败：控制台应用未勾选「图像清晰度增强」（error_code=6），本次任务改为发送原图。",
-                )
-            else:
-                self._warn_once(
-                    f"permission:{code}",
-                    "增强 失败：应用无权访问该能力（error_code=%s），本次任务改为发送原图。",
-                    code,
-                )
-        elif exc.kind == "quota":
-            self._warn_once(
-                f"quota:{code}",
-                "增强 失败：百度接口额度已用尽（error_code=%s：日限额/QPS/总量），本次任务改为发送原图。",
-                code,
-            )
-        elif exc.kind == "token":
-            self._warn_once(
-                "token",
-                "增强 失败：access_token 不可用（%s），本次任务改为发送原图。",
-                redact(exc.detail),
-            )
-        elif exc.kind == "transient":
-            self._warn_once(
-                f"transient:{code}",
-                "增强 失败：百度接口暂时不可用（%s），本次任务改为发送原图。",
-                code if code != "-" else redact(exc.detail),
-            )
-        elif exc.kind == "config":
-            self._warn_once(
-                f"config:{code}",
-                "增强 失败：请求参数被拒（error_code=%s），本次任务改为发送原图。",
-                code,
-            )
-        else:
-            self._warn_once(
-                f"unknown:{code}",
-                "增强 失败：未知错误（error_code=%s），本次任务改为发送原图。",
-                code,
-            )
+        marker = f"{operation.key}:{exc.kind}:{code}"
+        if exc.kind == "permission" and exc.code == 6:
+            self._warn_once(marker, f"{label} 失败：控制台应用未勾选「图像{operation.name}」（error_code=6），保留上一级结果。")
+            return
+        diagnoses = {
+            "permission": "应用无权访问该能力",
+            "quota": "百度接口额度已用尽（日限额/QPS/总量）",
+            "token": "access_token 不可用",
+            "transient": "百度接口暂时不可用",
+            "config": "请求参数被拒",
+        }
+        self._warn_once(marker, f"{label} 失败：{diagnoses.get(exc.kind, '未知错误')}（error_code=%s），保留上一级结果。", code)
 
-    def _record(self, task, state: EnhanceState) -> None:
-        """把统计写进 ``task.runtime["enhance"]``（**不碰** ``task.errors``）。"""
+    def _record(self, task, state: EnhanceState, operation: Operation) -> None:
+        """只写各项独立 runtime 统计（不碰 ``task.errors``）。"""
         try:
-            task.runtime["enhance"] = {
+            task.runtime[operation.key] = {
                 "attempted": state.attempted,
                 "succeeded": state.succeeded,
                 "skipped": list(state.skipped),
@@ -461,5 +439,5 @@ class BaiduEnhancer:
 
 
 def mime_suffix(mime: str) -> str:
-    """增强结果的落盘后缀：只认 png/jpg，其余按 png（与 ``materialize_result`` 同风格）。"""
-    return {"image/png": ".png", "image/jpeg": ".jpg"}.get(mime, ".png")
+    """按字节检测出的类型选落盘后缀；保留历史 PNG 兜底。"""
+    return {"image/png": ".png", "image/jpeg": ".jpg", "image/bmp": ".bmp"}.get(mime, ".png")

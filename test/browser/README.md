@@ -1,6 +1,6 @@
 # AstrBot 插件页浏览器回归
 
-需要 Node.js 22+、Playwright Core 与匹配的 Chromium，以及可导入插件依赖、Quart 和 Hypercorn 的开发 Python 环境。请使用**独立的 AstrBot v4.30.3 源码检出和开发虚拟环境**，不需要启动 AstrBot，也不要指向正在运行的宿主环境。
+需要 Node.js 22+、Playwright Core 与匹配的 Chromium，以及可导入插件依赖、Quart 和 Hypercorn 的开发 Python 环境。请使用**独立的 AstrBot v4.29.0 或 v4.30.3 源码检出和开发虚拟环境**，不需要启动 AstrBot，也不要指向正在运行的宿主环境。
 
 从插件仓库根目录执行：
 
@@ -15,11 +15,11 @@ bash test/browser/run-isolated.sh
 
 脚本需要 `git`、`rsync`、`ip`、`unshare` 以及创建网络命名空间的权限。它把当前工作目录中的 Git 已跟踪文件及未忽略的新文件复制到新建的 `mktemp` 物理目录（包括未提交修改）；Chromium 和 Quart 跑在仅有 `lo` 的网络命名空间，使用空白 HOME、TMPDIR 与环境变量白名单。测试结束只保留打印出的物理副本目录，以便核验。也可在已有同等隔离环境的物理副本内直接执行 `node test/browser/run.cjs`；此时仍需传入 SDK 和其他开发资源的位置。两条命令末尾均可追加场景名（如 `providers-probe-touch-360 providers-toggle-rollback`）。
 
-`ASTRBOT_PLUGIN_VIEW_FRAME` 默认由 SDK 路径推导为同一 checkout 下的 `dashboard/src/components/plugins/PluginViewFrame.vue`；单独挂载两个文件时请显式设定。宿主源文件必须带 v4.30.3 的桥接结构及沙箱属性，否则夹具拒绝启动。
+`ASTRBOT_PLUGIN_VIEW_FRAME` 默认由 SDK 路径推导到同一 checkout 下的 `dashboard/src/components/plugins/PluginViewFrame.vue`（4.30.3）或 `dashboard/src/views/PluginViewPage.vue`（4.29.0）；单独挂载两个文件时请显式设定。宿主源文件必须匹配受支持版本的桥接结构及沙箱属性，否则夹具拒绝启动。
 
 ## 测试边界
 
-- Chromium 加载真实插件页面、未修改的 SDK 字节；最小父页面运行从 **外部** AstrBot v4.30.3 `PluginViewFrame.vue` 在内存提取的 `api:get` / `api:post` 原式代码（来源窗口、消息来源和请求派发、Axios 成功展开 `response.data?.data ?? response.data` 与错误回复）。仅将 Axios 的 HTTP 传输接到 loopback，模板采用真实沙箱 / referrerpolicy；实际断言 `event.origin === 'null'` 和父页不可访问子文档，**无 `allow-modals` 或 `allow-same-origin`**。没有运行 Vue Dashboard、Axios 鉴权链、AstrBot 实例或其他桥接动作，也不包含任何上游源码或摘录。
+- Chromium 加载真实插件页面、未修改的 SDK 字节；最小父页面运行从 **外部** AstrBot 4.29.0 / 4.30.3 对应的宿主页面源码 在内存提取的 `api:get` / `api:post` 原式代码（来源窗口、消息来源和请求派发、Axios 成功展开 `response.data?.data ?? response.data` 与错误回复）。仅将 Axios 的 HTTP 传输接到 loopback，模板采用真实沙箱 / referrerpolicy；实际断言 `event.origin === 'null'` 和父页不可访问子文档，**无 `allow-modals` 或 `allow-same-origin`**。没有运行 Vue Dashboard、Axios 鉴权链、AstrBot 实例或其他桥接动作，也不包含任何上游源码或摘录。
 - 默认请求经临时 `127.0.0.1` 端口进入真实 Quart `PageAPI`。Persona、额度、凭据绑定使用实际存储；配置容器写入临时 JSON，可回读磁盘、比较只变更的字段路径及内存一致性。故障注入在首次配置写入磁盘后抛错，回滚由业务代码完成。配置值和凭据不经观测端点返回；不记录请求/响应正文、日志、HAR、trace、截图、图片或用户数据。
 - `providers/test` 执行真实验证、凭据复用判断、列表解析和状态处理；上游 DNS 和 HTTP 客户端替换为无网络的合成响应。`providers/toggle` 与 `settings/save` 执行真实配置写入。测试台在真实 PageAPI 下使用离线生图替身，不调用计费服务。旧的四个响应格式场景会拦截单个 HTTP 响应；Persona 竞态场景延迟真实的 HTTP 请求或响应。
 
@@ -42,4 +42,5 @@ bash test/browser/run-isolated.sh
 | `providers-toggle-rollback` | 配置写入后故意失败，真实 HTTP 500；界面、内存和磁盘恢复，草稿保留，刷新仍为旧值。 |
 | `settings-save-and-switch` / `settings-switch-rollback` | 脱敏设置回读；部分保存与独立开关的即时落盘；写入失败后回滚且不丢未提交草稿。 |
 | `playground-dry-run-and-history` | 预览返回分层与参考图统计且不写历史、不调用生图；点击真实试跑进入真实 PageAPI，使用合成生图替身并通过任务画廊回读结果。 |
+| `studio-v155-desktop` / `studio-v155-touch-375` | 桌面及 375 CSS 像素下校验节点高级字段，验证合照拖拽、分层与统计、预设 CRUD、百度开关和任务详情（复制、缩略图放大、复填不自动生图）。 |
 | `persona-race` | 延迟详情和上传响应，切换角色后不允许旧请求改写新角色的草稿或文件选择。 |

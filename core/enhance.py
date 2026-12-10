@@ -1,18 +1,8 @@
-"""百度「图像清晰度增强」的纯逻辑层：端点常量、本地预检、响应解析、错误分类。
+"""百度清晰度（含去噪）、色彩、对比度和去雾的端点、本地预检与响应解析。
 
-本模块**不发网络请求**（那是 ``core/enhance_client.py`` 的职责），也不依赖 AstrBot 或
-``aiohttp``，因此可以在纯逻辑测试环境里直接导入（与 ``core/config.py`` 同样的约束）。
-
-端点口径（变更令 v2，见工作区 spec ``v2.3``）：本版调**图像清晰度增强**
-``image_definition_enhance`` —— 对压缩后的模糊图像去噪、优化纹理细节，**输出尺寸与输入
-相同**（早期草案里「长宽各放大 2 倍」的口径已作废）。同产品另有「图像无损放大」
-接口，两者在百度控制台**分别**勾选供应商能力，未勾选返回
-``error_code=6``；若运营方要的其实是那一个，只需换 ``ENHANCE_URL`` 常量与
-:func:`plan` 的阈值，其余（token 缓存、降级、配置、日志）不变。
-
-限制（``[文档]`` 原文）：``image`` 的 base64 ≤ 10M（参考：原图约 8M 以内）、最短边
-≥ 10px、最长边 ≤ 5000px、长宽比 4:1 以内、支持 jpg/png/bmp。超限在服务端**也**算一次
-计费请求，所以本地先跳过。
+这些 REST 接口共用 image 表单协议和限制：无头 Base64 ≤ 10 MiB，最短边 ≥ 10px，
+最长边 ≤ 5000px，长宽比 ≤ 4:1，接受 JPG/PNG/BMP。无损放大走独立适配器。
+本模块不发送网络请求，也不依赖 AstrBot 或 aiohttp。
 """
 
 from __future__ import annotations
@@ -28,12 +18,15 @@ if TYPE_CHECKING:  # pragma: no cover - 只为类型检查导入
     from .models import EnhanceConfig
 
 ENHANCE_URL = "https://aip.baidubce.com/rest/2.0/image-process/v1/image_definition_enhance"
+COLOR_ENHANCE_URL = "https://aip.baidubce.com/rest/2.0/image-process/v1/color_enhance"
+CONTRAST_ENHANCE_URL = "https://aip.baidubce.com/rest/2.0/image-process/v1/contrast_enhance"
+DEHAZE_URL = "https://aip.baidubce.com/rest/2.0/image-process/v1/dehaze"
 TOKEN_URL = "https://aip.baidubce.com/oauth/2.0/token"
 
 # 文档：支持 jpg/png/bmp（不含 webp/gif；`url` 行与 `216201` 错误码两处交叉确认）。
 SUPPORTED_MIME = frozenset({"image/png", "image/jpeg", "image/bmp"})
 
-# 官方硬下限：最短边至少 10px。**不做配置键**（调低无意义），因此配置组恰好 8 键。
+# 官方硬下限：最短边至少 10px，不做配置键。
 MIN_EDGE_PX = 10
 
 # base64 上限 10 MiB 对应的**原图原始字节**上限（内部常量，不是配置键）：
@@ -56,6 +49,9 @@ CONFIG_ERROR_CODES = frozenset({216100, 216101, 282003, 282004, 282110, 282111, 
 # 出图已落盘，只剩「发给平台」的活；宁可发原图，也不要因为增强把任务拖成
 # TIMED_OUT —— 超时路径**不会**发送已经生成好的图。
 BUDGET_MARGIN_SECONDS = 15
+
+# Optional tighter consumer cap; absent for normal message delivery.
+BAIDU_MAX_OUTPUT_BYTES = "baidu_max_output_bytes"
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 # JPEG 段里不含尺寸的 SOF 变体（DHT / JPG / DAC）。
@@ -202,6 +198,15 @@ def plan(data: bytes, cfg: "EnhanceConfig", *, remaining: float) -> tuple[bool, 
     return True, "", ""
 
 
+def output_byte_limit(runtime_cfg, override: int | None = None) -> int:
+    """Return the tighter positive limit from storage and the delivery surface (0 = unlimited)."""
+    try:
+        storage = max(0, int(getattr(runtime_cfg, "max_upload_bytes", 0) or 0))
+    except (TypeError, ValueError):
+        storage = 0
+    return min((limit for limit in (storage, override) if limit and limit > 0), default=0)
+
+
 def classify_error(code: int) -> str:
     """把百度 ``error_code`` 归成 ``kind``（机器可读的处置分类）。
 
@@ -270,7 +275,7 @@ def decode_payload(payload: object, *, expected_max_bytes: int = 0) -> tuple[byt
     if code:
         raise EnhanceError(
             classify_error(code),
-            str(payload.get("error_msg", "") or ""),
+            "api_error",  # 上游任意文本可能回显凭据或图片，不透传。
             code=code,
         )
     encoded = payload.get("image")

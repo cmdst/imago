@@ -35,6 +35,9 @@ package = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = package
 spec.loader.exec_module(package)
 
+from imago_fusion.core.config import load_config
+from imago_fusion.core.models import DrawTask, GenerationRequest, ImageInput, ImageResult, TaskState
+from imago_fusion.services.scheduler import TaskScheduler
 from imago_fusion.core.credential_binding import CredentialBindings
 from imago_fusion.core.models import QuotaConfig
 from imago_fusion.integrations.playground import PlaygroundError
@@ -131,9 +134,9 @@ class ProviderFixtureSecondary:
         return SimpleNamespace(id="fixture-aux", model="fixture-alt", type="chat_completion")
 
 
-def make_image():
+def make_image(color=(34, 76, 112)):
     result = io.BytesIO()
-    Image.new("RGB", (480, 240), color=(34, 76, 112)).save(result, format="PNG")
+    Image.new("RGB", (480, 240), color=color).save(result, format="PNG")
     return result.getvalue()
 
 
@@ -149,7 +152,7 @@ class FixturePlugin:
         providers = [
             {"id": "fixture-node", "api_type": "astrbot_native", "astrbot_provider_id": "fixture-provider"}
         ] if scenario != "empty" else []
-        if scenario in {"writes", "probe", "probe-rejected", "toggle", "toggle-fail"}:
+        if scenario in {"writes", "probe", "probe-rejected", "toggle", "toggle-fail", "v155"}:
             host = "https://fixture.invalid/v1"
             keys = ["synthetic-fixture-only"]
             providers.append({"id": "fixture-http", "api_type": "openai_image", "base_url": host, "api_keys": keys})
@@ -169,13 +172,20 @@ class FixturePlugin:
                 outputs=[{"file": name, "size": len(image)}],
                 image_delivery={"attempted": True, "success": True},
             )
-        if scenario == "persona-race":
+        if scenario == "v155":
+            self.store.update_task_manifest(
+                "a1" * 8, state="failed", kind="playground", playground_mode="t2i",
+                error_code="fixture_failed", error_message="fixture failure reason",
+                final_prompt="fixture legacy prompt", reference_count=2,
+            )
+        if scenario in {"persona-race", "v155"}:
             for persona_id in ("persona-a", "persona-b"):
                 directory = self.store.persona_dir(persona_id)
                 directory.mkdir(parents=True)
                 (directory / "shared.png").write_bytes(make_image())
                 self.store.set_summary(persona_id, "", f"{persona_id}-summary", manual=True)
-            (self.store.persona_dir("persona-a") / "a-only.png").write_bytes(make_image())
+            if scenario == "persona-race":
+                (self.store.persona_dir("persona-a") / "a-only.png").write_bytes(make_image())
         config = {"providers": providers}
         if scenario in {"toggle", "toggle-fail"}:
             providers[0].update(enabled=True, stream=False)
@@ -190,6 +200,44 @@ class FixturePlugin:
         )
         self.initial_config = json.loads(self.raw_config.path.read_bytes())
         self.initial_bindings = self._binding_bytes()
+        if scenario == "v155":
+            self.scheduler = TaskScheduler(lambda: load_config(self.raw_config), self, self.finish, lambda *args: None,
+                                           bindings=self.bindings)
+
+    async def _character_registry(self):
+        return {name: name for name in await self.list_persona_ids()}
+
+    async def _prepare(self, task):
+        task.runtime["original_user_prompt"] = task.request.prompt
+        if task.persona_id:
+            picture = make_image((55, 33, 88))
+            task.runtime["persona_references"] = [ImageInput(picture, "image/png", "shared.png")]
+
+    def post(self, _url, **_kwargs):
+        self.generation_requests += 1
+        return self._image_response()
+
+    @asynccontextmanager
+    async def _image_response(self):
+        async def response(content_type=None):
+            return {"data": [{"b64_json": base64.b64encode(make_image()).decode("ascii")}]}
+        yield SimpleNamespace(status=200, json=response)
+
+    async def finish(self, task, results):
+        if not results:
+            return False
+        image, name = make_image(), "fixture-output.png"
+        (self.store.task_output_dir(task.id) / name).write_bytes(image)
+        task.runtime["playground_output"] = (name, "image/png")
+        return SimpleNamespace(success=True, generation_success=True, usable_output_count=1)
+
+    async def _finalize_task(self, task):
+        task.runtime["playground_elapsed_ms"] = 10
+        self.store.task_diagnostics(task, {
+            "kind": task.kind, "state": task.state.value, "playground_mode": task.runtime["playground_mode"],
+            "playground_delivery": {"attempted": True, "success": task.state == TaskState.SUCCEEDED},
+            "outputs": [{"file": "fixture-output.png", "size": len(make_image())}],
+        })
 
     def _binding_bytes(self):
         # Equality stays local; no binding metadata is sent to Chromium.
@@ -217,7 +265,7 @@ class FixturePlugin:
         return [ProviderFixture(), ProviderFixtureSecondary()]
 
     async def list_persona_ids(self):
-        if self.scenario == "persona-race":
+        if self.scenario in {"persona-race", "v155"}:
             return ["persona-a", "persona-b"]
         return ["fixture-astrbot"] if self.scenario == "media" else []
 
@@ -268,7 +316,9 @@ class FixturePlayground:
 
 def create_app(plugin, sdk, dashboard):
     api = PageAPI(plugin, probe_session_factory=plugin.upstream.session, probe_resolver=plugin.upstream.resolve)
-    api._playground = FixturePlayground(plugin)
+    if plugin.scenario != "v155":
+        for operation in ("preview_prompt", "generate"):
+            setattr(api._playground, operation, getattr(FixturePlayground(plugin), operation))
     app = Quart(__name__)
     app.logger.disabled = True
     for route, method, handler in (
@@ -289,10 +339,14 @@ def create_app(plugin, sdk, dashboard):
         ("rebuild", "POST", api.rebuild),
         ("summary", "POST", api.set_summary),
         ("tasks", "GET", api.tasks),
+        ("tasks/detail", "GET", api.task_detail),
         ("settings", "GET", api.settings),
         ("settings/save", "POST", api.save_settings),
         ("playground/preview-prompt", "POST", api.preview_prompt),
         ("playground/generate", "POST", api.generate_playground),
+        ("playground/presets", "GET", api.list_scene_presets),
+        ("playground/presets/save", "POST", api.save_scene_preset),
+        ("playground/presets/delete", "POST", api.delete_scene_preset),
         ("task-image", "GET", api.task_image),
     ):
         app.add_url_rule(PREFIX + route, route, handler, methods=[method])

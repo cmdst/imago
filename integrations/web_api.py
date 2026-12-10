@@ -20,8 +20,8 @@ from ..core.models import DEFAULT_FALLBACK_CAPTION_PROMPT
 from ..core.provider_defaults import PROVIDER_TYPE_DEFAULTS, provider_type_defaults
 from ..services.persona_store import ALLOWED_MIME, PersonaReferenceError
 from . import node_probe
-from .playground import PLAYGROUND_MAX_BODY_BYTES, PlaygroundError, PlaygroundService
-from .web_settings import SettingsError, save_settings, settings_snapshot
+from .playground import PLAYGROUND_MAX_BODY_BYTES, PlaygroundError, PlaygroundService, scene_preset_fields, scene_preset_id
+from .web_settings import BAIDU_EXTENSION_SWITCHES, SettingsError, save_settings, settings_snapshot
 
 # v1.4.3（R7-F1b）：保存响应要如实说明"归属没落盘"的恢复路径（不含任何 Key 信息）。
 _BINDING_FAILURE_HINTS_DEFAULT = (
@@ -799,6 +799,52 @@ class PageAPI:
     async def generate_playground(self):
         return await self._run_playground(self._playground.generate)
 
+    async def list_scene_presets(self):
+        try:
+            return _ok(presets=await asyncio.to_thread(self.plugin.store.list_scene_presets))
+        except Exception:
+            return _err("无法读取场景预设", 500, code="preset_read_failed")
+
+    async def save_scene_preset(self):
+        try:
+            body = await _json_object(max_bytes=128 * 1024)
+            cfg = load_config(self.plugin.raw_config)
+            preset_id, fields = scene_preset_fields(body, max_companions=cfg.max_companions)
+            # Reject known pasted credentials rather than silently changing a saved user prompt.
+            from ..core.prompt_snapshot import redact_known_secrets
+            secrets = await self._playground._secrets(cfg)
+            for value in (fields["name"], fields["prompt"], fields["main_persona_id"], *fields["companion_ids"]):
+                if redact_known_secrets(value, secrets) != value:
+                    raise PlaygroundError("场景包含配置凭据，请删除后再保存", 400, "preset_contains_credentials")
+            preset = await asyncio.to_thread(self.plugin.store.save_scene_preset, preset_id, fields)
+            return _ok("场景预设已保存", preset=preset)
+        except _PageInputError as exc:
+            return _input_error(exc)
+        except PlaygroundError as exc:
+            return _err(exc.message, exc.status, code=exc.code)
+        except KeyError:
+            return _err("场景预设不存在", 404, code="preset_not_found")
+        except OverflowError:
+            return _err("预设库已满（最多 100 条）", 409, code="preset_limit")
+        except Exception:
+            return _err("无法保存场景预设", 500, code="preset_write_failed")
+
+    async def delete_scene_preset(self):
+        try:
+            body = await _json_object(max_bytes=4096)
+            if body.keys() != {"id"}:
+                raise PlaygroundError("仅允许提供场景预设 ID")
+            await asyncio.to_thread(self.plugin.store.delete_scene_preset, scene_preset_id(body["id"]))
+            return _ok("场景预设已删除")
+        except _PageInputError as exc:
+            return _input_error(exc)
+        except PlaygroundError as exc:
+            return _err(exc.message, exc.status, code=exc.code)
+        except KeyError:
+            return _err("场景预设不存在", 404, code="preset_not_found")
+        except Exception:
+            return _err("无法删除场景预设", 500, code="preset_write_failed")
+
     # ------------------------------------------------------------------ 人设
     async def _host_persona_ids(self) -> set[str]:
         list_ids = getattr(self.plugin, "list_persona_ids", None)
@@ -1015,6 +1061,15 @@ class PageAPI:
             return _ok(tasks=items)
         except Exception:
             return _err("无法读取任务列表", 500)
+
+    async def task_detail(self):
+        try:
+            detail = await asyncio.to_thread(self.plugin.store.task_detail, request.args.get("task_id", ""))
+            return _ok(task=detail)
+        except (ValueError, FileNotFoundError, NotADirectoryError, RecursionError):
+            return _err("任务详情不存在", 404, code="task_not_found")
+        except Exception:
+            return _err("无法读取任务详情", 500, code="task_read_failed")
 
     async def task_image(self):
         try:
@@ -1354,10 +1409,13 @@ class PageAPI:
             else:
                 group = body["group"]
                 key, definition = _group_by_payload(group) if isinstance(group, str) else (None, None)
-                if definition is None or not any(
-                    item["key"] == field and item["type"] == "bool" and not item.get("secret")
-                    for item in definition["fields"]
-                ):
+                supported = (key == "baidu_config" and field in BAIDU_EXTENSION_SWITCHES) or (
+                    definition is not None and any(
+                        item["key"] == field and item["type"] == "bool" and not item.get("secret")
+                        for item in definition["fields"]
+                    )
+                )
+                if not supported:
                     raise _PageInputError("不支持该设置开关。", code="invalid_field")
                 before = raw.get(key, _MISSING)
                 if before is not _MISSING and before is not None and not isinstance(before, Mapping):

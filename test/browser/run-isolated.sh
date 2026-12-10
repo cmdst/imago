@@ -3,12 +3,17 @@
 # give Chromium and Quart a new writable workspace, HOME and loopback namespace.
 set -euo pipefail
 
-: "${ASTRBOT_PAGE_SDK:?Point to the isolated AstrBot v4.30.3 SDK}"
+: "${ASTRBOT_PAGE_SDK:?Point to the isolated AstrBot SDK}"
 : "${IMAGO_BROWSER_PYTHON:?Point to the isolated development virtualenv Python}"
 
 repo=$(git rev-parse --show-toplevel)
 sdk=$(realpath -e -- "$ASTRBOT_PAGE_SDK")
-frame=$(realpath -e -- "${ASTRBOT_PLUGIN_VIEW_FRAME:-$(dirname "$sdk")/../../dashboard/src/components/plugins/PluginViewFrame.vue}")
+dashboard=$(dirname "$sdk")/../../dashboard/src
+frame_default=$dashboard/components/plugins/PluginViewFrame.vue
+if [[ ! -f $frame_default ]]; then
+  frame_default=$dashboard/views/PluginViewPage.vue
+fi
+frame=$(realpath -e -- "${ASTRBOT_PLUGIN_VIEW_FRAME:-$frame_default}")
 # Keep the virtualenv's executable path (do not realpath its Python symlink).
 python="$IMAGO_BROWSER_PYTHON"
 playwright=${IMAGO_BROWSER_PLAYWRIGHT:-/opt/pw-mcp/node_modules/playwright-core}

@@ -106,12 +106,26 @@
               <div class="row" style="justify-content:space-between">
                 <label class="field-label" for="pg-prompt">画面需求 / 原始提示词</label>
                 <div class="row" style="gap:5px">
-                  <button type="button" class="btn btn-sm btn-ghost pg-preset" data-text="黄昏云端之上的玻璃花房，点亮温暖提灯，远方弯月高悬，电影级光影">预设：云端花房</button>
-                  <button type="button" class="btn btn-sm btn-ghost pg-preset" data-text="在秋日银杏公园长椅旁微笑回眸，夕阳洒在头发与针织开衫上，柔和景深">预设：秋日人像</button>
+                  <button type="button" class="btn btn-sm btn-ghost pg-preset" data-text="黄昏云端之上的玻璃花房，点亮温暖提灯，远方弯月高悬，电影级光影">示例：云端花房</button>
+                  <button type="button" class="btn btn-sm btn-ghost pg-preset" data-text="在秋日银杏公园长椅旁微笑回眸，夕阳洒在头发与针织开衫上，柔和景深">示例：秋日人像</button>
                 </div>
               </div>
               <textarea id="pg-prompt" class="textarea" rows="3" placeholder="输入想生成的画面描述…"></textarea>
             </div>
+
+            <section class="field pg-library" aria-labelledby="pg-presets-title">
+              <h3 class="field-label" id="pg-presets-title">场景预设库</h3>
+              <div id="pg-preset-select"></div>
+              <div class="row">
+                <button type="button" class="btn btn-sm btn-accent-soft" id="pg-preset-save" disabled>保存当前场景</button>
+                <button type="button" class="btn btn-sm" id="pg-preset-load" disabled>载入</button>
+                <button type="button" class="btn btn-sm" id="pg-preset-edit" disabled>编辑</button>
+                <button type="button" class="btn btn-sm btn-danger" id="pg-preset-delete" disabled>删除</button>
+                <button type="button" class="btn btn-sm" id="pg-preset-retry" hidden>重新读取</button>
+              </div>
+              <p class="hint" id="pg-preset-status" role="status">正在读取场景预设…</p>
+            </section>
+            <p class="hint pg-restore-notice" id="pg-restore-notice" role="status" hidden></p>
 
             <div class="grid-2">
               <div class="field">
@@ -132,6 +146,7 @@
                 <button type="button" class="seg-btn" data-ratio="4:3">4:3</button>
                 <button type="button" class="seg-btn" data-ratio="16:9">16:9</button>
                 <button type="button" class="seg-btn" data-ratio="9:16">9:16</button>
+                <button type="button" class="seg-btn" id="pg-ratio-extra" data-ratio="" hidden>跟随节点</button>
               </div>
             </div>
 
@@ -147,9 +162,9 @@
               </div>
             </div>
 
-            <!-- I2I Upload Block -->
+            <!-- External references for I2I and persona modes -->
             <div id="pg-i2i-block" class="stack" style="display:none;gap:10px">
-              <span class="field-label">输入参考图（图生图 / 风格参考）</span>
+              <span class="field-label" id="pg-reference-label">外部参考图</span>
               <label class="dropzone" id="pg-dropzone" tabindex="0">
                 <input type="file" id="pg-file-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
                 <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--accent-2)"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
@@ -460,6 +475,8 @@
     <div id="modal-input-wrap" style="display:none;margin-bottom:14px">
       <input type="text" id="modal-input" class="input" placeholder="">
     </div>
+    <div id="modal-content" class="stack" hidden></div>
+    <p id="modal-error" class="task-err" role="alert" hidden></p>
     <div class="row" style="justify-content:flex-end">
       <button type="button" class="btn" id="modal-cancel">取消</button>
       <button type="button" class="btn btn-primary" id="modal-confirm">确认</button>

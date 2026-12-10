@@ -716,6 +716,177 @@ async function playgroundFlow(ui) {
   verify((await ui.observations()).generationRequests === 1, 'generate-writes-one-history-item');
 }
 
+async function studioV155(ui, width, touch) {
+  const {el} = ui;
+  const activate = locator => touch ? locator.tap() : locator.click();
+  const room = label => check(label, async () => verify(await el('html').evaluate((root, cssWidth) => {
+    const dialog = document.querySelector('#modal-backdrop.open .modal-box');
+    const box = dialog?.getBoundingClientRect();
+    return innerWidth === cssWidth && document.documentElement.scrollWidth <= innerWidth &&
+      (!dialog || (box.left >= 0 && box.right <= innerWidth && box.bottom <= innerHeight && dialog.scrollWidth <= dialog.clientWidth));
+  }, width), label));
+  const choose = async (selector, option) => {
+    await activate(el(`${selector} .cselect-trigger`));
+    await activate(el(`${selector} .cselect-opt`).getByText(option, {exact: true}));
+  };
+  if (touch) await activate(el('#theme-toggle'));
+  await room('v155-initial-layout');
+
+  const row = await openProviders(ui, 'fixture-http', touch);
+  await activate(row.locator('details summary'));
+  for (const [field, value, message] of [
+    ['reference_image_limit', '-1', '参考图上限必须'], ['reference_image_limit', '1.5', '参考图上限必须'],
+    ['timeout', '9', '单次超时必须'], ['timeout', '', '单次超时必须'], ['timeout', '1e2', '单次超时必须'],
+  ]) {
+    const input = providerField(row, field);
+    await input.fill(value);
+    await activate(providerSave(ui));
+    await notice(ui, message);
+    verify(await input.inputValue() === value && await input.getAttribute('aria-invalid') === 'true', `v155-${field}-keeps-invalid`);
+    verify(await input.evaluate(element => element === document.activeElement), `v155-${field}-focuses-invalid`);
+    verify(await ui.count('POST', 'providers/save', 0) === 0, 'v155-invalid-parameters-never-save');
+    await input.fill(field === 'timeout' ? '10' : '0');
+  }
+  await providerField(row, 'default_size').fill('custom-vendor-size');
+  await room('v155-provider-layout');
+  await activate(providerSave(ui));
+  await ui.waitCount('POST', 'providers/save');
+  await saveButtonSettled(ui);
+  await ui.page.reload({waitUntil: 'domcontentloaded'});
+  const saved = await openProviders(ui, 'fixture-http', touch);
+  await activate(saved.locator('details summary'));
+  await equalInput(providerField(saved, 'default_size'), 'custom-vendor-size', 'v155-provider-custom-size-persists');
+  await equalInput(providerField(saved, 'reference_image_limit'), '0', 'v155-provider-zero-reference-cap');
+  await equalInput(providerField(saved, 'timeout'), '10', 'v155-provider-minimum-timeout');
+  await providerField(saved, 'default_size').fill('');
+  await activate(providerSave(ui));
+  await saveButtonSettled(ui);
+  await expand(saved);
+  if (!await providerField(saved, 'default_size').isVisible()) await activate(saved.locator('details summary'));
+  await equalInput(providerField(saved, 'default_size'), '', 'v155-provider-blank-size-persists');
+
+  await openTab(ui, 'settings', touch);
+  await activate(el('[data-sub=baidu]'));
+  for (const [i, field] of ['enable_color_enhance', 'enable_contrast_enhance', 'enable_dehaze'].entries()) {
+    const input = setting(ui, 'bool', `baidu_config.${field}`);
+    verify(!await input.isChecked(), 'v155-baidu-switch-default-off');
+    if(touch) await activate(input.locator('..')); else await flipSwitch(input);
+    await ui.waitCount('POST', 'providers/toggle', 200, i + 1);
+    await input.and(el('[aria-busy="false"]')).waitFor({state:'attached'});
+    verify(await input.isChecked(), 'v155-baidu-switch-enabled');
+  }
+  verify(await providerSave(ui).isDisabled() && await ui.count('POST', 'settings/save', 0) === 0, 'v155-baidu-is-immediate-toggle');
+  await room('v155-baidu-layout');
+
+  await openTab(ui, 'playground', touch);
+  await ui.waitCount('GET', 'playground/presets');
+  await activate(el('[data-mode="persona"]'));
+  await el('[data-main-p="persona-a"]').waitFor();
+  await el('#pg-prompt').fill('fixture portrait');
+  await activate(el('#pg-preset-save'));
+  await el('#modal-input').fill('');
+  await activate(el('#modal-confirm'));
+  await has(el('#modal-error'), '请填写名称');
+  verify(await ui.count('POST', 'playground/presets/save', 0) === 0, 'v155-preset-name-validation');
+  await el('#modal-input').fill('合照现场');
+  await el('#preset-ratio').fill('5:4');
+  await choose('#preset-main', 'persona-a');
+  await activate(el('[data-preset-companion="persona-b"]'));
+  await choose('#preset-style', 'realistic（真人实拍）');
+  await room('v155-editor-layout');
+  await activate(el('#modal-confirm'));
+  await ui.waitCount('POST', 'playground/presets/save');
+  await el('#modal-backdrop').waitFor({state: 'hidden'});
+  await activate(el('#pg-preset-load'));
+  verify(await el('[data-main-p="persona-a"]').getAttribute('aria-pressed') === 'true' &&
+    await el('[data-comp-p="persona-b"]').getAttribute('aria-pressed') === 'true', 'v155-preset-carried-roles');
+  await has(el('#pg-ratio-extra'), '5:4');
+  await has(el('#pg-style-select .cselect-trigger'), '真人实拍');
+  await activate(el('#pg-preset-edit'));
+  await el('#modal-input').fill('合照修订');
+  await el('#preset-prompt').fill('fixture portrait <safe-text>');
+  await activate(el('#modal-confirm'));
+  await ui.waitCount('POST', 'playground/presets/save', 200, 2);
+  await el('#modal-backdrop').waitFor({state: 'hidden'});
+  await ui.page.reload({waitUntil: 'domcontentloaded'});
+  if(touch) await activate(el('#theme-toggle'));
+  await el('#pg-preset-select .cselect-trigger:not([disabled])').waitFor();
+  await choose('#pg-preset-select', '合照修订');
+  await activate(el('#pg-preset-load'));
+  await equalInput(el('#pg-prompt'), 'fixture portrait <safe-text>', 'v155-preset-edit-persists');
+  await activate(el('#pg-preset-delete'));
+  await activate(el('#modal-cancel'));
+  verify(await ui.count('POST', 'playground/presets/delete', 0) === 0, 'v155-preset-delete-cancel');
+  await activate(el('#pg-preset-delete'));
+  await activate(el('#modal-confirm'));
+  await ui.waitCount('POST', 'playground/presets/delete');
+  await has(el('#pg-preset-status'), '还没有预设');
+  await equalInput(el('#pg-prompt'), 'fixture portrait <safe-text>', 'v155-delete-keeps-playground-draft');
+
+  await el('#pg-dropzone').evaluate(zone => {
+    const canvas = document.createElement('canvas'); canvas.width=128; canvas.height=64;
+    const data = canvas.toDataURL().split(',')[1];
+    const file=new File([Uint8Array.from(atob(data), byte => byte.charCodeAt(0))], 'fixture-external.png', {type:'image/png'});
+    const transfer=new DataTransfer(); transfer.items.add(file);
+    zone.dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:transfer}));
+  });
+  await has(el('#pg-i2i-thumbs'), 'fixture-external.png');
+  if(await el('#pg-use-opt').isChecked()) await flipSwitch(el('#pg-use-opt'));
+  await activate(el('#pg-dry-run'));
+  await ui.waitCount('POST', 'playground/preview-prompt');
+  const relation=el('#pg-prompt-layers [data-layer="reference_relation"]');
+  await has(relation, '参考图声明');
+  verify(Boolean((await relation.locator('span').last().textContent()).trim()), 'v155-relation-text-visible');
+  await has(el('#pg-payload-stats'), '附带参考图');
+  await activate(el('#pg-run-btn'));
+  try { await ui.waitCount('POST', 'playground/generate'); }
+  catch (error) {
+    if(process.env.IMAGO_BROWSER_DEBUG) console.error('v155 generate:', await el('#pg-stage-meta').textContent());
+    throw error;
+  }
+  await loadedImage(el('#pg-result-img'), 480);
+  await has(el('#pg-payload-stats'), '附带参考图');
+  await openTab(ui, 'tasks', touch);
+
+  const failed=el('.task-card').filter({hasText:'fixture_failed'});
+  await has(failed, '引用 2 张');
+  await activate(failed.locator('[data-task-detail]'));
+  await ui.waitCount('GET', 'tasks/detail');
+  await has(el('#modal-content'), 'fixture failure reason');
+  await activate(el('#modal-confirm'));
+  await equalInput(el('#pg-prompt'), 'fixture legacy prompt', 'v155-legacy-replays-known-prompt');
+  await has(el('#pg-restore-notice'), '按需补图');
+  verify(await ui.count('POST', 'playground/generate', 0) === 1, 'v155-legacy-no-automatic-generation');
+
+  await openTab(ui, 'tasks', touch);
+  const generated=el('.task-card').filter({has:el('[data-task-state="succeeded"]')});
+  await activate(generated.locator('[data-task-detail]'));
+  await ui.waitCount('GET', 'tasks/detail', 200, 2);
+  await has(el('#task-outbound-prompt'), 'fixture portrait <safe-text>');
+  await activate(el('#task-copy-prompt'));
+  await notice(ui, /已复制最终出站提示词|请手动复制/);
+  verify(await el('#task-outbound-prompt').evaluate(text => window.getSelection()?.toString() === text.textContent), 'v155-selects-entire-outbound-prompt');
+  const external=el('[data-task-reference]').filter({hasText:'外部参考'}).first();
+  await loadedImage(external.locator('img'), 128);
+  await el('[data-task-reference]').filter({hasText:'角色素材'}).first().waitFor();
+  await room('v155-detail-layout');
+  await activate(external);
+  await loadedImage(el('#lightbox-image'), 128);
+  await activate(el('#lightbox-close'));
+  verify(await external.evaluate(button => button === document.activeElement), 'v155-lightbox-returns-focus-to-thumbnail');
+  await activate(el('#modal-confirm'));
+  await equalInput(el('#pg-prompt'), 'fixture portrait <safe-text>', 'v155-replay-uses-raw-input');
+  await has(el('#pg-restore-notice'), '低分辨率外部参考缩略图');
+  await has(el('#pg-restore-notice'), '角色缩略图仅供查看');
+  verify(await el('#pg-i2i-thumbs img').count() === 1 &&
+    await el('[data-main-p="persona-a"]').getAttribute('aria-pressed') === 'true', 'v155-restore-only-external-thumb-and-original-roles');
+  verify(await ui.count('POST', 'playground/generate', 0) === 1, 'v155-replay-no-automatic-generation');
+  await activate(el('#pg-dry-run'));
+  await ui.waitCount('POST', 'playground/preview-prompt', 200, 2);
+  await has(el('#pg-payload-stats'), '附带参考图');
+  await room('v155-replay-layout');
+}
+
 const desktop = {viewport: {width: 1280, height: 900}};
 const android = width => ({
   viewport: {width, height: 873}, deviceScaleFactor: 2.75, isMobile: true, hasTouch: true,
@@ -753,6 +924,8 @@ const cases = {
   'settings-save-and-switch': ['settings', desktop, settingsSave],
   'settings-switch-rollback': ['settings-fail', desktop, settingsRollback],
   'playground-dry-run-and-history': ['normal', desktop, playgroundFlow],
+  'studio-v155-desktop': ['v155', desktop, ui => studioV155(ui, 1280, false)],
+  'studio-v155-touch-375': ['v155', android(375), ui => studioV155(ui, 375, true)],
   'persona-race': () => personaRace({fixture, check, verify}),
 };
 

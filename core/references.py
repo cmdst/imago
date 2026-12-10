@@ -337,7 +337,7 @@ _STRUCTURED_INVALID = frozenset({
 })
 # finish_reason / block_reason 的字段语义：只有这些取值才是有意义的业务证据。
 _SAFETY_REASONS = frozenset({
-    "safety", "image_safety", "prohibited_content", "blocklist", "spii",
+    "safety", "image_safety", "prohibited_content", "blocklist", "spii", "content_filter",
 })
 _TEXT_REASON_VALUES = frozenset({"blocklist", "prompt_blocked", "text_rejected"})
 _TEXT_ONLY = re.compile(

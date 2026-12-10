@@ -120,21 +120,22 @@ class QuotaConfig:
 
 @dataclass(frozen=True, slots=True)
 class BaiduConfig:
-    """v1.4.3 百度共享配置（``baidu_config`` 组，唯一凭据/通用设置来源）。
+    """百度共享配置（``baidu_config`` 组，唯一凭据/通用设置来源）。
 
-    增强与放大**共用**一整对凭据、一个总容量、一个超时和一个代理开关，但各自保留
-    Boolean 开关，默认双关、不默认启费。运行时把本对象派生成
-    :class:`EnhanceConfig` / :class:`UpscaleConfig` 两个只读视图，端点硬限仍由各自
-    视图固定，不因共享而放宽。
+    四项增强与放大共用凭据、容量、超时和代理配置，各项默认关闭，端点硬限不因共享而放宽。
+    运行时派生为 :class:`EnhanceConfig` / :class:`UpscaleConfig` 两个只读视图。
 
     Attributes:
         api_key: 百度「图像增强与特效」应用的 API Key；明文存插件配置。
         secret_key: 同一应用的 Secret Key；必须成对使用。
         enable_enhance: 清晰度增强开关（按次计费，默认关闭）。
         enable_upscale: 无损放大开关（按次计费，默认关闭）。
-        timeout_seconds: 两端点共用的单张超时（5..60 秒）。
-        enable_proxy: 两端点是否都走插件顶层出站代理。
-        max_image_mb: 两端点共用的 **base64** 容量（1..10 MB）；增强有效
+        enable_color_enhance: 色彩增强开关（按次计费，默认关闭）。
+        enable_contrast_enhance: 对比度增强开关（按次计费，默认关闭）。
+        enable_dehaze: 去雾开关（按次计费，默认关闭）。
+        timeout_seconds: 各端点使用的单张超时（5..60 秒）。
+        enable_proxy: 百度请求是否走插件顶层出站代理。
+        max_image_mb: 各端点共用的 **base64** 容量（1..10 MB）；增强有效
             ``min(共享,10)``，放大有效 ``min(共享,4)``。
     """
 
@@ -145,6 +146,9 @@ class BaiduConfig:
     timeout_seconds: int = 20
     enable_proxy: bool = False
     max_image_mb: int = 10
+    enable_color_enhance: bool = False
+    enable_contrast_enhance: bool = False
+    enable_dehaze: bool = False
 
     @property
     def configured(self) -> bool:
@@ -162,7 +166,7 @@ class BaiduConfig:
         return min(int(self.max_image_mb), 4)
 
     def enhance_view(self) -> "EnhanceConfig":
-        """派生增强端点视图；硬限固定，不读取旧 ``enhance_config``。"""
+        """派生增强链视图；硬限固定，不读取旧 ``enhance_config``。"""
         return EnhanceConfig(
             enabled=self.enable_enhance,
             api_key=self.api_key,
@@ -172,6 +176,9 @@ class BaiduConfig:
             max_aspect=ENHANCE_MAX_ASPECT,
             timeout_seconds=self.timeout_seconds,
             enable_proxy=self.enable_proxy,
+            enable_color_enhance=self.enable_color_enhance,
+            enable_contrast_enhance=self.enable_contrast_enhance,
+            enable_dehaze=self.enable_dehaze,
         )
 
     def upscale_view(self) -> "UpscaleConfig":
@@ -189,11 +196,10 @@ class BaiduConfig:
 
 @dataclass(frozen=True, slots=True)
 class EnhanceConfig:
-    """百度「图像清晰度增强」的运行时视图（由 :class:`BaiduConfig` 派生）。
+    """百度增强链的运行时视图（由 :class:`BaiduConfig` 派生）。
 
     v1.4.3 起不再有独立 ``enhance_config`` 组：凭据、超时、代理与容量来自共享
-    ``baidu_config``；本类只保留客户端需要的字段。``enabled`` 默认 **False**，
-    关闭时 ``core.enhance_client.BaiduEnhancer`` 在所有路径立即返回原图。
+    ``baidu_config``。``enabled`` 仅指清晰度增强（含内置去噪），其他三项独立开关。
 
     Attributes:
         enabled: 本端点开关（按次计费，默认关闭）。
@@ -214,11 +220,18 @@ class EnhanceConfig:
     max_aspect: float = ENHANCE_MAX_ASPECT
     timeout_seconds: int = 20
     enable_proxy: bool = False
+    enable_color_enhance: bool = False
+    enable_contrast_enhance: bool = False
+    enable_dehaze: bool = False
+
+    @property
+    def any_enabled(self) -> bool:
+        return self.enabled or self.enable_color_enhance or self.enable_contrast_enhance or self.enable_dehaze
 
     @property
     def configured(self) -> bool:
-        """开关打开**且**两把 key 都在：只有这时才允许发起任何百度请求。"""
-        return self.enabled and bool(self.api_key) and bool(self.secret_key)
+        """至少打开一项且凭据成对时才允许发起请求。"""
+        return self.any_enabled and bool(self.api_key) and bool(self.secret_key)
 
     @property
     def max_raw_bytes(self) -> int:
@@ -387,7 +400,7 @@ class RuntimeConfig:
     # switch because such a string is also a valid AstrBot provider id
     # (``cpa_Gemini/web-gemini-image``); see ``core/config.py``.
     template_override: bool = False
-    # 百度共享配置（v1.4.3）：唯一凭据/超时/代理/容量来源。默认双关、零费用。
+    # 百度共享配置：唯一凭据/超时/代理/容量来源。各项默认关闭。
     baidu: BaiduConfig = field(default_factory=BaiduConfig)
     # 以下两个是 ``baidu`` 的只读派生视图，保留客户端现有接口；不要从旧配置组
     # （``enhance_config`` / ``upscale_config``）回填。

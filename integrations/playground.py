@@ -41,6 +41,41 @@ def _text(value, max_chars: int) -> str:
     return value.strip()
 
 
+def scene_preset_fields(body, *, max_companions: int) -> tuple[str, dict]:
+    keys = {"id", "name", "prompt", "mode", "ratio", "style_override", "main_persona_id", "companion_ids"}
+    if body.keys() - keys:
+        raise PlaygroundError("未知的场景预设字段")
+    preset_id = scene_preset_id(body["id"]) if "id" in body else ""
+    name = _text(body.get("name", ""), 80)
+    prompt = _text(body.get("prompt", ""), 16000)
+    mode = body.get("mode", "")
+    if not name or not prompt or mode not in ("t2i", "i2i", "persona"):
+        raise PlaygroundError("请填写预设名称、提示词和有效的模式")
+    ratio = _text(body.get("ratio", ""), 5)
+    if ratio and not _RATIO.fullmatch(ratio):
+        raise PlaygroundError("图片比例必须如 1:1 或 16:9")
+    style = _text(body.get("style_override", ""), 64)
+    style = "" if style == "__follow__" else STYLE_OPTIONS.get(style, style)
+    if style and style not in STYLES:
+        raise PlaygroundError("未知的风格基准")
+    main = _text(body.get("main_persona_id", ""), 256)
+    companions = body.get("companion_ids", [])
+    if not isinstance(companions, list) or len(companions) > max_companions:
+        raise PlaygroundError("客串角色数量超过配置上限")
+    companions = [_text(item, 256) for item in companions]
+    selected = ([main] if main else []) + companions
+    if not all(companions) or len(set(selected)) != len(selected) or (selected and mode != "persona"):
+        raise PlaygroundError("角色不得重复，且仅人设模式可保存角色")
+    return preset_id, {"name": name, "prompt": prompt, "mode": mode, "ratio": ratio,
+                       "style_override": style, "main_persona_id": main, "companion_ids": companions}
+
+
+def scene_preset_id(value) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value):
+        raise PlaygroundError("无效的场景预设 ID")
+    return value
+
+
 def _flag(body, key: str) -> bool:
     value = body.get(key, False)
     if not isinstance(value, bool):
@@ -142,6 +177,7 @@ class PlaygroundService:
             playground_node_id="" if node_id == "auto" else node_id,
             playground_mode=mode, playground_style=style, playground_optimizer=use_optimizer,
             playground_baidu=use_baidu, playground_dry_run=dry_run,
+            playground_main=main, playground_companions=companions, playground_node_requested=node_id,
         )
         return task, main, companions
 
@@ -177,13 +213,23 @@ class PlaygroundService:
         return result
 
     @staticmethod
-    def _prompt_result(task, final_prompt, secrets, *, api_type: str):
+    def _prompt_result(task, final_prompt, secrets, *, api_type: str, relation: str = ""):
         return {
             "final_prompt": redact_snapshot_text(final_prompt, secrets),
             "layers": [
-                {"tag": tag, "text": redact_snapshot_text(text, secrets)}
-                for tag, text in playground_prompt_layers(task, final_prompt, api_type=api_type)
+                {"tag": tag, "text": redact_snapshot_text(text, secrets),
+                 **({"kind": "reference_relation"} if tag == "参考图声明" else {})}
+                for tag, text in playground_prompt_layers(task, final_prompt, api_type=api_type, relation=relation)
             ],
+        }
+
+    @staticmethod
+    def _reference_stats(plan, cfg):
+        return {
+            "count": len(plan.request.references),
+            "raw_kb": round(plan.raw_reference_bytes / 1024, 2),
+            "estimated_kb": round(sum(len(image.data) for image in plan.request.references) / 1024, 2),
+            "compress_enabled": cfg.reference_compress.enable,
         }
 
     async def preview_prompt(self, body):
@@ -203,13 +249,8 @@ class PlaygroundService:
                 return {
                     "success": True, "ok": True,
                     **self._prompt_result(task, plan.request.prompt, secrets,
-                                          api_type=getattr(provider, "api_type", "")),
-                    "reference_stats": {
-                        "count": len(plan.request.references),
-                        "raw_kb": round(plan.raw_reference_bytes / 1024, 2),
-                        "estimated_kb": round(sum(len(image.data) for image in plan.request.references) / 1024, 2),
-                        "compress_enabled": cfg.reference_compress.enable,
-                    },
+                                          api_type=getattr(provider, "api_type", ""), relation=plan.relation),
+                    "reference_stats": self._reference_stats(plan, cfg),
                 }
         except TimeoutError:
             raise PlaygroundError("提示词预览超时", 504, "playground_timeout") from None
@@ -240,11 +281,12 @@ class PlaygroundService:
                 current.runtime["playground_input_error"] = ("无法读取所选角色的素材或摘要", 409, "persona_data_unavailable")
                 raise
 
-        def capture(prompt, provider, model, secrets):
+        def capture(prompt, provider, model, secrets, plan):
             secrets.update(task.runtime["playground_secrets"])
             task.runtime["playground_prompt_result"] = self._prompt_result(
-                task, prompt, secrets, api_type=provider.api_type,
+                task, prompt, secrets, api_type=provider.api_type, relation=plan.relation,
             )
+            task.runtime["playground_reference_stats"] = self._reference_stats(plan, cfg)
             task.runtime["playground_node"] = redact_snapshot_text(provider.id, secrets, identifier=True)
             task.runtime["playground_model"] = redact_snapshot_text(str(model), secrets, identifier=True)
 
@@ -276,5 +318,6 @@ class PlaygroundService:
             "node_id": task.runtime["playground_node"], "model": task.runtime["playground_model"],
             "elapsed_ms": task.runtime["playground_elapsed_ms"],
             "image": {"mime_type": mime, "data_url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"},
+            "reference_stats": task.runtime["playground_reference_stats"],
             **task.runtime["playground_prompt_result"],
         }

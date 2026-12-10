@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -13,10 +14,12 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from threading import RLock
 
 from ..core.errors import DuplicateImage, SummaryError
+from ..core.images import MAX_DASHBOARD_IMAGE_PIXELS
 from ..core.models import TaskState
 from ..core.security import redact_debug, safe_component, safe_label
 
@@ -26,6 +29,10 @@ MAX_SUMMARY_CHARS = 1200
 _LOCAL_UNSAFE_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f-\x9f]')
 _OUTPUT_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}")
 _OUTPUT_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+_THUMB_DIR = ".reference_thumbnails"
+_THUMB_HASH = re.compile(r"[0-9a-f]{64}")
+_THUMB_LIMIT = 20
+_THUMB_BYTES = 128 * 1024
 _DELIVERED_STATES = (TaskState.SUCCEEDED.value, TaskState.PARTIAL_SUCCESS.value)
 
 
@@ -234,6 +241,7 @@ class PersonaStore:
         self.root = root
         self.summaries = root / "summaries.json"
         self.settings = root / "settings.json"
+        self.scene_presets = root / "scene_presets.json"
         self.references = root / "persona_references"
         self.local_personas = root / "local_personas"
         self.task_cache = root / "task_cache"
@@ -245,6 +253,47 @@ class PersonaStore:
         if not _directory_exists(self.root):
             self.root.mkdir(parents=True, exist_ok=True)
         _directory_exists(self.root)
+
+    def _load_scene_presets(self) -> dict:
+        try:
+            with _open_dir(self.root) as fd:
+                raw = _read_regular_at(fd, self.scene_presets.name, 8 * 1024 * 1024)
+        except FileNotFoundError:
+            # Missing library starts empty; do not treat a nonregular file as absence.
+            if self.scene_presets.exists() or self.scene_presets.is_symlink():
+                raise ValueError("无效的场景预设库文件") from None
+            return {}
+        presets = json.loads(raw)
+        if not isinstance(presets, dict) or any(not isinstance(row, dict) for row in presets.values()):
+            raise ValueError("无效的场景预设库")
+        return presets
+
+    def list_scene_presets(self) -> list[dict]:
+        with self._write_lock:
+            return list(reversed(self._load_scene_presets().values()))
+
+    def save_scene_preset(self, preset_id: str, fields: dict) -> dict:
+        with self._write_lock:
+            presets = self._load_scene_presets()
+            if preset_id:
+                if preset_id not in presets:
+                    raise KeyError(preset_id)
+                presets.pop(preset_id)
+            else:
+                if len(presets) >= 100:
+                    raise OverflowError("预设库已满")
+                preset_id = secrets.token_hex(16)
+            item = {"id": preset_id, **fields}
+            presets[preset_id] = item
+            self._make_root()
+            _atomic_json(self.scene_presets, presets)
+            return item
+
+    def delete_scene_preset(self, preset_id: str) -> None:
+        with self._write_lock:
+            presets = self._load_scene_presets()
+            presets.pop(preset_id)
+            _atomic_json(self.scene_presets, presets)
 
     @staticmethod
     def _local_name(name: str) -> str:
@@ -500,6 +549,125 @@ class PersonaStore:
             with _open_dir(task_id, cache_fd) as task_fd, _open_dir("outputs", task_fd) as output_fd:
                 return _read_regular_at(output_fd, filename, max_bytes)
 
+    @staticmethod
+    def _encode_reference_thumbnail(data: bytes) -> bytes:
+        from PIL import Image, ImageOps
+
+        with Image.open(BytesIO(data), formats=["PNG", "JPEG", "WEBP", "GIF", "BMP", "AVIF"]) as source:
+            if source.width * source.height > MAX_DASHBOARD_IMAGE_PIXELS:
+                raise OverflowError("reference preview is too large")
+            image = ImageOps.exif_transpose(source)
+            image.thumbnail((280, 280), Image.Resampling.LANCZOS)
+            # Create a fresh RGB raster rather than carrying any EXIF, ICC or comment metadata.
+            canvas = Image.new("RGB", image.size, "white")
+            rgba = image.convert("RGBA")
+            canvas.paste(rgba, mask=rgba.getchannel("A"))
+            buffer = BytesIO()
+            canvas.save(buffer, format="JPEG", quality=58)
+            result = buffer.getvalue()
+            if len(result) > _THUMB_BYTES:
+                raise OverflowError("reference preview is too large")
+            return result
+
+    @staticmethod
+    def _thumbnail_records(manifest):
+        records = manifest.get("reference_thumbnails")
+        if isinstance(records, list):
+            for item in records[:_THUMB_LIMIT]:
+                if not isinstance(item, dict):
+                    continue
+                digest, source = item.get("sha256"), item.get("source")
+                if isinstance(digest, str) and _THUMB_HASH.fullmatch(digest) and source in ("external", "persona"):
+                    yield digest, source
+
+    def task_diagnostics(self, task, fields: dict) -> None:
+        runtime = task.runtime
+        references, explicit_count = runtime.get("outbound_references", ((), 0))
+        code, message = "", ""
+        if task.state.value not in _DELIVERED_STATES:
+            generic = {
+                "timed_out": "任务超过总时间预算。", "cancelled": "任务已取消。",
+                "delivery_failed": "绘图结果无法投递。", "no_output": "未获得可用成品图。",
+                "failed": "绘图任务未完成，请检查节点设置和任务阶段。",
+            }
+            if task.state.value in generic:
+                code, message = (runtime.get("attempt_failure") if task.state in (TaskState.FAILED, TaskState.NO_OUTPUT)
+                                 and not runtime.get("succeeded") else None) or (task.state.value, generic[task.state.value])
+        playground = task.kind == "playground"
+        replay = {
+            "mode": runtime.get("playground_mode") if playground else "i2i" if references else "t2i",
+            "prompt": runtime.get("outbound_original", ""),
+            "ratio": task.request.aspect_ratio,
+            "style_override": runtime.get("playground_style", "") or "" if playground else "",
+            "main_persona_id": runtime.get("playground_main", "") if playground else "",
+            "companion_ids": list(runtime.get("playground_companions", ())) if playground else [],
+            "node_id": runtime.get("playground_node_requested", "") if playground else "",
+            "use_optimizer": bool(runtime.get("playground_optimizer")),
+            "use_baidu": bool(runtime.get("playground_baidu")),
+            "partial": not playground,
+        }
+        # Keep the validated panel replay identifiers only after the snapshot cleaner
+        # (short legitimate ids and custom style text are allowed, credentials are not).
+        secret_values = runtime.get("diagnostic_secrets", ())
+        from ..core.prompt_snapshot import redact_snapshot_text
+        for field in ("style_override", "main_persona_id", "node_id"):
+            replay[field] = redact_snapshot_text(str(replay[field] or ""), secret_values, identifier=True)
+        replay["companion_ids"] = [redact_snapshot_text(item, secret_values, identifier=True) for item in replay["companion_ids"]]
+        with self._write_lock:
+            items = []
+            if references:
+                self.task_dir(task.id).mkdir(parents=True, exist_ok=True)
+                directory = self.task_cache / _THUMB_DIR
+                if not _directory_exists(directory):
+                    directory.mkdir(mode=0o700)
+                with _open_dir(directory) as fd:
+                    for index, reference in enumerate(references[:_THUMB_LIMIT]):
+                        digest = hashlib.sha256(reference.data).hexdigest()
+                        name = digest + ".jpg"
+                        try:
+                            _read_regular_at(fd, name, _THUMB_BYTES)
+                        except FileNotFoundError:
+                            try:
+                                data = self._encode_reference_thumbnail(reference.data)
+                                _atomic_bytes(directory / name, data)
+                            except (ImportError, OSError, OverflowError, ValueError, SyntaxError, EOFError):
+                                continue
+                        except (OSError, OverflowError):
+                            continue
+                        items.append({"sha256": digest, "source": "external" if index < explicit_count else "persona"})
+            self.update_task_manifest(task.id, **fields, error_code=code, error_message=message,
+                                      outbound_prompt=runtime.get("outbound_prompt", ""),
+                                      reference_count=len(references), reference_thumbnails=items, replay=replay)
+
+    def task_detail(self, task_id: str) -> dict:
+        task_id = self._task_id(task_id)
+        with self._write_lock, _open_dir(self.root) as root_fd, _open_dir(self.task_cache.name, root_fd) as cache_fd:
+            with _open_dir(task_id, cache_fd) as task_fd:
+                manifest = self._read_task_manifest(task_fd, task_id)
+            items = []
+            try:
+                with _open_dir(_THUMB_DIR, cache_fd) as fd:
+                    for digest, source in self._thumbnail_records(manifest):
+                        try:
+                            data = _read_regular_at(fd, digest + ".jpg", _THUMB_BYTES)
+                        except (OSError, OverflowError):
+                            continue
+                        if data.startswith(b"\xff\xd8\xff"):
+                            items.append({"sha256": digest, "source": source, "mime_type": "image/jpeg",
+                                          "data_url": "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")})
+            except OSError:
+                pass
+        replay = manifest.get("replay")
+        if not isinstance(replay, dict):
+            mode = manifest.get("playground_mode")
+            replay = {"mode": mode if mode in ("t2i", "i2i", "persona") else "t2i",
+                      "prompt": str(manifest.get("final_prompt") or "")[:16000], "partial": True}
+        return {"task_id": task_id, "error_code": _manifest_label(manifest.get("error_code")),
+                "error_message": str(manifest.get("error_message") or "")[:512],
+                "outbound_prompt": str(manifest.get("outbound_prompt", manifest.get("final_prompt", "")) or "")[:64000],
+                "reference_count": _manifest_int(manifest.get("reference_count")),
+                "reference_thumbnails": items, "replay": replay}
+
     def list_tasks(self, limit: int = 30) -> list[dict]:
         """Project recent manifests; only confirmed delivered files contribute output fields."""
         try:
@@ -540,6 +708,8 @@ class PersonaStore:
                         "stage": _manifest_label(manifest.get("stage")),
                         "created_at": _manifest_int(manifest.get("created_at")),
                         "updated_at": _manifest_int(manifest.get("updated_at")),
+                        "error_code": _manifest_label(manifest.get("error_code")),
+                        "reference_count": _manifest_int(manifest.get("reference_count")),
                         "input_count": _manifest_int(manifest.get("input_count")),
                         "output_count": len(outputs),
                         "output_bytes": sum(size for _, size in outputs),
@@ -560,21 +730,52 @@ class PersonaStore:
         items.sort(key=lambda item: (item["updated_at"], item["task_id"]), reverse=True)
         return items[:limit]
 
+    def _prune_reference_thumbnails(self) -> None:
+        try:
+            with _open_dir(self.root) as root_fd, _open_dir(self.task_cache.name, root_fd) as cache_fd:
+                with _open_dir(_THUMB_DIR, cache_fd) as fd:
+                    live = set()
+                    for task_id in os.listdir(cache_fd):
+                        if not re.fullmatch(r"[0-9a-f]{16,64}", task_id):
+                            continue
+                        try:
+                            with _open_dir(task_id, cache_fd) as task_fd:
+                                manifest = self._read_task_manifest(task_fd, task_id)
+                        except (OSError, ValueError, RecursionError):
+                            continue
+                        live.update(digest + ".jpg" for digest, _ in self._thumbnail_records(manifest))
+                    for name in os.listdir(fd):
+                        if name not in live and name.endswith(".jpg") and _THUMB_HASH.fullmatch(name[:-4]):
+                            try:
+                                os.unlink(name, dir_fd=fd)
+                            except FileNotFoundError:
+                                pass
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+
     def prune_task_cache(self, max_bytes: int, protected: set[str] | None = None) -> None:
         if not all(_directory_exists(path) for path in (self.root, self.task_cache)):
             return
-        limit = max(16 * 1024 * 1024, int(max_bytes))
-        protected = {self._task_id(value) for value in (protected or set())}
-        directories = [path for path in self.task_cache.iterdir() if path.is_dir() and path.name not in protected]
-        total = sum(path.stat().st_size for path in self.task_cache.rglob("*") if path.is_file())
-        if total <= limit:
-            return
-        for directory in sorted(directories, key=lambda path: path.stat().st_mtime):
-            size = sum(path.stat().st_size for path in directory.rglob("*") if path.is_file())
-            shutil.rmtree(directory, ignore_errors=True)
-            total -= size
-            if total <= limit:
-                break
+        with self._write_lock:
+            self._prune_reference_thumbnails()
+            limit = max(16 * 1024 * 1024, int(max_bytes))
+            protected = {self._task_id(value) for value in (protected or set())}
+            directories = [path for path in self.task_cache.iterdir()
+                           if re.fullmatch(r"[0-9a-f]{16,64}", path.name)
+                           and not path.is_symlink() and path.is_dir() and path.name not in protected]
+
+            def size(path):
+                return sum(item.stat().st_size for item in path.rglob("*") if not item.is_symlink() and item.is_file())
+
+            total = size(self.task_cache)
+            for directory in sorted(directories, key=lambda path: path.stat().st_mtime):
+                if total <= limit:
+                    break
+                total -= size(directory)
+                shutil.rmtree(directory, ignore_errors=True)
+                if (self.task_cache / _THUMB_DIR).is_dir():
+                    self._prune_reference_thumbnails()
+                    total = size(self.task_cache)
 
     @staticmethod
     def prompt_hash(prompt: str) -> str:

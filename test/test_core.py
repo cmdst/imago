@@ -265,7 +265,7 @@ class ConfigTests(unittest.TestCase):
         self.assertLessEqual({"openai_chat", "dashscope_multimodal"}, set(options))
 
     def test_baidu_schema_group_matches_the_parser(self):
-        # schema 的 baidu_config 组与 core.config 的读取点一一对应：7 键、双开关默认关、
+        # schema 的 baidu_config 组与 core.config 的读取点一一对应：10 键、五项默认关闭、
         # 解析结果与声明一致（schema 改了但解析没跟着改会红）。
         schema = json.loads((ROOT / "_conf_schema.json").read_text("utf-8"))
         self.assertNotIn("enhance_config", schema)
@@ -275,11 +275,13 @@ class ConfigTests(unittest.TestCase):
             set(items),
             {
                 "api_key", "secret_key", "enable_enhance", "enable_upscale",
+                "enable_color_enhance", "enable_contrast_enhance", "enable_dehaze",
                 "timeout_seconds", "enable_proxy", "max_image_mb",
             },
         )
-        self.assertFalse(items["enable_enhance"]["default"])
-        self.assertFalse(items["enable_upscale"]["default"])
+        for key in ("enable_enhance", "enable_upscale", "enable_color_enhance", "enable_contrast_enhance", "enable_dehaze"):
+            self.assertEqual(items[key]["type"], "bool")
+            self.assertIs(items[key]["default"], False)
         self.assertEqual(items["api_key"]["default"], "")
         self.assertEqual(items["secret_key"]["default"], "")
         defaults = load_config({}).baidu
@@ -288,6 +290,9 @@ class ConfigTests(unittest.TestCase):
             ("secret_key", "secret_key"),
             ("enable_enhance", "enable_enhance"),
             ("enable_upscale", "enable_upscale"),
+            ("enable_color_enhance", "enable_color_enhance"),
+            ("enable_contrast_enhance", "enable_contrast_enhance"),
+            ("enable_dehaze", "enable_dehaze"),
             ("timeout_seconds", "timeout_seconds"),
             ("enable_proxy", "enable_proxy"),
             ("max_image_mb", "max_image_mb"),

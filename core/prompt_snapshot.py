@@ -102,7 +102,7 @@ def native_secrets(provider_config: object) -> set[str]:
     return result
 
 
-def _snapshot_cleaner(secrets: Iterable[str]):
+def _known_pattern(secrets: Iterable[str]):
     # Replace raw and common escaped forms of known values, even when pasted in
     # bare prose. A single substitution makes overlapping keys longest-first.
     variants = {
@@ -110,7 +110,16 @@ def _snapshot_cleaner(secrets: Iterable[str]):
         for form in (secret, quote(secret, safe=""), quote_plus(secret, safe=""),
                      json.dumps(secret, ensure_ascii=False)[1:-1])
     }
-    known = re.compile("|".join(map(re.escape, sorted(variants, key=len, reverse=True)))) if variants else None
+    return re.compile("|".join(map(re.escape, sorted(variants, key=len, reverse=True)))) if variants else None
+
+
+def redact_known_secrets(value: str, secrets: Iterable[str]) -> str:
+    pattern = _known_pattern(secrets)
+    return pattern.sub(_MASK, value) if pattern is not None else value
+
+
+def _snapshot_cleaner(secrets: Iterable[str]):
+    known = _known_pattern(secrets)
 
     def clean(value: str, *, identifier: bool = False) -> str:
         text = _DATA.sub("<data>", value)

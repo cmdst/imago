@@ -89,6 +89,22 @@ def test_partial_save_keeps_bound_node_and_unsubmitted_configuration(config, tmp
     assert result["settings"]["reference_compress_config"]["min_mb"] == 0
 
 
+@pytest.mark.parametrize("field", ["enable_color_enhance", "enable_contrast_enhance", "enable_dehaze"])
+def test_baidu_extensions_roundtrip_one_at_a_time(config, field):
+    fields = {"enable_color_enhance", "enable_contrast_enhance", "enable_dehaze"}
+    before = dict(config["baidu_config"])
+    for name in fields:
+        assert web_settings.settings_snapshot(config, [])["settings"]["baidu_config"][name] is False
+    for value in (True, False):
+        saved = web_settings.save_settings(config, {"baidu_config": {field: value}}, [])["settings"]["baidu_config"]
+        assert config["baidu_config"] == {**before, field: value}
+        assert json.loads(config.path.read_bytes())["baidu_config"] == {**before, field: value}
+        assert saved[field] is value
+        assert all(saved[name] is False for name in fields - {field})
+        assert saved["api_key"] == saved["secret_key"] == "********"
+    assert config.writes == 2
+
+
 def test_explicit_clear_replacement_and_unmasked_proxy(config):
     result = web_settings.save_settings(config, {
         "proxy_url": "https://[::1]:8080", "baidu_config": {"clear_api_key": True, "secret_key": "new-secret"},
@@ -109,6 +125,9 @@ def test_explicit_clear_replacement_and_unmasked_proxy(config):
     ({"reference_compress_config": {"min_mb": float("nan")}}, "invalid_settings"),
     ({"reference_fallback_config": {"caption_max_chars": 79}}, "invalid_settings"),
     ({"baidu_config": {"clear_api_key": "true"}}, "invalid_settings"),
+    ({"baidu_config": {"enable_color_enhance": "true"}}, "invalid_settings"),
+    ({"baidu_config": {"enable_contrast_enhance": 1}}, "invalid_settings"),
+    ({"baidu_config": {"enable_dehaze": None}}, "invalid_settings"),
     ({"quota_config": {"blacklist_ids": ["user", 1]}}, "invalid_settings"),
     ({"quota_config": {"daily_checkin_quota_min": 4}}, "invalid_settings"),
     ({"quota_config": None}, "invalid_settings"),

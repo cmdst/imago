@@ -308,15 +308,17 @@ class BaiduUpscaler:
             return value
         # 走到这里说明放大成功返回了解码后的字节与 MIME（失败分支都已 return）。
         state.log_id = self._last_log_id
-        max_output_bytes = self._max_output_bytes(runtime_cfg)
-        if max_output_bytes > 0 and len(enlarged) > max_output_bytes:
+        output_limit = _enhance.output_byte_limit(
+            runtime_cfg, task.runtime.get(_enhance.BAIDU_MAX_OUTPUT_BYTES),
+        )
+        if output_limit > 0 and len(enlarged) > output_limit:
             # 2× 输出的字节数可能显著变大（内容量 ×4 后再编码）：超过存储上限即跳过、
             # 不落盘（保留上一级），免得写一个平台发不出去的巨图。
             state.skipped.append("output_oversize")
             self._record(task, state)
             self._debug_log(
                 task, _DEBUG_SKIP, len(state.skipped), "output_oversize",
-                f"bytes={len(enlarged)} limit={max_output_bytes}",
+                f"bytes={len(enlarged)} limit={output_limit}",
             )
             return value
         suffix = upscale_logic.mime_suffix(mime).lstrip(".")
@@ -385,13 +387,6 @@ class BaiduUpscaler:
             1.0,
             min(float(cfg.timeout_seconds), remaining - upscale_logic.BUDGET_MARGIN_SECONDS),
         )
-
-    def _max_output_bytes(self, runtime_cfg=None) -> int:
-        runtime_cfg = runtime_cfg if runtime_cfg is not None else self._runtime_config()
-        try:
-            return max(0, int(getattr(runtime_cfg, "max_upload_bytes", 0) or 0))
-        except (TypeError, ValueError):
-            return 0
 
     def _debug_log(self, task, message, *args) -> None:
         """写插件 DEBUG 日志（注入的回调自带脱敏与前缀；未注入时静默）。"""

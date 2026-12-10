@@ -356,3 +356,28 @@ details.fold .fold-body{padding:0 14px 14px;border-top:1px solid var(--border);p
 .probe-filter{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .probe-filter input{flex:1;min-width:min(100%,180px);padding:6px 8px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text)}
 .ref-select-btn{display:flex;align-items:center;gap:4px}
+
+/* Scene library, task detail and parameter validation use Studio tokens. */
+.pg-library{padding-block:12px;border-block:1px solid var(--border)}
+.pg-library h3,.pg-library p,.pg-restore-notice{margin:0}
+.pg-restore-notice{color:var(--text);background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:10px 12px}
+.field-error{color:var(--danger)}
+.input[aria-invalid="true"]{border-color:var(--danger)}
+.pi-layer{grid-template-columns:minmax(112px,auto) minmax(0,1fr)}
+.pi-layer>span:last-child{white-space:pre-wrap}
+#modal-box{max-height:calc(100dvh - 36px);overflow:auto;overscroll-behavior:contain}
+#modal-box.is-wide{width:min(620px,100%)}
+#modal-content,#modal-error{margin:0 0 14px}
+#modal-content .field,#modal-content .pi-final{min-width:0}
+.task-diagnostic,.task-detail-status{margin:0;overflow-wrap:anywhere;white-space:pre-wrap}
+.task-reference-list{display:flex;flex-wrap:wrap;gap:8px}
+.task-reference{width:92px;border:1px solid var(--border-strong);border-radius:10px;background:var(--surface-2);font-size:12px}
+.task-reference img{width:100%;aspect-ratio:1;object-fit:cover}
+.task-reference span{font-size:12px;padding:4px}
+@media(max-width:820px){
+  .pi-layer{grid-template-columns:minmax(0,1fr)}
+}
+
+.task-diagnostic{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:6px 12px}
+.task-diagnostic dd{margin:0}
+.task-prompt-head{justify-content:space-between}

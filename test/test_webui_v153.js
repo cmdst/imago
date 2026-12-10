@@ -20,7 +20,8 @@ function boot(post) {
   function element() {
     return {
       dataset: {}, style: {}, value: '', textContent: '', listeners: {}, attributes: {}, children: new Map(), appended: [],
-      classList: { toggle() {} },
+      classList: { toggle() {}, add() {} },
+      focus() {},
       append(child) { this.appended.push(child); },
       setAttribute(name, value) { this.attributes[name] = value; },
       addEventListener(name, callback) { this.listeners[name] = callback; },
@@ -202,4 +203,46 @@ test('草稿开关只改本地；仅即时开关成功不会标记整页未保�
   assert.equal(ui.state.dirty, true);
   assert.equal(ui.state.providers[2].enabled, false);
   assert.equal(calls.length, 1);
+});
+
+
+test('节点可清空默认尺寸并保留协议自定义尺寸，非法整数不得触发任何保存', async () => {
+  const {ui,calls,el,nodeField}=boot(() => { throw new Error('invalid draft must never post'); });
+  const set=(field,value)=>ui.syncProviderField(nodeField(0,field,{value}));
+  for (const [field, invalid, valid] of [
+    ['reference_image_limit', ['-1','1.5','','1e2','9007199254740992'],'0'],
+    ['timeout', ['9','-2','','10.1','0x10'],'10'],
+    ['default_size', ['bad\nrequest','bad\u0000request'],'custom-size@16:9'],
+  ]) {
+    for(const value of invalid){
+      set(field,value);
+      assert.equal(ui.state.providers[0][field],value);
+      assert.throws(()=>ui.buildProviderPayload(),/参考图上限必须|单次超时必须|默认尺寸必须/);
+      await ui.saveAll();await ui.saveProviderConfig();
+      assert.deepEqual(calls,[]);
+    }
+    set(field,valid);
+  }
+  assert.deepEqual(json(['default_size','reference_image_limit','timeout'].map(key=>ui.buildProviderPayload().providers[0][key])),['custom-size@16:9',0,10]);
+  set('default_size','');
+  assert.equal(ui.buildProviderPayload().providers[0].default_size,'');
+  assert.equal(el('#btn-save-all').disabled,false);
+});
+
+test('百度扩展即时开关缺键皆关，逐项只提交布尔字段，拒绝后回滚', async () => {
+  const {ui,calls,el}=boot((_,data)=>data.value?receipt(data.field,true):{success:false,message:'fixture toggle reject'});
+  for(const field of ['enable_color_enhance','enable_contrast_enhance','enable_dehaze']){
+    const path=`baidu_config.${field}`;
+    const control={dataset:{cfgBool:path},checked:true,setAttribute(){}};
+    await ui.toggleSettingsField(control,path);
+    assert.deepEqual(calls.at(-1),['providers/toggle',{group:'baidu',field,value:true}]);
+    assert.equal(ui.state.settingsBaseline.baidu_config[field],true);
+    control.checked=false;
+    await ui.toggleSettingsField(control,path);
+    assert.deepEqual(calls.at(-1),['providers/toggle',{group:'baidu',field,value:false}]);
+    assert.equal(control.checked,true);
+    assert.equal(ui.state.settingsBaseline.baidu_config[field],true);
+  }
+  assert.equal(ui.state.settingsEdits.size,0);
+  assert.equal(el('#btn-save-all').disabled,true);
 });

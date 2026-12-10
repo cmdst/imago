@@ -579,9 +579,12 @@ class TestCompressSave:
 
 # ---------------------------------------------------------------- 百度共享组
 class TestBaiduGroup:
-    def test_schema_matches_group_defs(self):
+    def test_schema_retains_group_defs_and_adds_only_the_studio_switches(self):
         schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-        assert list(schema[BAIDU_GROUP]["items"]) == BAIDU_KEYS
+        schema_keys = list(schema[BAIDU_GROUP]["items"])
+        new_switches = {"enable_color_enhance", "enable_contrast_enhance", "enable_dehaze"}
+        assert set(schema_keys) - set(BAIDU_KEYS) == new_switches
+        assert [key for key in schema_keys if key not in new_switches] == BAIDU_KEYS
         assert [field["key"] for field in GROUP_DEFS[BAIDU_GROUP]["fields"]] == BAIDU_KEYS
 
     def test_mask_round_trip_never_clears_the_pair(self, env):
