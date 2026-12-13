@@ -210,8 +210,11 @@ class StoreScanTests(unittest.TestCase):
         names = [entry["name"] for entry in scan.entries]
         self.assertEqual(names, sorted(names))
         self.assertTrue(all(entry["size"] > 0 for entry in scan.entries))
-        # 条目形状与既有 list_references 兼容（只有 name/size），不夹带路径。
-        self.assertEqual(set(scan.entries[0]), {"name", "size"})
+        # 旧图默认未置顶、无标签和备注；不夹带路径或其它内部字段。
+        for entry in scan.entries:
+            self.assertEqual(entry, {
+                "name": entry["name"], "size": entry["size"], "pinned": False, "tags": [], "note": "",
+            })
 
     def test_symlink_and_subdirectory_entries_are_skipped_not_counted(self):
         directory = self.store.persona_dir("persona-skip")
@@ -1302,8 +1305,6 @@ class AttemptMetaTests(unittest.IsolatedAsyncioTestCase):
 # ======================================================================
 class UploadPersonaIdTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        from quart import Quart
-
         from imago_fusion.integrations.web_api import PageAPI
 
         self._tmp = TemporaryDirectory()
@@ -1317,17 +1318,17 @@ class UploadPersonaIdTests(unittest.IsolatedAsyncioTestCase):
                 return "人设" if persona_id == "persona-a" else ""
 
         self.plugin = _Plugin(PersonaStore(self.root, lambda: 20 * 1024 * 1024))
-        api = PageAPI(self.plugin)
-        self.app = Quart(__name__)
-        self.app.add_url_rule("/imago_fusion/persona/upload", "upload", api.upload, methods=["POST"])
+        self.api = PageAPI(self.plugin)
 
     async def asyncTearDown(self):
         self._tmp.cleanup()
 
     async def _post(self, body):
-        async with self.app.test_client() as client:
-            response = await client.post("/imago_fusion/persona/upload", json=body)
-        return response.status_code, await response.get_json()
+        from web_client import page_client
+
+        async with page_client(self.api) as client:
+            response = await client.post("/upload", json=body)
+        return response.status_code, response.json()
 
     async def test_blank_persona_id_is_rejected_before_any_write(self):
         status, payload = await self._post(

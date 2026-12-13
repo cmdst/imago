@@ -1,4 +1,4 @@
-"""IMAGO 1.5.3 WebAPI contract: Quart requests, fake upstream and local synthetic config."""
+"""IMAGO 1.5.3 WebAPI contract: ASGI requests, fake upstream and local synthetic config."""
 from __future__ import annotations
 
 import asyncio
@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
-from quart import Quart
+from web_client import page_call
 
 from imago_fusion.core.config import load_config
 from imago_fusion.core.credential_binding import CredentialBindings, group_fingerprint, origin_of
@@ -105,17 +105,9 @@ def env(tmp_path, monkeypatch):
     plugin = SimpleNamespace(raw_config=config, bindings=bindings, store=store, context=context)
     upstream = FakeUpstream()
     api = PageAPI(plugin, probe_session_factory=upstream.session, probe_resolver=upstream.resolve)
-    app = Quart(__name__)
-    app.add_url_rule("/providers", view_func=api.providers)
-    app.add_url_rule("/providers/test", view_func=api.test_provider, methods=["POST"])
-    app.add_url_rule("/providers/toggle", view_func=api.toggle_setting, methods=["POST"])
 
     def call(route, body=None):
-        async def run():
-            client = app.test_client()
-            response = await (client.get(route) if body is None else client.post(route, json=body))
-            return response.status_code, await response.get_json()
-        return asyncio.run(run())
+        return page_call(api, "GET" if body is None else "POST", route, body)
 
     return SimpleNamespace(config=config, bindings=bindings, upstream=upstream, api=api, call=call)
 

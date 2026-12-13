@@ -6,7 +6,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from quart import Quart
+from web_client import page_client
 
 from imago_fusion.integrations import web_settings
 
@@ -43,7 +43,7 @@ def test_snapshot_returns_named_groups_and_masks_credentials(config):
     assert set(settings) == {
         "proxy_url", "log_with_bot_id", "template_override", "optimizer_config", "task_config",
         "persona_config", "storage_config", "reference_compress_config", "reference_fallback_config",
-        "baidu_config", "quota_config",
+        "baidu_config", "quota_config", "reference_decision_config",
     }
     assert settings["task_config"]["inject_reference_note"] is True
     assert settings["optimizer_config"]["optimizer_style"] == "default(通用)"
@@ -194,29 +194,32 @@ def test_pageapi_get_and_post_bridge_responses(config):
     from imago_fusion.integrations.web_api import PageAPI
 
     provider = SimpleNamespace(meta=lambda: SimpleNamespace(id="chat", model="chat-model", type="openai"))
-    context = SimpleNamespace(get_all_providers=lambda: [provider])
+    decision = SimpleNamespace(meta=lambda: SimpleNamespace(id="decide", model="boolean", type="native"))
+    context = SimpleNamespace(
+        get_all_providers=lambda: [provider], provider_manager=SimpleNamespace(decision_provider_insts=[decision]),
+    )
     api = PageAPI(SimpleNamespace(raw_config=config, context=context))
-    app = Quart(__name__)
-    app.add_url_rule("/settings", view_func=api.settings)
-    app.add_url_rule("/settings/save", view_func=api.save_settings, methods=["POST"])
 
     async def exercise():
-        client = app.test_client()
-        get = await client.get("/settings")
-        save = await client.post("/settings/save", json={"settings": {"task_config": {"generation_timeout": 120}}})
-        invalid = await client.post("/settings/save", json={"settings": {"task_config": {"generation_timeout": 20}}})
-        malformed = await client.post("/settings/save", data="{not json", headers={"Content-Type": "application/json"})
+        async with page_client(api) as client:
+            get = await client.get("/settings")
+            save = await client.post("/settings/save", json={"settings": {"task_config": {"generation_timeout": 120}}})
+            invalid = await client.post("/settings/save", json={"settings": {"task_config": {"generation_timeout": 20}}})
+            malformed = await client.post("/settings/save", content="{not json", headers={"Content-Type": "application/json"})
         for response, expected_timeout in ((get, 300), (save, 120)):
             assert response.status_code == 200
-            body = await response.get_json()
+            body = response.json()
             assert body["data"] == {key: value for key, value in body.items() if key != "data"}
             view = body["data"]
             assert view["success"] is view["ok"] is True
             assert view["settings"]["task_config"]["generation_timeout"] == expected_timeout
             assert view["chat_providers"] == [{"id": "chat", "model": "chat-model", "type": "openai"}]
+            assert view["decision_providers"] == [
+                {"id": "decide", "model": "boolean", "type": "native"}, *view["chat_providers"],
+            ]
             assert "providers" not in view
         assert invalid.status_code == malformed.status_code == 400
-        error = await invalid.get_json()
+        error = invalid.json()
         assert error["success"] is error["ok"] is False
         assert error["error"]["field"] == "task_config.generation_timeout"
         assert config.writes == 1

@@ -25,6 +25,7 @@ _GROUPS: dict[str, dict[str, Any]] = {
         "optimizer_style": "default(通用)", "optimizer_prompt": "", "optimize_plain_draw": False,
         "fallback_style_injection": False,
     },
+    "reference_decision_config": {"enable": False, "provider_id": "", "mode": "tags", "max_dynamic": 2},
     "task_config": {
         "generation_timeout": 300, "llm_retry": 1, "max_concurrent_tasks": 2, "debug_mode": False,
         "llm_caption": False, "llm_caption_pregen": False, "at_trigger_user": True,
@@ -52,6 +53,7 @@ _GROUPS: dict[str, dict[str, Any]] = {
     },
 }
 _RANGES = {
+    "reference_decision_config.max_dynamic": (1, 8),
     "task_config.generation_timeout": (30, None),
     "task_config.llm_retry": (1, 5),
     "task_config.max_concurrent_tasks": (1, None),
@@ -72,7 +74,8 @@ _RANGES = {
     "quota_config.daily_checkin_quota_max": (0, None),
 }
 _STYLE_LABELS = {value: label for label, value in STYLE_OPTIONS.items()}
-_PROVIDER_FIELDS = frozenset({"optimizer_config.optimizer_provider_id", "optimizer_config.vision_provider_id"})
+_PROVIDER_FIELDS = frozenset({"optimizer_config.optimizer_provider_id", "optimizer_config.vision_provider_id",
+                              "reference_decision_config.provider_id"})
 _HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
@@ -171,7 +174,13 @@ def _value(field: str, value: Any, default: Any, *, from_storage: bool = False) 
         if isinstance(value, list) and all(isinstance(item, str) for item in value):
             return list(dict.fromkeys(item.strip() for item in value if item.strip()))
     elif isinstance(value, str):
-        if field == "optimizer_config.optimizer_style":
+        if field == "reference_decision_config.mode":
+            if value in ("tags", "vision"):
+                return value
+        elif field == "reference_decision_config.provider_id":
+            if len(value) <= 256 and (not value or value.isprintable()) and value.strip() != MASKED_SECRET:
+                return value.strip()
+        elif field == "optimizer_config.optimizer_style":
             option = value.strip()
             if option in STYLE_OPTIONS:
                 return option

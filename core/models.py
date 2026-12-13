@@ -369,6 +369,14 @@ class ReferenceCompressConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class ReferenceDecisionConfig:
+    enable: bool = False
+    provider_id: str = ""
+    mode: str = "tags"
+    max_dynamic: int = 2
+
+
+@dataclass(frozen=True, slots=True)
 class RuntimeConfig:
     providers: tuple[ProviderConfig, ...]
     quota: QuotaConfig = field(default_factory=QuotaConfig)
@@ -411,6 +419,7 @@ class RuntimeConfig:
     # 入站参考图压缩：默认**开启**（契约 §3，v1.4.1）。只压缩发往 provider 的副本，
     # 原素材与 ``inputs/`` 逐字节不变；关闭时六条零开销成立（见 compress 模块）。
     reference_compress: ReferenceCompressConfig = field(default_factory=ReferenceCompressConfig)
+    reference_decision: ReferenceDecisionConfig = field(default_factory=ReferenceDecisionConfig)
     max_companions: int = 2
     debug_mode: bool = False
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copy current tracked + nonignored files (including uncommitted changes), then
-# give Chromium and Quart a new writable workspace, HOME and loopback namespace.
+# give Chromium and the ASGI host a new writable workspace, HOME and loopback namespace.
 set -euo pipefail
 
 : "${ASTRBOT_PAGE_SDK:?Point to the isolated AstrBot SDK}"
@@ -10,9 +10,6 @@ repo=$(git rev-parse --show-toplevel)
 sdk=$(realpath -e -- "$ASTRBOT_PAGE_SDK")
 dashboard=$(dirname "$sdk")/../../dashboard/src
 frame_default=$dashboard/components/plugins/PluginViewFrame.vue
-if [[ ! -f $frame_default ]]; then
-  frame_default=$dashboard/views/PluginViewPage.vue
-fi
 frame=$(realpath -e -- "${ASTRBOT_PLUGIN_VIEW_FRAME:-$frame_default}")
 # Keep the virtualenv's executable path (do not realpath its Python symlink).
 python="$IMAGO_BROWSER_PYTHON"

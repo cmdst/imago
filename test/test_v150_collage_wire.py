@@ -72,7 +72,7 @@ def test_round_robin_respects_empty_groups_and_rebuilds_actual_mapping_per_node(
     assert "persona_groups" not in narrow.as_record(node="backup", model="model")
 
 
-def test_only_collage_trims_explicit_to_a_finite_node_limit():
+def test_all_routes_trim_explicit_to_a_finite_node_limit():
     task = _collage(explicit=3)
     provider = _provider(limit=2)
     cfg = RuntimeConfig(providers=(), inject_reference_note=True)
@@ -85,7 +85,8 @@ def test_only_collage_trims_explicit_to_a_finite_node_limit():
 
     del task.runtime["persona_reference_groups"]
     single = TaskScheduler._plan_attempt_request(task, provider, cfg)
-    assert [img.data for img in single.request.references] == [b"user0", b"user1", b"user2"]
+    assert [img.data for img in single.request.references] == [b"user0", b"user1"]
+    assert len(task.request.references) == 3
 
 
 def test_unlimited_no_explicit_gets_group_note_only_when_enabled():

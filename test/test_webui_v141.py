@@ -18,14 +18,13 @@ v1.4 前端数据驱动契约用 Node 从 Git 读取冻结资产；当前 v1.5.4
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import json
 import subprocess
 from pathlib import Path
 
 import pytest
-from quart import Quart
+from web_client import page_call
 
 from imago_fusion.core.models import DEFAULT_FALLBACK_CAPTION_PROMPT
 from imago_fusion.integrations.web_api import GROUP_DEFS, PageAPI
@@ -182,20 +181,11 @@ def base_config():
 
 def build_app(raw):
     plugin = Plugin(raw)
-    api = PageAPI(plugin)
-    app = Quart(__name__)
-    app.add_url_rule("/imago_fusion/providers", "providers", api.providers, methods=["GET"])
-    app.add_url_rule("/imago_fusion/providers/save", "save_providers", api.save_providers, methods=["POST"])
-    return app, plugin
+    return PageAPI(plugin), plugin
 
 
-def request(app, method="GET", path="/imago_fusion/providers", body=None):
-    async def run():
-        async with app.test_client() as client:
-            response = await client.get(path) if method == "GET" else await client.post(path, json=body)
-        return response.status_code, await response.get_json()
-
-    return asyncio.run(run())
+def request(app, method="GET", path="/providers", body=None):
+    return page_call(app, method, path, body)
 
 
 @pytest.fixture()
@@ -220,7 +210,7 @@ def get_state(env):
 
 
 def save(env, body):
-    return request(env[0], "POST", "/imago_fusion/providers/save", body)
+    return request(env[0], "POST", "/providers/save", body)
 
 
 def read_disk(env_disk):

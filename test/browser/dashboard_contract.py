@@ -14,8 +14,8 @@ class DashboardContract:
 def load_dashboard_contract(path: Path) -> DashboardContract:
     """Only the original GET/POST dispatch and window-message helpers are needed.
 
-    Target the declaration and branch boundaries used by AstrBot 4.29.0 and
-    4.30.3 without translating the handlers. Other bridge actions, Vue lifecycle,
+    Target the declaration and branch boundaries used by AstrBot 4.30.3 and
+    4.30.4 without translating the handlers. Other bridge actions, Vue lifecycle,
     and live Dashboard context do not run in this fixture.
     """
     source = path.read_text(encoding="utf-8")

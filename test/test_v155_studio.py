@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image
-from quart import Quart
+from web_client import page_client
 
 from test_v150_entry import BASE, HOST, GUEST, _add_refs, _chat_request, _data_url, _image_bytes, app, make_plugin
 from test_v154_playground import bind_nodes, execute, module, service
@@ -50,38 +50,34 @@ def test_persona_preview_generation_share_actual_reference_plan(make_plugin, wit
 def test_preset_routes_validated_persisted_and_delete_is_exact(make_plugin):
     plugin, _ = make_plugin()
     api = module(plugin, 'integrations.web_api').PageAPI(plugin)
-    quart = Quart(__name__)
-    for path, method, handler in [('presets', 'GET', api.list_scene_presets), ('save', 'POST', api.save_scene_preset),
-                                  ('delete', 'POST', api.delete_scene_preset)]:
-        quart.add_url_rule('/' + path, path, handler, methods=[method])
     payload = {'name': '海边', 'prompt': '傍晚', 'mode': 'persona', 'ratio': '3:4', 'style_override': '',
                'main_persona_id': HOST, 'companion_ids': [GUEST]}
 
     async def verify():
-        client = quart.test_client()
-        async def send(path, body, expected):
-            response = await client.post(path, json=body)
-            assert response.status_code == expected
-            return await response.get_json()
-        initial = await client.get('/presets')
-        assert (await initial.get_json())['presets'] == []
-        assert not plugin.store.scene_presets.exists()
-        await send('/save', {**payload, 'reference_images': []}, 400)
-        await send('/save', {**payload, 'companion_ids': [HOST]}, 400)
-        await send('/save', {**payload, 'mode': 't2i'}, 400)
-        await send('/save', {**payload, 'ratio': '0:4'}, 400)
-        await send('/save', {**payload, 'prompt': 'Bearer SYNTHETIC_KEY'}, 400)
-        assert not plugin.store.scene_presets.exists()
-        created = (await send('/save', payload, 200))['preset']
-        assert {k: created[k] for k in payload} == payload
-        other = type(plugin.store)(plugin.store.root)
-        assert other.list_scene_presets() == [created]
-        assert (await send('/save', {**created, 'name': '日落'}, 200))['preset']['id'] == created['id']
-        assert other.list_scene_presets()[0]['name'] == '日落'
-        await send('/delete', {'id': '../escape'}, 400)
-        await send('/delete', {'id': created['id']}, 200)
-        await send('/delete', {'id': created['id']}, 404)
-        assert other.list_scene_presets() == []
+        async with page_client(api) as client:
+            async def send(path, body, expected):
+                response = await client.post('/playground/presets' + path, json=body)
+                assert response.status_code == expected
+                return response.json()
+            initial = await client.get('/playground/presets')
+            assert initial.json()['presets'] == []
+            assert not plugin.store.scene_presets.exists()
+            await send('/save', {**payload, 'reference_images': []}, 400)
+            await send('/save', {**payload, 'companion_ids': [HOST]}, 400)
+            await send('/save', {**payload, 'mode': 't2i'}, 400)
+            await send('/save', {**payload, 'ratio': '0:4'}, 400)
+            await send('/save', {**payload, 'prompt': 'Bearer SYNTHETIC_KEY'}, 400)
+            assert not plugin.store.scene_presets.exists()
+            created = (await send('/save', payload, 200))['preset']
+            assert {k: created[k] for k in payload} == payload
+            other = type(plugin.store)(plugin.store.root)
+            assert other.list_scene_presets() == [created]
+            assert (await send('/save', {**created, 'name': '日落'}, 200))['preset']['id'] == created['id']
+            assert other.list_scene_presets()[0]['name'] == '日落'
+            await send('/delete', {'id': '../escape'}, 400)
+            await send('/delete', {'id': created['id']}, 200)
+            await send('/delete', {'id': created['id']}, 404)
+            assert other.list_scene_presets() == []
 
     asyncio.run(verify())
 

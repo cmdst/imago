@@ -4,23 +4,26 @@ import asyncio
 import base64
 import copy
 import io
+import json
+import math
 from collections.abc import Mapping
 from time import monotonic
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-from quart import current_app, jsonify, request
-from werkzeug.exceptions import RequestEntityTooLarge
+from astrbot.api.web import json_response, request
 
 from ..core.config import API_TYPES, load_config
 from ..core.credential_binding import CredentialBindings, group_fingerprint, origin_of
 from ..core.errors import DuplicateImage, SummaryError, safe_creation_error_message
 from ..core.models import DEFAULT_FALLBACK_CAPTION_PROMPT
 from ..core.provider_defaults import PROVIDER_TYPE_DEFAULTS, provider_type_defaults
-from ..services.persona_store import ALLOWED_MIME, PersonaReferenceError
+from ..services.persona_store import ALLOWED_MIME, PersonaReferenceError, reference_patch
 from . import node_probe
 from .playground import PLAYGROUND_MAX_BODY_BYTES, PlaygroundError, PlaygroundService, scene_preset_fields, scene_preset_id
+from .reference_assets import AssetError, auto_tag, update_asset
+from .reference_decision import decision_providers
 from .web_settings import BAIDU_EXTENSION_SWITCHES, SettingsError, save_settings, settings_snapshot
 
 # v1.4.3（R7-F1b）：保存响应要如实说明"归属没落盘"的恢复路径（不含任何 Key 信息）。
@@ -46,7 +49,7 @@ except ImportError:  # pragma: no cover - 仅在未同步 v1.4.3 core 时触发
 
 
 def _ok(message: str = "ok", **data):
-    return jsonify({"success": True, "ok": True, "message": message, **data})
+    return json_response({"success": True, "ok": True, "message": message, **data})
 
 
 def _snapshot_ok(snapshot: dict[str, Any], message: str = "ok", **receipt: Any):
@@ -54,7 +57,7 @@ def _snapshot_ok(snapshot: dict[str, Any], message: str = "ok", **receipt: Any):
     # Keep the legacy direct-call fields, but make the once-unwrapped snapshot
     # a complete business response, including any write receipt.
     payload = {**snapshot, **receipt, "success": True, "ok": True, "message": message}
-    return jsonify({**payload, "data": payload})
+    return json_response({**payload, "data": payload})
 
 
 def _err(
@@ -73,7 +76,9 @@ def _err(
         error["index"] = index
     # 回滚结果等结构化诊断（FF-06）：不隐藏“磁盘/存储是否已回滚”，方便前端如实提示。
     error.update({key: value for key, value in extra.items() if value is not None})
-    return jsonify({"success": False, "ok": False, "message": message, "error": error}), status
+    return json_response(
+        {"success": False, "ok": False, "message": message, "error": error}, status_code=status
+    )
 
 
 # 单次上传 Persona 参考图的数量上限（每张仍有 max_upload_bytes 大小限制）。
@@ -81,6 +86,9 @@ MAX_UPLOAD_IMAGES = 20
 #: Persona 标识长度上限（与 :meth:`PageAPI.detail` 同一口径）。
 MAX_PERSONA_ID_CHARS = 256
 MAX_PANEL_IMAGE_BYTES = 32 * 1024 * 1024
+MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
+# 整批原图的 base64 上界，另留分图补位、文件名和 JSON 结构开销。
+MAX_UPLOAD_BODY_BYTES = (MAX_PANEL_IMAGE_BYTES + 2) // 3 * 4 + 64 * 1024
 MAX_PANEL_IMAGE_PIXELS = 32 * 1024 * 1024
 THUMBNAIL_MAX_EDGE = 360
 _TASK_LIST_MAX = 200
@@ -101,25 +109,61 @@ def _input_error(error: _PageInputError):
     return _err(str(error), error.status, code=error.code)
 
 
-async def _json_object(*, max_bytes: int | None = None) -> Mapping[str, Any]:
+def _json_number(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):  # 包括 NaN、Infinity 以及 1e999 等溢出值。
+        raise ValueError("non-finite number")
+    return number
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
+
+
+def _check_json_text(value: Any) -> None:
+    # json.loads 允许转义的孤立代理项，UTF-8 响应和配置文件却无法编码；写入前拒绝。
+    if isinstance(value, str) and not value.isascii():
+        value.encode("utf-8")
+    elif isinstance(value, list):
+        for item in value:
+            _check_json_text(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _check_json_text(key)
+            _check_json_text(item)
+
+
+async def _json_object(*, max_bytes: int | None = None) -> dict[str, Any]:
+    limit = MAX_JSON_BODY_BYTES if max_bytes is None else max_bytes
+    length = request.headers.get("content-length")
+    if length is not None:
+        if not length.isascii() or not length.isdecimal():
+            raise _PageInputError("请求体长度无效")
+        digits = length.lstrip("0") or "0"
+        if len(digits) > len(str(limit)) or int(digits) > limit:
+            raise _PageInputError("请求体超过大小上限", 413, "body_too_large")
+    # 官方 API 只提供完整 body；无长度或长度不可信时仍在解析 JSON 前检查实际字节数。
     try:
-        if max_bytes is None:
-            body = await request.get_json(force=True)
-        else:
-            if request.content_length is not None and request.content_length > max_bytes:
-                raise RequestEntityTooLarge()
-            # Bound chunked bodies too, without raising the host's own request limit.
-            raw = bytearray()
-            async for chunk in request.body:
-                if len(raw) + len(chunk) > max_bytes:
-                    raise RequestEntityTooLarge()
-                raw.extend(chunk)
-            body = current_app.json.loads(raw)
-    except RequestEntityTooLarge as exc:
-        raise _PageInputError("请求体超过大小上限", 413, "body_too_large") from exc
+        raw = await request.body()
     except Exception as exc:
+        if getattr(exc, "status_code", None) == 413:
+            raise _PageInputError("请求体超过大小上限", 413, "body_too_large") from exc
+        raise _PageInputError("无法读取请求体") from exc
+    if len(raw) > limit:
+        raise _PageInputError("请求体超过大小上限", 413, "body_too_large")
+    try:
+        body = json.loads(
+            raw.decode("utf-8"), parse_constant=_json_number, parse_float=_json_number,
+            object_pairs_hook=_unique_fields,
+        )
+        if b"\\u" in raw:
+            _check_json_text(body)
+    except (ValueError, RecursionError) as exc:
         raise _PageInputError("请求体不是有效 JSON") from exc
-    if not isinstance(body, Mapping):
+    if not isinstance(body, dict):
         raise _PageInputError("请求体必须是 JSON 对象")
     return body
 
@@ -761,20 +805,70 @@ class PageAPI:
         self._probe_session_factory = probe_session_factory
         self._probe_resolver = probe_resolver
         self._playground = PlaygroundService(plugin)
+        self._routes = {
+            "personas": ("GET", self.personas),
+            "personas/create": ("POST", self.create_local_persona),
+            "personas/delete": ("POST", self.delete_local_persona),
+            "tasks": ("GET", self.tasks),
+            "tasks/detail": ("GET", self.task_detail),
+            "task-image": ("GET", self.task_image),
+            "providers/rename": ("POST", self.rename_provider),
+            "detail": ("GET", self.detail),
+            "upload": ("POST", self.upload),
+            "delete": ("POST", self.delete),
+            "preview": ("GET", self.preview),
+            "rebuild": ("POST", self.rebuild),
+            "summary": ("POST", self.set_summary),
+            "references/update": ("POST", self.update_reference),
+            "references/auto-tag": ("POST", self.auto_tag_references),
+            "providers": ("GET", self.providers),
+            "providers/primary": ("POST", self.set_primary_provider),
+            "providers/save": ("POST", self.save_providers),
+            "providers/test": ("POST", self.test_provider),
+            "providers/toggle": ("POST", self.toggle_setting),
+            "quotas": ("GET", self.quotas),
+            "quotas/save": ("POST", self.save_quotas),
+            "settings": ("GET", self.settings),
+            "settings/save": ("POST", self.save_settings),
+            "playground/preview-prompt": ("POST", self.preview_prompt),
+            "playground/generate": ("POST", self.generate_playground),
+            "playground/presets": ("GET", self.list_scene_presets),
+            "playground/presets/save": ("POST", self.save_scene_preset),
+            "playground/presets/delete": ("POST", self.delete_scene_preset),
+        }
+
+    def register(self, context) -> None:
+        # 宿主按路径及有序方法列表覆盖注册；方法固定，路由增删仅改内部白名单。
+        context.register_web_api(
+            "/imago_fusion/<path:subpath>", self.dispatch,
+            ["GET", "POST", "PUT", "PATCH", "DELETE"], "IMAGO·FUSION 插件管理台",
+        )
+
+    async def dispatch(self, subpath: str):
+        route = self._routes.get(subpath)
+        if route is None:
+            return _err("接口不存在", 404, code="route_not_found")
+        method, handler = route
+        if request.method.upper() != method:
+            response = _err("请求方法不支持", 405, code="method_not_allowed")
+            response.headers["Allow"] = method
+            return response
+        return await handler()
 
     # ---------------------------------------------------------- 系统设置 / 创作测试台
     async def settings(self):
         try:
-            return _snapshot_ok(settings_snapshot(self.plugin.raw_config, self._chat_providers()))
+            snapshot = settings_snapshot(self.plugin.raw_config, self._chat_providers())
+            return _snapshot_ok(snapshot, decision_providers=decision_providers(self.plugin.context))
         except Exception:
             return _err("读取系统设置失败", 500, code="settings_read_failed")
 
     async def save_settings(self):
         try:
             body = await _json_object()
-            return _snapshot_ok(
-                save_settings(self.plugin.raw_config, body, self._chat_providers()), "系统设置已保存"
-            )
+            choices = decision_providers(self.plugin.context)
+            snapshot = save_settings(self.plugin.raw_config, body, self._chat_providers())
+            return _snapshot_ok(snapshot, "系统设置已保存", decision_providers=choices)
         except _PageInputError as exc:
             return _input_error(exc)
         except SettingsError as exc:
@@ -785,7 +879,7 @@ class PageAPI:
     async def _run_playground(self, operation):
         try:
             body = await _json_object(max_bytes=PLAYGROUND_MAX_BODY_BYTES)
-            return jsonify(await operation(body))
+            return json_response(await operation(body))
         except _PageInputError as exc:
             return _input_error(exc)
         except PlaygroundError as exc:
@@ -925,8 +1019,10 @@ class PageAPI:
 
     async def detail(self):
         try:
-            persona_id, storage_id, source, prompt = await self._character(request.args.get("persona_id"))
+            persona_id, storage_id, source, prompt = await self._character(request.query.get("persona_id"))
             item = self.plugin.store.get_summary(storage_id, prompt)
+            capacity = getattr(self.plugin, "_companion_capacity", None)
+            limit = capacity(load_config(self.plugin.raw_config))[1] if callable(capacity) else 0
             return _ok(
                 persona_id=persona_id,
                 source=source,
@@ -934,6 +1030,7 @@ class PageAPI:
                 summary=(item or {}).get("summary", ""),
                 summary_manual=bool((item or {}).get("manual", False)),
                 references=self.plugin.store.list_references(storage_id),
+                primary_reference_limit=limit,
             )
         except _PageInputError as exc:
             return _input_error(exc)
@@ -945,7 +1042,7 @@ class PageAPI:
 
     async def upload(self):
         try:
-            body = await _json_object()
+            body = await _json_object(max_bytes=MAX_UPLOAD_BODY_BYTES)
             _persona_id, storage_id, _source, _prompt = await self._character(body.get("persona_id"))
             images = body.get("images", [])
             if not isinstance(images, list) or not images:
@@ -995,11 +1092,47 @@ class PageAPI:
         except Exception:
             return _err("删除失败", 500)
 
+    async def update_reference(self):
+        try:
+            body = await _json_object()
+            filename = _bare_image_name(body.pop("filename", None))
+            persona_id = body.pop("persona_id", None)
+            try:
+                patch = reference_patch(body)
+            except ValueError as exc:
+                return _err(str(exc), code="invalid_reference_metadata")
+            _, storage_id, _, _ = await self._character(persona_id)
+            result = await update_asset(self.plugin, storage_id, filename, patch)
+            return _ok(**result)
+        except _PageInputError as exc:
+            return _input_error(exc)
+        except AssetError as exc:
+            return _err(exc.message, exc.status, code=exc.code)
+        except Exception:
+            return _err("更新参考图失败", 500, code="reference_update_failed")
+
+    async def auto_tag_references(self):
+        try:
+            body = await _json_object()
+            if body.keys() - {"persona_id", "filename"}:
+                return _err("自动标注仅接受角色和可选图片名称")
+            # 只有省略 filename 才表示批量；空字符串或 null 不能意外触发批量调用。
+            filename = _bare_image_name(body["filename"]) if "filename" in body else None
+            _, storage_id, _, _ = await self._character(body.get("persona_id"))
+            result = await auto_tag(self.plugin, storage_id, filename)
+            return _ok(**result)
+        except _PageInputError as exc:
+            return _input_error(exc)
+        except AssetError as exc:
+            return _err(exc.message, exc.status, code=exc.code)
+        except Exception:
+            return _err("自动标注参考图失败", 500, code="reference_auto_tag_failed")
+
     async def preview(self):
         try:
-            _persona_id, storage_id, _source, _prompt = await self._character(request.args.get("persona_id"))
-            filename = _bare_image_name(request.args.get("filename"))
-            mode = _image_mode(request.args.get("size", "thumb"))
+            _persona_id, storage_id, _source, _prompt = await self._character(request.query.get("persona_id"))
+            filename = _bare_image_name(request.query.get("filename"))
+            mode = _image_mode(request.query.get("size", "thumb"))
             data = await asyncio.to_thread(
                 self.plugin.store.read_reference, storage_id, filename, max_bytes=self._panel_image_max_bytes()
             )
@@ -1054,7 +1187,7 @@ class PageAPI:
     async def tasks(self):
         try:
             try:
-                limit = int(request.args.get("limit", "30"))
+                limit = int(request.query.get("limit", "30"))
             except ValueError:
                 limit = 30
             items = await asyncio.to_thread(self.plugin.store.list_tasks, max(1, min(_TASK_LIST_MAX, limit)))
@@ -1064,7 +1197,7 @@ class PageAPI:
 
     async def task_detail(self):
         try:
-            detail = await asyncio.to_thread(self.plugin.store.task_detail, request.args.get("task_id", ""))
+            detail = await asyncio.to_thread(self.plugin.store.task_detail, request.query.get("task_id", ""))
             return _ok(task=detail)
         except (ValueError, FileNotFoundError, NotADirectoryError, RecursionError):
             return _err("任务详情不存在", 404, code="task_not_found")
@@ -1073,9 +1206,9 @@ class PageAPI:
 
     async def task_image(self):
         try:
-            task_id = request.args.get("task_id", "").strip()
-            filename = _bare_image_name(request.args.get("name"))
-            mode = _image_mode(request.args.get("size", "thumb"))
+            task_id = request.query.get("task_id", "").strip()
+            filename = _bare_image_name(request.query.get("name"))
+            mode = _image_mode(request.query.get("size", "thumb"))
             data = await asyncio.to_thread(
                 self.plugin.store.read_task_output, task_id, filename, max_bytes=self._panel_image_max_bytes()
             )
@@ -1329,10 +1462,15 @@ class PageAPI:
             }
             if code:
                 payload["code"] = code
-            return jsonify({**payload, "data": payload})
+            return json_response({**payload, "data": payload})
 
         try:
             body = await _json_object()
+        except _PageInputError as exc:
+            return _input_error(exc)
+
+        # 格式正确的请求仍按探测契约用 200 + success 表示业务成功或失败。
+        try:
             if (
                 set(body) - {"id", "api_type", "base_url", "api_keys", "enable_proxy"}
                 or not isinstance(body.get("api_type"), str) or not isinstance(body.get("base_url"), str)
@@ -1554,11 +1692,9 @@ class PageAPI:
 
     async def save_providers(self):
         try:
-            body = await request.get_json(force=True)
-        except Exception:
-            return _err("请求体不是有效 JSON")
-        if not isinstance(body, Mapping):
-            return _err("节点配置格式无效")
+            body = await _json_object()
+        except _PageInputError as exc:
+            return _input_error(exc)
         incoming = body.get("providers", _MISSING)
         if incoming is not _MISSING and not isinstance(incoming, list):
             return _err("节点配置格式无效")
@@ -2385,12 +2521,14 @@ class PageAPI:
         # 目前 WebUI 走 providers/save 一并提交 primary_provider_id，本路由未被
         # 前端调用；保留作为独立 API 入口（命令 /imago_fusion provider-primary 同功能）。
         try:
-            body = await request.get_json(force=True)
-            provider_id = str((body or {}).get("provider_id", "")).strip()
+            body = await _json_object()
+            provider_id = str(body.get("provider_id", "")).strip()
             configured = [str(item.get("id", "")).strip() for item in (self.plugin.raw_config.get("providers", []) or []) if isinstance(item, Mapping)]
             if provider_id not in configured:
                 return _err("图片节点不存在", 404)
             self.plugin.store.set_primary_provider_id(provider_id)
             return _ok("主图片节点已更新", primary_provider_id=provider_id)
+        except _PageInputError as exc:
+            return _input_error(exc)
         except Exception:
             return _err("无法保存主图片节点", 500)

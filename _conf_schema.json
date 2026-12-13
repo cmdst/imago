@@ -92,7 +92,7 @@
             "description": "参考图总上限",
             "type": "int",
             "default": 0,
-            "hint": "消息附图优先，剩余名额再抽 Persona 图。例：上限 3 且带 1 张用户图时，最多取 2 张 Persona 图；0=不限制，主/备模型共用。"
+            "hint": "0=不限。优先保留核心必传图，再分配给消息附图和动态候选；发送时附图仍在最前，主/备模型共用上限。"
           },
           "available_models": {
             "description": "备选模型列表",
@@ -159,7 +159,7 @@
         "type": "string",
         "default": "",
         "_special": "select_provider",
-        "hint": "仅在 Plugin Page 勾选参考图并手动重建摘要时调用；必须选择支持图片输入的 Provider。留空则只按 Persona Prompt 摘要。"
+        "hint": "用于手动重建摘要、AI 视觉打标和已启用的参考图文字降级。须选择支持图片输入的 Provider；留空时无法打标。"
       },
       "optimizer_prompt": {
         "description": "副脑自定义提示词",
@@ -195,6 +195,38 @@
         "type": "bool",
         "default": false,
         "hint": "启用后，基准口径以低优先级后缀写入最终 prompt：Persona 出镜任务在副脑关闭或调用失败降级时注入（含默认第三方视角），普通绘图仅在「普通绘图也走副脑」开启且副脑调用失败降级时注入；开启时主 LLM 传的基准参数也会被消费（配置为 auto 时按它注入后缀）。关闭则降级路径保持原始描述。副脑自定义提示词只作用于副脑，不会注入图片 prompt。"
+      }
+    }
+  },
+  "reference_decision_config": {
+    "description": "参考图决策选图",
+    "type": "object",
+    "items": {
+      "enable": {
+        "description": "启用动态选图",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后按本轮需求选图，未命中时不补图；关闭时沿用原采样规则。核心必传始终优先。测试台预览也可能产生模型费用。"
+      },
+      "provider_id": {
+        "description": "决策 Provider",
+        "type": "string",
+        "default": "",
+        "_special": "select_provider",
+        "hint": "留空使用宿主默认决策 Provider；视觉直选请在 Studio 选择支持图片的聊天模型。"
+      },
+      "mode": {
+        "description": "决策模式",
+        "type": "string",
+        "default": "tags",
+        "options": ["tags", "vision"],
+        "hint": "tags：标签极速决策；vision：视觉直选，发送候选缩略图，不支持或失败时回退到标签。"
+      },
+      "max_dynamic": {
+        "description": "单次动态补选上限",
+        "type": "int",
+        "default": 2,
+        "hint": "1–8 张，合照共享。核心必传不占动态名额，但受节点总上限约束。"
       }
     }
   },

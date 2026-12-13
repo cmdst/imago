@@ -18,7 +18,6 @@ v1.4.0 保留的契约用例（§10.5）：T-P1..T-P5 / T-U3 / T-Y1。
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import json
 import os
@@ -26,7 +25,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from quart import Quart
+from web_client import page_call
 
 from imago_fusion.core.config import load_config
 from imago_fusion.integrations.web_api import (
@@ -159,23 +158,11 @@ def base_config():
 
 def build_app(raw, primary="main"):
     plugin = Plugin(raw, primary)
-    api = PageAPI(plugin)
-    app = Quart(__name__)
-    app.add_url_rule("/imago_fusion/providers", "providers", api.providers, methods=["GET"])
-    app.add_url_rule("/imago_fusion/providers/save", "save_providers", api.save_providers, methods=["POST"])
-    return app, plugin
+    return PageAPI(plugin), plugin
 
 
-def request(app, method="GET", path="/imago_fusion/providers", body=None):
-    async def run():
-        async with app.test_client() as client:
-            if method == "GET":
-                response = await client.get(path)
-            else:
-                response = await client.post(path, json=body)
-        return response.status_code, await response.get_json()
-
-    return asyncio.run(run())
+def request(app, method="GET", path="/providers", body=None):
+    return page_call(app, method, path, body)
 
 
 @pytest.fixture()
@@ -194,7 +181,7 @@ def get_state(env):
 
 def save(env, body):
     app, _plugin, _raw = env
-    return request(app, "POST", "/imago_fusion/providers/save", body)
+    return request(app, "POST", "/providers/save", body)
 
 
 # ---------------------------------------------------------------- catalog / GET
@@ -690,15 +677,12 @@ def env_r4(tmp_path):
     primary_path.write_text(json.dumps({"primary_provider_id": "main"}), encoding="utf-8")
     plugin = Plugin(raw)
     plugin.store = FileStore(primary_path)
-    app = Quart(__name__)
-    api = PageAPI(plugin)
-    app.add_url_rule("/imago_fusion/providers", "providers", api.providers, methods=["GET"])
-    app.add_url_rule("/imago_fusion/providers/save", "save_providers", api.save_providers, methods=["POST"])
+    app = PageAPI(plugin)
     return app, plugin, raw, config_path, primary_path
 
 
 def save_r4(env, body):
-    return request(env[0], "POST", "/imago_fusion/providers/save", body)
+    return request(env[0], "POST", "/providers/save", body)
 
 
 def disk_json(path):
@@ -1246,7 +1230,7 @@ class TestV140Contract:
         assert set(schema) == {
             "log_with_bot_id", "providers", "optimizer_config", "quota_config",
             "task_config", "persona_config", "storage_config", "reference_fallback_config",
-            "reference_compress_config", "baidu_config", "proxy_url", "template_override",
+            "reference_compress_config", "reference_decision_config", "baidu_config", "proxy_url", "template_override",
         }
         for retired in ("enhance_config", "upscale_config"):
             assert retired not in schema, retired

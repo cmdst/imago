@@ -28,10 +28,11 @@ async function check(label, action) {
 
 async function fixture(scenario, options, test, respond = () => undefined) {
   const env = {
-    PATH: process.env.PATH, LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1',
+    // Keep bytecode off the external checkout, but reuse heavy host imports between scenarios.
+    PATH: process.env.PATH, LANG: 'C.UTF-8', PYTHONPYCACHEPREFIX: join(process.env.TMPDIR || homedir(), 'imago-pycache'),
     HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, ASTRBOT_ROOT: process.env.ASTRBOT_ROOT,
   };
-  const server = spawn(python, ['-B', join(__dirname, 'loopback.py'), sdk, scenario, dashboardFrame], {
+  const server = spawn(python, [join(__dirname, 'loopback.py'), sdk, scenario, dashboardFrame], {
     env, stdio: ['ignore', 'pipe', 'ignore'],
   });
   const exit = new Promise(resolve => {
@@ -42,7 +43,7 @@ async function fixture(scenario, options, test, respond = () => undefined) {
   let browser;
   try {
     const [port] = await Promise.race([
-      once(lines, 'line'), exit.then(() => []), timeout(10000).then(() => []),
+      once(lines, 'line'), exit.then(() => []), timeout(45000).then(() => []),
     ]);
     verify(/^\d+$/.test(port || ''), 'loopback-start');
     const url = `http://127.0.0.1:${port}/`;
@@ -112,6 +113,9 @@ async function providersGet({el, waitCount}) {
 const tab = ({el}, name) => el(`[data-view="${name}"]`);
 async function openTab(ui, name, touch = false) {
   const activate = locator => touch ? locator.tap() : locator.click();
+  // Parent DOMContentLoaded may precede the iframe stylesheet and event bindings.
+  // Wait for the child handshake before checking the responsive menu (also after reload).
+  await ui.el('#bridge-status-pill.good').waitFor({state: 'attached'});
   const menu = ui.el('#menu-btn');
   if (await menu.isVisible() && !(await ui.el('#sidebar').evaluate(el => el.classList.contains('open')))) await activate(menu);
   await activate(tab(ui, name));
@@ -716,15 +720,19 @@ async function playgroundFlow(ui) {
   verify((await ui.observations()).generationRequests === 1, 'generate-writes-one-history-item');
 }
 
-async function studioV155(ui, width, touch) {
-  const {el} = ui;
-  const activate = locator => touch ? locator.tap() : locator.click();
-  const room = label => check(label, async () => verify(await el('html').evaluate((root, cssWidth) => {
+function studioLayout({el}, width) {
+  return label => check(label, async () => verify(await el('html').evaluate((root, cssWidth) => {
     const dialog = document.querySelector('#modal-backdrop.open .modal-box');
     const box = dialog?.getBoundingClientRect();
     return innerWidth === cssWidth && document.documentElement.scrollWidth <= innerWidth &&
       (!dialog || (box.left >= 0 && box.right <= innerWidth && box.bottom <= innerHeight && dialog.scrollWidth <= dialog.clientWidth));
   }, width), label));
+}
+
+async function studioV155(ui, width, touch) {
+  const {el} = ui;
+  const activate = locator => touch ? locator.tap() : locator.click();
+  const room = studioLayout(ui, width);
   const choose = async (selector, option) => {
     await activate(el(`${selector} .cselect-trigger`));
     await activate(el(`${selector} .cselect-opt`).getByText(option, {exact: true}));
@@ -887,6 +895,135 @@ async function studioV155(ui, width, touch) {
   await room('v155-replay-layout');
 }
 
+async function studioV160(ui, width, touch) {
+  const {el, page, waitCount} = ui;
+  const room = studioLayout(ui, width);
+  const activate = locator => touch ? locator.tap() : locator.click();
+  const flip = input => touch ? activate(input.locator('..')) : flipSwitch(input);
+  const choose = async (selector, value) => {
+    await activate(el(`${selector} .cselect-trigger`));
+    await activate(el(`${selector} [data-val="${value}"]`));
+  };
+  const saves = [];
+  page.on('request', request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/settings/save')) saves.push(request.postDataJSON());
+  });
+  if (touch) await activate(el('#theme-toggle'));
+  await openTab(ui, 'personas', touch);
+  await has(el('#persona-title'), 'persona-a');
+  const cards = el('#gallery .ref-card');
+  const first = cards.first(), second = cards.nth(1);
+  await second.waitFor();
+  verify(await cards.count() === 2, 'v160-initial-references');
+  const summary = el('#persona-summary');
+  await summary.fill('保留这份摘要草稿');
+  await activate(first.locator('[data-reference]'));
+  const pin = async (card, checked, index) => {
+    const input = card.locator('[data-ref-pin]');
+    await flip(input);
+    await waitCount('POST', 'references/update', 200, index);
+    await input.and(el('[aria-busy="false"]')).waitFor({state:'attached'});
+    verify(await input.isChecked() === checked && await card.locator('.ref-badge').isVisible() === checked, 'v160-pin-receipt');
+  };
+  await pin(first, true, 1);
+  verify(await el('#ref-limit-warning').isHidden(), 'v160-limit-inclusive');
+  await pin(second, true, 2);
+  await has(el('#ref-limit-warning'), '主节点上限 1 张');
+  await room('v160-pin-layout');
+  await pin(first, false, 3);
+  await el('#ref-limit-warning').waitFor({state:'hidden'});
+  await pin(second, false, 4);
+  await has(el('#ref-tag-hint'), '可能计费');
+  await activate(first.locator('[data-ref-tag]'));
+  await waitCount('POST', 'references/auto-tag');
+  await has(first.locator('.ref-tags'), '婚纱');
+  verify(await first.locator('[data-ref-tag]').isDisabled(), 'v160-tagged-image-protected');
+  const edit = first.locator('[data-ref-edit]');
+  await activate(edit);
+  await el('#ref-tags').waitFor();
+  verify((await el('#ref-tags').inputValue()).includes('婚纱'), 'v160-editor-prefilled');
+  await el('#ref-tags').fill('甲'.repeat(25));
+  await activate(el('#modal-confirm'));
+  await has(el('#modal-error'), '24');
+  await el('#ref-tags').fill('婚纱，夜景');
+  await el('#ref-note').fill('人工备注 <safe-text>');
+  await room('v160-editor-layout');
+  await activate(el('#modal-confirm'));
+  await waitCount('POST', 'references/update', 200, 5);
+  await el('#modal-backdrop').waitFor({state:'hidden'});
+  verify(await edit.evaluate(button => document.activeElement === button), 'v160-editor-returns-focus');
+  await has(first.locator('.ref-tags'), '夜景');
+  await activate(el('#ref-tag-all'));
+  await waitCount('POST', 'references/auto-tag', 200, 2);
+  await has(second.locator('.ref-tags'), '婚纱');
+  await has(el('#ref-tag-status'), '已打标 1 张');
+  await has(first.locator('.ref-note'), '人工备注 <safe-text>');
+  verify(!await first.locator('safe-text').count() && await el('#ref-tag-all').isDisabled(), 'v160-preserves-manual-annotation');
+  await equalInput(summary, '保留这份摘要草稿', 'v160-metadata-keeps-summary-draft');
+  verify(await first.locator('[data-reference]').isChecked(), 'v160-metadata-keeps-summary-selection');
+  await room('v160-tag-layout');
+
+  await openTab(ui, 'settings', touch);
+  await activate(el('[data-sub=reference]'));
+  const enable = setting(ui, 'bool', 'reference_decision_config.enable');
+  const max = setting(ui, 'num', 'reference_decision_config.max_dynamic');
+  await choose('#set-decision-mode', 'vision');
+  await has(el('#set-decision-mode .cselect-trigger'), '视觉直选');
+  await choose('#set-decision-mode', 'tags');
+  await choose('#set-decision-provider', 'fixture-decision');
+  await max.fill('1');
+  verify(!await enable.isChecked(), 'v160-default-off');
+  await flip(enable);
+  await waitCount('POST', 'settings/save');
+  await enable.and(el('[aria-busy="false"]')).waitFor({state:'attached'});
+  verify(await enable.isChecked() && JSON.stringify(saves) === JSON.stringify([{settings:{reference_decision_config:{enable:true}}}]), 'v160-only-enable-committed');
+  await equalInput(max, '1', 'v160-switch-keeps-limit-draft');
+  await has(el('#set-decision-provider .cselect-trigger'), 'fixture-decision');
+  await room('v160-settings-layout');
+  await activate(providerSave(ui));
+  await waitCount('POST', 'settings/save', 200, 2);
+  await el('#save-bar.show').waitFor({state:'hidden'});
+  await page.reload({waitUntil:'domcontentloaded'});
+  if (touch) await activate(el('#theme-toggle'));
+  await openTab(ui, 'settings', touch);
+  await activate(el('[data-sub=reference]'));
+  await has(el('#set-decision-provider .cselect-trigger'), 'fixture-decision');
+  await has(el('#set-decision-mode .cselect-trigger'), '标签极速决策');
+  await equalInput(max, '1', 'v160-limit-persisted');
+  verify(await enable.isChecked(), 'v160-enable-persisted');
+  await openTab(ui, 'personas', touch);
+  await has(el('#gallery'), '人工备注 <safe-text>');
+  await activate(el('#btn-send-persona-pg'));
+  await el('#pg-prompt').fill('婚纱');
+  if (await el('#pg-use-opt').isChecked()) await flip(el('#pg-use-opt'));
+  await has(el('#pg-dry-hint'), '可能');
+  const inspect = async root => {
+    await has(root, '标签');
+    await has(root, '跳过');
+    await has(root, '截断');
+    const selected = root.locator('[data-decision="selected"]').first();
+    await has(selected, '婚纱');
+    verify(Boolean((await selected.locator('.decision-reason').textContent()).trim()), 'v160-decision-reason');
+  };
+  await activate(el('#pg-dry-run'));
+  await waitCount('POST', 'playground/preview-prompt');
+  await inspect(el('#pg-reference-decision'));
+  verify(await ui.count('POST', 'playground/generate', 0) === 0, 'v160-preview-only');
+  await room('v160-preview-layout');
+  await activate(el('#pg-run-btn'));
+  await waitCount('POST', 'playground/generate');
+  await el('#pg-result-img').waitFor();
+  await inspect(el('#pg-reference-decision'));
+  const taskId = (await el('#pg-stage-meta .pill').last().textContent()).replace(/^任务：/, '');
+  await openTab(ui, 'tasks', touch);
+  await el('#task-search').fill(taskId);
+  await activate(el('.task-card [data-task-detail]'));
+  await waitCount('GET', 'tasks/detail');
+  await inspect(el('#modal-content .reference-decision'));
+  await room('v160-task-layout');
+  await activate(el('#modal-cancel'));
+}
+
 const desktop = {viewport: {width: 1280, height: 900}};
 const android = width => ({
   viewport: {width, height: 873}, deviceScaleFactor: 2.75, isMobile: true, hasTouch: true,
@@ -926,6 +1063,8 @@ const cases = {
   'playground-dry-run-and-history': ['normal', desktop, playgroundFlow],
   'studio-v155-desktop': ['v155', desktop, ui => studioV155(ui, 1280, false)],
   'studio-v155-touch-375': ['v155', android(375), ui => studioV155(ui, 375, true)],
+  'v160-desktop': ['v160', desktop, ui => studioV160(ui, 1280, false)],
+  'v160-touch-375': ['v160', android(375), ui => studioV160(ui, 375, true)],
   'persona-race': () => personaRace({fixture, check, verify}),
 };
 

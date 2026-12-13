@@ -22,13 +22,13 @@ const state={
   tasks:[],providers:[],primary:'',storedPrimary:'',storedPrimaryNode:'',providerSaving:false,providerRenaming:false,
   primaryChosen:false,originalIds:new Set(),originalPrimary:'',
   catalog:{version:1,api_types:[],groups:[],thinking_values:[],thinking_labels:{}},
-  chatProviders:[], settingsChatProviders:[], config:{}, settingsBaseline:{},settingsEdits:new Map(),settingsLoaded:false,settingsSub:'optimizer',
+  chatProviders:[], settingsChatProviders:[], decisionProviders:[], config:{}, settingsBaseline:{},settingsEdits:new Map(),settingsLoaded:false,settingsSub:'optimizer',
   view:'playground', personaSourceFilter:'all', personaReferences:new Map(),taskFilter:'all', taskThumbs:new WeakMap(), quotasLoaded:false,
   pg:{mode:'t2i',prompt:'',nodeId:'auto',styleOverride:'',ratio:'1:1',mainPersona:'',companions:[],i2iFiles:[],useOptimizer:true,useBaidu:false,busy:false,result:null,inspection:null,error:'',status:'就绪',restoreNotice:''},
   presets:[],presetId:'',presetLoading:false,presetLoaded:false,presetError:'',
   dirty:false,quotaDirty:false,quotaSaving:false,quotas:[],quotaPolicy:{},deletedQuotaIds:new Set(),quotaSort:{key:'user_id',direction:'asc'},
   rebuilding:false,selectedReferences:new Set(),expanded:new Set(),warnings:[],bindings:null,providersLoaded:false,
-  personaDetail:null,galleryPersona:'',
+  personaDetail:null,galleryPersona:'',gallerySeq:0,galleryRefs:new Map(),
   providerConfirming:false,providerBaselines:new Map(),pendingToggles:new Map()
 };
 const providerProbes=new WeakMap();
@@ -92,6 +92,8 @@ function providerComplete(item){
 /* ---------------------------------------------------------------- Persona */
 let personaRequestSeq=0;
 let personaListSeq=0;
+// 同一角色的元数据回执包含整张图的状态；串行写，避免旧标签覆盖新开关，反之亦然。
+const referenceWrites=new Map();
 function isLocalPersona(id){return Object.hasOwn(state.personaSources,id)&&state.personaSources[id]==='local'}
 function syncPersonaActions(){
   const button=$('#delete-persona');
@@ -107,7 +109,11 @@ function clearPersonaDetail(){
   beginPersonaRequest('');
   state.personaDetail=null;
   state.galleryPersona='';
+  state.galleryRefs.clear();
   state.selectedReferences.clear();
+  $('#ref-tag-status').textContent='';
+  $('#ref-tag-all').disabled=true;
+  $('#ref-limit-warning').hidden=true;
   closeLightbox();
   $('#persona-title').textContent='请选择角色';
   $('#p-detail-source').hidden=true;
@@ -217,7 +223,7 @@ function renderedPersonaTarget(action){
 function renderedGalleryTarget(action){
   const personaId=renderedPersonaTarget(action);
   if(!personaId)return '';
-  if(state.galleryPersona!==personaId){
+  if(state.galleryPersona!==personaId||state.gallerySeq!==state.personaDetail.seq){
     notify(`图库还在刷新，本次${action}已取消，请稍后重试`,true);
     return '';
   }
@@ -230,14 +236,23 @@ async function loadPersonaDetail(options){
   closeLightbox();
   syncPersonaActions();
   const editor=$('#persona-summary');editor.setAttribute('aria-busy','true');
+  $('#ref-tag-all').disabled=true;
+  $('#ref-tag-status').textContent='';
+  $('#ref-limit-warning').hidden=true;
   let result;
-  try{result=await apiGet('detail',{persona_id:personaId})}
-  finally{if(personaRequestCurrent(request))editor.setAttribute('aria-busy','false')}
+  try{
+    // A → B → A 时旧代次不能直接写回；等 A 的操作完成，再读最新详情。
+    const pending=referenceWrites.get(personaId);
+    if(pending){await pending.catch(()=>{});if(!personaRequestCurrent(request))return}
+    result=await apiGet('detail',{persona_id:personaId});
+  }finally{if(personaRequestCurrent(request))editor.setAttribute('aria-busy','false')}
   if(!personaRequestCurrent(request))return;
   if(!result.success)throw new Error(result.message||'读取失败');
   $('#persona-title').textContent=personaId;
   $('#persona-prompt').textContent=result.prompt||'空 prompt';
-  $('#persona-summary').value=result.summary||'';
+  // 同角色刷新素材时保留未保存的摘要；仅在提交后草稿仍未变时应用新摘要。
+  const previous=state.personaDetail;
+  if(previous?.personaId!==personaId||editor.value===(options?.submittedSummary??previous.summary))editor.value=result.summary||'';
   updateSummaryCount();
   const summaryMode=$('#summary-mode');
   summaryMode.textContent=result.summary?result.summary_manual?'手工覆写':'自动摘要':'未设置';
@@ -246,12 +261,131 @@ async function loadPersonaDetail(options){
   $('#upload').disabled=!$('#reference-files').files?.length;
   $('#persona-summary').setAttribute('aria-busy','false');
   $('#save-summary').disabled=false;
-  state.personaDetail={personaId,seq:request.seq,source:result.source||state.personaSources[personaId]};
+  state.personaDetail={personaId,seq:request.seq,source:result.source||state.personaSources[personaId],
+    summary:result.summary||'',limit:result.primary_reference_limit};
   $('#p-detail-source').textContent=state.personaDetail.source==='local'?'本地角色':'AstrBot 人设';
   $('#p-detail-source').hidden=false;
   syncPersonaActions();
   await renderGallery(result.references||[],request);
   if(!personaRequestCurrent(request))return;
+}
+function referenceTags(tags){
+  if(!Array.isArray(tags)||!tags.length)return '';
+  return `<div class="ref-tags">${tags.map(tag=>`<span class="pill">${esc(tag)}</span>`).join('')}</div>`;
+}
+function needsTags(ref){return !ref.tags?.length&&!ref.note}
+function referenceCaption(ref){
+  if(needsTags(ref))return '<span class="card-sub">未标注</span>';
+  return referenceTags(ref.tags)+(ref.note?`<p class="ref-note">${esc(ref.note)}</p>`:'');
+}
+function referenceCard(ref,image,label,checked){
+  const name=attr(ref.name);
+  return `<div class="ref-card ${checked?'selected':''}" data-ref-card="${name}">
+    <div class="ref-media">${image}${label}<span class="ref-badge" ${ref.pinned?'':'hidden'}>核心必传</span></div>
+    <div class="ref-foot"><span title="${name}">${esc(ref.name)}</span><button type="button" class="btn btn-sm btn-ghost" data-delete="${name}" aria-label="移除 ${name}">移除</button></div>
+    <div class="ref-caption">${referenceCaption(ref)}</div>
+    <div class="ref-pin"><span>核心必传</span><label class="switch"><input type="checkbox" data-ref-pin="${name}" aria-label="核心必传：${name}" ${ref.pinned?'checked':''}><span class="switch-track"></span><span class="switch-thumb"></span></label></div>
+    <div class="ref-actions">
+      <button type="button" class="btn btn-sm" data-ref-edit="${name}" aria-label="编辑标签和备注：${name}">编辑标注</button>
+      <button type="button" class="btn btn-sm" data-ref-tag="${name}" aria-describedby="ref-tag-hint" aria-label="AI 一键视觉打标：${name}" ${needsTags(ref)?'':'disabled'}>AI 视觉打标</button>
+    </div>
+  </div>`;
+}
+function syncReferenceControls({busy=false,filename,patch,tagging=false}={}){
+  const refs=[...state.galleryRefs.values()];
+  const limit=state.personaDetail?.limit, pinned=refs.filter(ref=>ref.pinned).length;
+  const warning=$('#ref-limit-warning');
+  warning.hidden=!(Number.isSafeInteger(limit)&&limit>0&&pinned>limit);
+  warning.textContent=warning.hidden?'':`已固定 ${pinned} 张，超出主节点上限 ${limit} 张。超出的图片可能被截断，请减少核心必传图或调整节点上限。`;
+  const batch=$('#ref-tag-all');
+  batch.disabled=busy||!refs.some(needsTags);
+  batch.textContent=tagging&&!filename?'正在打标…':'AI 批量打标';
+  batch.setAttribute('aria-busy',String(tagging&&!filename));
+  for(const card of $('#gallery').querySelectorAll('[data-ref-card]')){
+    const ref=state.galleryRefs.get(card.dataset.refCard);
+    const pin=card.querySelector('[data-ref-pin]'), tag=card.querySelector('[data-ref-tag]');
+    const pendingPin=ref.name===filename&&patch?.pinned!==undefined;
+    syncSwitch(pin,pendingPin?patch.pinned:ref.pinned,pendingPin);
+    pin.disabled=busy;pin.setAttribute('aria-disabled',String(busy));
+    card.querySelector('[data-ref-edit]').disabled=busy;
+    card.querySelector('[data-delete]').disabled=busy;
+    const pendingTag=tagging&&ref.name===filename;
+    tag.disabled=busy||!needsTags(ref);
+    tag.textContent=pendingTag?'打标中…':'AI 视觉打标';
+    tag.setAttribute('aria-busy',String(pendingTag));
+  }
+}
+// 仅替换命中的标注文本，不重载详情、缩略图、选集或编辑器；模态框关闭后仍可回焦原按钮。
+async function writeReference(detail,filename,patch){
+  const personaId=detail.personaId, tagging=!patch;
+  const stale='图库已更新，请重新选择参考图。';
+  if(!personaRequestCurrent(detail)||detail.seq!==state.gallerySeq||state.galleryPersona!==personaId)throw new Error(stale);
+  if(referenceWrites.has(personaId))throw new Error('正在保存参考图，请稍后重试。');
+  const ref=state.galleryRefs.get(filename);
+  if(filename&&!ref)throw new Error(stale);
+  if(tagging&&!(filename?needsTags(ref):[...state.galleryRefs.values()].some(needsTags)))throw new Error('已有标注，不会重复打标。');
+  const status=$('#ref-tag-status');
+  if(tagging)status.textContent='视觉模型正在打标…';
+  syncReferenceControls({busy:true,filename,patch,tagging});
+  const body={persona_id:personaId,...(filename?{filename}:{}),...patch};
+  const pending=apiPost(tagging?'references/auto-tag':'references/update',body);
+  referenceWrites.set(personaId,pending);
+  try{
+    const result=await pending;
+    if(!result.success)throw new Error(result.message||'参考图保存失败，请重试。');
+    const updates=tagging?result.updated:[result.reference];
+    if(!Array.isArray(updates)||updates.some(item=>typeof item?.name!=='string'||(filename&&item.name!==filename)||
+      typeof item.pinned!=='boolean'||typeof item.note!=='string'||!Array.isArray(item.tags)||item.tags.some(tag=>typeof tag!=='string'))||
+      (tagging&&!['failed','skipped','remaining'].every(key=>Number.isSafeInteger(result[key])&&result[key]>=0)))throw new Error('参考图回执无效，请刷新核对。');
+    if(updates.length&&state.pg.mode==='persona'&&[state.pg.mainPersona,...state.pg.companions].includes(personaId))invalidatePlayground();
+    if(!personaRequestCurrent(detail))return;
+    const changed=new Map(updates.map(item=>[item.name,item]));
+    for(const [name,item] of changed){
+      if(state.galleryRefs.has(name))state.galleryRefs.set(name,item);
+    }
+    for(const card of $('#gallery').querySelectorAll('[data-ref-card]')){
+      const item=changed.get(card.dataset.refCard);if(!item)continue;
+      card.querySelector('.ref-badge').hidden=!item.pinned;
+      card.querySelector('.ref-caption').innerHTML=referenceCaption(item);
+    }
+    if(tagging){
+      const {skipped,failed,remaining}=result;
+      status.textContent=`已打标 ${updates.length} 张，跳过 ${skipped} 张，失败 ${failed} 张，剩余 ${remaining} 张。${remaining?'可继续批量打标。':''}${failed?'请检查识图模型后重试。':''}`;
+      notify(status.textContent,failed>0);
+    }else{
+      status.textContent='';
+      notify(patch.pinned===undefined?'标签和备注已保存。':result.reference.pinned?'已设为核心必传。':'已取消核心必传。');
+    }
+  }catch(error){
+    if(!personaRequestCurrent(detail))return;
+    if(tagging)status.textContent=error.message||'打标失败，请重试。';
+    throw error;
+  }finally{
+    referenceWrites.delete(personaId);
+    if(personaRequestCurrent(detail))syncReferenceControls();
+  }
+}
+function autoTagReferences(filename){
+  if(renderedGalleryTarget('AI 打标'))return writeReference(state.personaDetail,filename);
+}
+function editReference(filename){
+  if(!renderedGalleryTarget('编辑标注'))return;
+  const detail=state.personaDetail, ref=state.galleryRefs.get(filename);
+  if(!ref)return;
+  return openModal({title:'编辑标签和备注',desc:`${detail.personaId} · ${filename}`,confirmText:'保存标注',
+    content:`<div class="stack">
+      <label class="field"><span class="field-label">标签</span><input class="input" id="ref-tags" aria-describedby="ref-tags-help" autocomplete="off">
+        <span class="card-sub" id="ref-tags-help">用逗号分隔，最多 12 个，每个不超过 24 字。</span></label>
+      <label class="field"><span class="field-label">备注（最多 160 字）</span><textarea class="textarea" id="ref-note" rows="3"></textarea></label>
+    </div>`,
+    setup:()=>{$('#ref-tags').value=(ref.tags||[]).join('，');$('#ref-note').value=ref.note||''},
+    onConfirm:()=>{
+      const tags=[...new Set($('#ref-tags').value.split(/[,，、\n]/).map(tag=>tag.trim()).filter(Boolean))];
+      const note=$('#ref-note').value.trim();
+      if(tags.length>12||tags.some(tag=>[...tag].length>24))throw new Error('最多 12 个标签，每个不超过 24 字。');
+      if([...note].length>160)throw new Error('备注不能超过 160 字。');
+      return writeReference(detail,filename,{tags,note});
+    }});
 }
 async function renderGallery(refs,request){
   const gallery=$('#gallery');
@@ -271,7 +405,7 @@ async function renderGallery(refs,request){
     const image=src
       ? `<button type="button" class="image-preview" data-preview-reference="${attr(ref.name)}" aria-label="查看参考图 ${attr(ref.name)}"><img class="ref-thumb" src="${attr(src)}" alt=""></button>`
       : `<div class="ref-thumb preview-error">${esc(preview?.message||'预览图片无效')}</div>`;
-    return {src,card:`<div class="ref-card ${checked?'selected':''}">${label}${image}<div class="ref-foot"><span title="${attr(ref.name)}">${esc(ref.name)}</span><button type="button" class="btn btn-sm btn-danger" data-delete="${attr(ref.name)}">移除</button></div></div>`};
+    return {src,card:referenceCard(ref,image,label,checked)};
   }));
   if(!personaRequestCurrent(generation))return;
   state.selectedReferences=new Set(state.galleryPersona===generation.personaId?refs.map(ref=>ref.name).filter(name=>state.selectedReferences.has(name)):[]);
@@ -282,6 +416,9 @@ async function renderGallery(refs,request){
   if(state.view==='playground')renderPlayground();
   // 卡片与选集同时生效的那一刻才登记图库归属（包括空库）。
   state.galleryPersona=generation.personaId;
+  state.gallerySeq=generation.seq;
+  state.galleryRefs=new Map(refs.map(ref=>[ref.name,ref]));
+  syncReferenceControls();
 }
 function readFile(file){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result).split(',')[1]);reader.onerror=reject;reader.readAsDataURL(file)})}
 function sameFiles(current,expected){
@@ -1173,8 +1310,24 @@ async function saveQuotas(){
     if (state.settingsSub === "reference"){
       const rc = c.reference_compress_config;
       const rf = c.reference_fallback_config;
+      const rd = c.reference_decision_config;
       panel.innerHTML = `
         <div class="stack">
+          ${rd?`<div class="card stack decision-settings">
+            <div>
+              <h2 class="card-title">参考图决策选图</h2>
+              <p class="card-sub">先为核心必传图预留名额，再按画面需求动态补选。开启后只选匹配的图片，关闭时沿用原有采样方式。</p>
+            </div>
+            ${toggleHtml('reference_decision_config.enable','启用参考图决策','开关即时保存。预览和出图都可能调用决策模型并产生费用。',rd.enable)}
+            <div class="grid-3">
+              <div class="field"><span class="field-label">决策 Provider</span><div id="set-decision-provider"></div></div>
+              <div class="field"><span class="field-label">决策方式</span><div id="set-decision-mode"></div></div>
+              <label class="field"><span class="field-label">最多动态补选（1–8 张）</span>
+                <input class="input" type="number" min="1" max="8" step="1" required data-cfg-num="reference_decision_config.max_dynamic" value="${esc(rd.max_dynamic)}">
+              </label>
+            </div>
+            <p class="card-sub">标签模式只读取标签和备注。视觉直选需选择支持图片的聊天模型，会发送候选缩略图；不支持或调用失败时回退到标签决策。</p>
+          </div>`:''}
           <div class="card stack">
             <div class="card-head" style="margin-bottom:0"><div><h2 class="card-title">参考图压缩管线 <span class="pill good">强烈建议开启</span></h2><p class="card-sub">避免多张原图走代理上行时触碰 180s 节点超时</p></div></div>
             <div class="grid-2">
@@ -1210,6 +1363,12 @@ async function saveQuotas(){
           </div>
         </div>
       `;
+      if(rd){
+        const modes=[{value:'tags',label:'标签极速决策'},{value:'vision',label:'视觉直选'}];
+        const options=providerOptions(rd.provider_id,state.decisionProviders,'宿主默认决策');
+        renderCustomSelect($('#set-decision-provider'),options,rd.provider_id,v=>editSetting('reference_decision_config.provider_id',v),'决策 Provider');
+        renderCustomSelect($('#set-decision-mode'),modes,rd.mode,v=>editSetting('reference_decision_config.mode',v),'决策方式');
+      }
     }
 
     if (state.settingsSub === "baidu"){
@@ -1389,9 +1548,18 @@ function applySettings(result){
   const data=result.data??result;
   if(result.success!==true||data.success!==true||data.ok===false)throw new Error(result.message||data.message||'读取系统设置失败。');
   if(!record(data.settings)||!SETTINGS_GROUPS.every(group=>record(data.settings[group]))||!Array.isArray(data.chat_providers))throw new Error('系统设置回执缺少配置组或 Provider 列表。');
+  // 旧版回执没有决策组：不显示不可保存的控件；新版则校验这个组和独立 Provider 目录。
+  const decision=data.settings.reference_decision_config;
+  if(decision!==undefined||state.settingsBaseline.reference_decision_config!==undefined){
+    if(!record(decision)||typeof decision.enable!=='boolean'||typeof decision.provider_id!=='string'||
+      !['tags','vision'].includes(decision.mode)||!validDynamicLimit(decision.max_dynamic)||!Array.isArray(data.decision_providers)){
+      throw new Error('系统设置回执缺少有效的参考图决策配置或模型列表。');
+    }
+  }
   state.settingsBaseline=clone(data.settings);
   state.config=clone(data.settings);
   state.settingsChatProviders=data.chat_providers.filter(item=>typeof item?.id==='string');
+  state.decisionProviders=decision?data.decision_providers.filter(item=>typeof item?.id==='string'&&item.id):[];
   state.settingsLoaded=true;
 }
 let settingsLoad;
@@ -1465,7 +1633,7 @@ async function commitSettingSwitch(path,target){
     // A full reply can predate another switch or a local draft. Apply only this field.
     putSetting(state.settingsBaseline,path,committed);
     putSetting(state.config,path,committed);
-    if(path.startsWith('optimizer_config.')||path.startsWith('task_config.'))invalidatePlayground();
+    if(path.startsWith('optimizer_config.')||path.startsWith('task_config.')||path.startsWith('reference_decision_config.'))invalidatePlayground();
     notify('开关已保存。');
   }catch(error){notify(error.message||'开关保存失败，请重试。',true)}
   finally{state.pendingToggles.delete(key);paint(committed,false);updateSaveBar()}
@@ -1486,8 +1654,10 @@ function refreshSettingDependencies(){
   }
   updateSidebarStatus();
 }
-function chatOptions(current){
-  const options=[{value:'',label:'跟随当前会话默认 LLM'},...state.settingsChatProviders.map(item=>({value:item.id,label:item.label||[item.id,item.model].filter(Boolean).join(' · ')}))];
+function validDynamicLimit(value){return Number.isInteger(value)&&value>=1&&value<=8}
+function chatOptions(current){return providerOptions(current,state.settingsChatProviders,'跟随当前会话默认 LLM')}
+function providerOptions(current,providers,defaultLabel){
+  const options=[{value:'',label:defaultLabel},...providers.map(item=>({value:item.id,label:item.label||[item.id,item.model].filter(Boolean).join(' · ')}))];
   if(current&&!options.some(item=>item.value===current))options.push({value:current,label:`${current}（当前不可用）`});
   return options;
 }
@@ -1496,6 +1666,10 @@ async function saveSettings(){
   const payload={};
   const clearing=[];
   for(const [key,value] of state.settingsEdits){
+    if(key==='reference_decision_config.max_dynamic'&&!validDynamicLimit(value)){
+      notify('请将参考图决策的动态补选上限设为 1 到 8 之间的整数。',true);
+      $(`[data-cfg-num="${key}"]`)?.focus();return false;
+    }
     if(typeof value==='number'&&!Number.isFinite(value)||value===null){notify(`请填写有效数值：${key}`,true);return false}
     if(key.startsWith('baidu_config.clear_')&&value===true)clearing.push(key.endsWith('secret_key')?'Secret Key':'API Key');
     if(!SECRET_SETTING.has(key)||value&&value!==MASKED_SECRET)putSetting(payload,key,value);
@@ -1614,6 +1788,32 @@ function renderPlayground(){
   $('#pg-i2i-thumbs').innerHTML=pg.i2iFiles.map((file,index)=>`<span class="pick-chip active"><img src="${esc(file.url)}" alt="">${esc(file.name)} (${Math.ceil(file.size/1024)} KB) <button type="button" data-rm-i2i="${index}" class="btn btn-sm btn-ghost" aria-label="移除 ${esc(file.name)}">×</button></span>`).join('');
   renderPlaygroundOutput();
 }
+// 测试台和任务历史都只展示本次回执，不从当前设置或角色库推断旧任务的选图结果。
+function referenceDecisionHtml(decision){
+  if(!record(decision)||!decision.status)return '';
+  const modes={off:'动态决策已关闭',tags:'标签极速决策',vision:'视觉直选'};
+  const statuses={disabled:'核心必传优先，其余沿用原有采样',capacity:'节点名额已满，未补选',
+    no_candidates:'没有可补选的参考图',selected:'模型已选图',no_match:'没有匹配的参考图，未补选',
+    unavailable:'决策模型不可用，未补选',text_only:'本次仅发送文字，未附带参考图'};
+  const mode=Object.hasOwn(modes,decision.mode)?modes[decision.mode]:'未知模式';
+  const status=Object.hasOwn(statuses,decision.status)?statuses[decision.status]:'未记录决策结果';
+  const count=value=>Number.isSafeInteger(value)&&value>=0?value:'—';
+  const group=(key,title)=>{
+    const rows=Array.isArray(decision[key])?decision[key].filter(item=>typeof item?.name==='string'):[];
+    if(!rows.length)return '';
+    return `<div class="decision-group" data-decision="${key}">
+      <strong>${title} · ${rows.length} 张</strong>
+      <ul>${rows.map(item=>`<li><span>${esc(item.name)}</span>${referenceTags(item.tags)}<span class="decision-reason">${esc(item.reason||'未记录原因')}</span></li>`).join('')}</ul>
+    </div>`;
+  };
+  return `<section class="reference-decision" aria-label="参考图决策透视">
+    <div class="row"><h3>参考图决策透视</h3><span class="pill">${mode}</span></div>
+    <p>${status}</p>
+    ${decision.fallback===true?'<p class="ref-warning">视觉直选不可用，已回退到标签模式。</p>':''}
+    ${group('pinned','核心必传（Pinned）')}${group('selected','决策模型动态选中')}
+    <p class="decision-counts">候选图跳过 ${count(decision.skipped)} 张 · 必传图截断 ${count(decision.truncated)} 张</p>
+  </section>`;
+}
 function renderPlaygroundOutput(){
   const pg=state.pg, result=pg.result;
   const img=$('#pg-result-img');
@@ -1634,6 +1834,7 @@ function renderPlaygroundOutput(){
     const relation=layer.kind==='reference_relation'||layer.tag==='reference_relation';
     return `<div class="pi-layer"${relation?' data-layer="reference_relation"':''}><span class="pi-tag">${esc(layer.tag)}</span><span>${esc(layer.text)}</span></div>`;
   }).join('');
+  $('#pg-reference-decision').innerHTML=referenceDecisionHtml(data?.reference_decision);
   const stats=data?.reference_stats;
   $('#pg-payload-stats').innerHTML=stats?`<span>附带参考图：<strong>${stats.count} 张</strong> · 原始 ${stats.raw_kb} KB</span><span class="pill ${stats.count&&!stats.compress_enabled?'warn':'good'}">预估 ${stats.estimated_kb} KB（压缩${stats.compress_enabled?'已开启':'已关闭'}）</span>`:'';
   for(const id of ['pg-dry-run','pg-run-btn'])$('#'+id).disabled=Boolean(pg.busy||pg.reading||!state.bridgeReady);
@@ -1677,7 +1878,7 @@ function playgroundReply(result,generate){
   if(typeof result.final_prompt!=='string'||!Array.isArray(result.layers)||result.layers.some(layer=>typeof layer?.tag!=='string'||typeof layer?.text!=='string'))throw new Error('服务端未返回有效的提示词及分层。');
   const stats=result.reference_stats;
   if((!generate||stats!==undefined)&&(!record(stats)||!['count','raw_kb','estimated_kb'].every(key=>typeof stats[key]==='number'&&Number.isFinite(stats[key])&&stats[key]>=0)||typeof stats.compress_enabled!=='boolean'))throw new Error('服务端未返回有效的参考图统计。');
-  if(!generate)return {final_prompt:result.final_prompt,layers:result.layers,reference_stats:stats};
+  if(!generate)return {final_prompt:result.final_prompt,layers:result.layers,reference_stats:stats,reference_decision:result.reference_decision};
   const image=safeImageUrl(result.image?.data_url);
   if(!image)throw new Error('测试任务返回的结果不是安全可显示的图片，请查看任务画廊。');
   if(typeof result.task_id!=='string'||!result.task_id||typeof result.node_id!=='string'||typeof result.model!=='string'||!Number.isFinite(result.elapsed_ms))throw new Error('测试任务回执缺少有效元数据，请查看任务画廊。');
@@ -1982,6 +2183,7 @@ function showTaskDetail(task,item){
     <div class="field"><div class="row task-prompt-head"><span class="field-label">出站提示词</span>
       ${prompt?'<button type="button" class="btn btn-sm btn-ghost" id="task-copy-prompt">复制出站提示词</button>':''}</div>
       <pre class="pi-final" id="task-outbound-prompt">${esc(prompt||'未记录')}</pre></div>
+    ${referenceDecisionHtml(task.reference_decision)}
     <div class="field"><span class="field-label">引用参考图 · ${count}${count==='未记录'?'':' 张'}</span>
       ${thumbs?`<div class="task-reference-list" id="task-reference-list">${thumbs}</div>`:'<p class="hint task-detail-status">没有可查看的引用缩略图。</p>'}
       <p class="hint task-detail-status">复填只能使用外部参考缩略图，角色素材仅供查看；运行前请核对参数与图像。</p>
@@ -2114,7 +2316,8 @@ async function actOnSummary(rebuild){
   const personaId=rebuild?renderedGalleryTarget(label):renderedPersonaTarget(label);
   if(!personaId)return;
   const detail=state.personaDetail;
-  const summary=$('#persona-summary').value.trim();
+  const submittedSummary=$('#persona-summary').value;
+  const summary=submittedSummary.trim();
   if(!rebuild&&!summary){notify('外观摘要不能为空。',true);return}
   const body=rebuild?{persona_id:personaId,reference_names:[...state.selectedReferences]}:{persona_id:personaId,summary};
   state.savingSummary=!rebuild;
@@ -2124,7 +2327,7 @@ async function actOnSummary(rebuild){
     const result=await apiPost(rebuild?'rebuild':'summary',body);
     if(!result.success)throw new Error(result.message||`${label}失败。`);
     notify(result.message||`${label}成功。`);
-    if(personaRequestCurrent(detail))await loadPersonaDetail();
+    if(personaRequestCurrent(detail))await loadPersonaDetail({submittedSummary});
   }finally{state.savingSummary=false;setRebuildLoading(false);$('#save-summary').disabled=!personaRequestCurrent(state.personaDetail)}
 }
 async function removeReference(filename){
@@ -2359,13 +2562,20 @@ function bindControls(){
   on('#reference-files','change',e=>{$('#upload').disabled=!state.current||!e.target.files?.length});
   on('#upload','click',()=>uploadReferences());
   activateDropzone('#p-dropzone','#reference-files',files=>{if(files.length)return uploadReferences(files)});
-  delegate('#gallery','change','[data-reference]',(input)=>{
+  on('#ref-tag-all','click',()=>autoTagReferences());
+  delegate('#gallery','change','[data-reference],[data-ref-pin]',input=>{
+    if(input.dataset.refPin!==undefined){
+      if(!renderedGalleryTarget('设置核心必传')){input.checked=!input.checked;return}
+      return writeReference(state.personaDetail,input.dataset.refPin,{pinned:input.checked});
+    }
     if(!renderedGalleryTarget('选择参考图')){input.checked=!input.checked;return}
     const name=input.dataset.reference;
     if(input.checked)state.selectedReferences.add(name);else state.selectedReferences.delete(name);
     input.closest('.ref-card')?.classList.toggle('selected',input.checked);
   });
-  delegate('#gallery','click','[data-delete],[data-preview-reference]',button=>{
+  delegate('#gallery','click','[data-delete],[data-preview-reference],[data-ref-tag],[data-ref-edit]',button=>{
+    if(button.dataset.refEdit!==undefined)return editReference(button.dataset.refEdit);
+    if(button.dataset.refTag!==undefined)return autoTagReferences(button.dataset.refTag);
     if(button.dataset.delete!==undefined)return removeReference(button.dataset.delete);
     const personaId=renderedGalleryTarget('查看参考图');if(!personaId)return;
     const filename=button.dataset.previewReference;

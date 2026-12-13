@@ -8,6 +8,7 @@
     'providers', 'providers/save', 'providers/rename', 'providers/test', 'providers/toggle',
     'quotas', 'quotas/save', 'personas', 'personas/create', 'personas/delete',
     'detail', 'upload', 'delete', 'preview', 'rebuild', 'summary', 'tasks', 'task-image',
+    'references/update', 'references/auto-tag',
     'settings', 'settings/save', 'playground/preview-prompt', 'playground/generate',
     'playground/presets', 'playground/presets/save', 'playground/presets/delete', 'tasks/detail',
   ]);

@@ -17,6 +17,7 @@ from ..core.persona_lookup import companion_capacity
 from ..core.prompt_snapshot import configured_secrets, native_secrets, redact_snapshot_text
 from ..core.prompting import playground_prompt_layers
 from ..services import persona_store
+from ..services.reference_selection import public_decision
 
 MAX_REFERENCE_IMAGES = 20
 MAX_REFERENCE_BYTES = 32 * 1024 * 1024
@@ -202,6 +203,8 @@ class PlaygroundService:
         manager = getattr(self.plugin.context, "provider_manager", None)
         lookup = getattr(manager, "get_provider_by_id", None)
         if callable(lookup):
+            # Decision replies are projected to local scores only. Never resolve a decision
+            # provider here: an all-pinned library must incur no decision lookup.
             ids = {cfg.optimizer_provider_id, cfg.vision_provider_id, getattr(provider, "astrbot_provider_id", "")}
             for provider_id in sorted(ids - {""}):
                 try:
@@ -251,6 +254,7 @@ class PlaygroundService:
                     **self._prompt_result(task, plan.request.prompt, secrets,
                                           api_type=getattr(provider, "api_type", ""), relation=plan.relation),
                     "reference_stats": self._reference_stats(plan, cfg),
+                    "reference_decision": public_decision(plan.decision, secrets),
                 }
         except TimeoutError:
             raise PlaygroundError("提示词预览超时", 504, "playground_timeout") from None
@@ -319,5 +323,6 @@ class PlaygroundService:
             "elapsed_ms": task.runtime["playground_elapsed_ms"],
             "image": {"mime_type": mime, "data_url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"},
             "reference_stats": task.runtime["playground_reference_stats"],
+            "reference_decision": task.runtime.get("outbound_decision", {}),
             **task.runtime["playground_prompt_result"],
         }

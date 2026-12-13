@@ -16,7 +16,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import At, Image, Plain
 from astrbot.api.provider import ProviderRequest
-from astrbot.api.star import Context, Star, StarTools, register
+from astrbot.api.star import Context, Star, StarTools
 
 try:
     from astrbot.core.utils.quoted_message import (
@@ -56,7 +56,8 @@ from .core import failure_reply
 from .core.images import caption_media, raster_mime
 from .core.network import fetch_reference, materialize_result
 from .core.enhance import BAIDU_MAX_OUTPUT_BYTES
-from .integrations.playground import MAX_REFERENCE_BYTES, MAX_REFERENCE_IMAGES
+from .integrations.playground import MAX_REFERENCE_BYTES
+from .services.reference_selection import prepare_references
 from .core.prompt_snapshot import configured_secrets, redact_snapshot_text
 from .core.persona_lookup import companion_capacity, match_personas, split_photo_target, suggest_personas
 from .core.persona_resolve import persona_prompt, resolve_persona, runner_persona_id
@@ -119,7 +120,6 @@ def _persona_image_mime(filename: str) -> str:
     return {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}.get(Path(filename).suffix.lower(), "image/png")
 
 
-@register("imago_fusion", "Wolfycz", "IMAGO·FUSION：映相骨架 + AstrBot 原生 Provider（反代网页端）绘图", "1.5.5")
 class ImagoFusion(Star):
     _STAGE_LABELS = {
         TaskStage.QUEUED: "排队中",
@@ -194,7 +194,24 @@ class ImagoFusion(Star):
             except Exception:
                 logger.warning("[ImagoFusion] providers 模板键补齐已应用，但落盘失败（仅本次运行生效）")
 
+    def _configure_studio(self) -> None:
+        # 4.30.3 forbids unknown ViewSpec fields before initialize. Keep the on-disk
+        # declaration portable and enhance only this plugin's in-memory metadata.
+        lookup = getattr(self.context, "get_registered_star", None)
+        metadata = lookup("imago_fusion") if callable(lookup) else None
+        for view in getattr(metadata, "views", ()) or ():
+            if view.name != "webui" or "icon" not in getattr(type(view), "model_fields", {}):
+                continue
+            view.icon = "logo.png"
+            # The decision-only selector arrived alongside view icons in 4.30.4.
+            # Older dashboards use the generic selector; Studio lists both types.
+            schema = getattr(self.raw_config, "schema", None) or {}
+            provider = schema.get("reference_decision_config", {}).get("items", {}).get("provider_id")
+            if isinstance(provider, dict):
+                provider["_special"] = "select_provider_decision"
+
     async def initialize(self):
+        self._configure_studio()
         self._migrate_provider_template_keys()
         # v1.4.3（R7-F1a）：启动只做**只读**加载，绝不在这里登记任何归属。
         #
@@ -246,41 +263,12 @@ class ImagoFusion(Star):
             # 逐节点隔离）全在调度器里，main 不再持有整条降级流程。
             captioner=self._fallback_caption,
             info=self._scheduler_info,
+            warn=self._scheduler_warning,
             bindings=self.bindings,
             prompt_log=self._scheduler_prompt_log,
             safety_rewriter=self._rewrite_safe_scene,
         )
-        api = PageAPI(self)
-        for route, handler, methods, desc in (
-            ("/imago_fusion/personas", api.personas, ["GET"], "获取 Persona 列表"),
-            ("/imago_fusion/personas/create", api.create_local_persona, ["POST"], "新建本地角色"),
-            ("/imago_fusion/personas/delete", api.delete_local_persona, ["POST"], "删除本地角色"),
-            ("/imago_fusion/tasks", api.tasks, ["GET"], "获取最近任务"),
-            ("/imago_fusion/tasks/detail", api.task_detail, ["GET"], "获取任务诊断"),
-            ("/imago_fusion/task-image", api.task_image, ["GET"], "查看已交付成品"),
-            ("/imago_fusion/providers/rename", api.rename_provider, ["POST"], "安全重命名节点"),
-            ("/imago_fusion/detail", api.detail, ["GET"], "获取 Persona 素材详情"),
-            ("/imago_fusion/upload", api.upload, ["POST"], "上传 Persona 参考图"),
-            ("/imago_fusion/delete", api.delete, ["POST"], "删除 Persona 参考图"),
-            ("/imago_fusion/preview", api.preview, ["GET"], "预览 Persona 参考图"),
-            ("/imago_fusion/rebuild", api.rebuild, ["POST"], "重建 Persona 外观摘要"),
-            ("/imago_fusion/summary", api.set_summary, ["POST"], "手工覆写 Persona 外观摘要"),
-            ("/imago_fusion/providers", api.providers, ["GET"], "获取图片节点与当前主节点"),
-            ("/imago_fusion/providers/primary", api.set_primary_provider, ["POST"], "设置主图片生成节点"),
-            ("/imago_fusion/providers/save", api.save_providers, ["POST"], "保存图片节点配置"),
-            ("/imago_fusion/providers/test", api.test_provider, ["POST"], "测试节点并拉取模型"),
-            ("/imago_fusion/providers/toggle", api.toggle_setting, ["POST"], "即时保存配置开关"),
-            ("/imago_fusion/quotas", api.quotas, ["GET"], "获取绘图额度列表"),
-            ("/imago_fusion/quotas/save", api.save_quotas, ["POST"], "保存绘图额度列表"),
-            ("/imago_fusion/settings", api.settings, ["GET"], "获取脱敏插件配置"),
-            ("/imago_fusion/settings/save", api.save_settings, ["POST"], "保存插件配置"),
-            ("/imago_fusion/playground/preview-prompt", api.preview_prompt, ["POST"], "预览测试台出站提示词"),
-            ("/imago_fusion/playground/generate", api.generate_playground, ["POST"], "运行测试台绘图"),
-            ("/imago_fusion/playground/presets", api.list_scene_presets, ["GET"], "获取场景预设"),
-            ("/imago_fusion/playground/presets/save", api.save_scene_preset, ["POST"], "保存场景预设"),
-            ("/imago_fusion/playground/presets/delete", api.delete_scene_preset, ["POST"], "删除场景预设"),
-        ):
-            self.context.register_web_api(route, handler, methods, desc)
+        PageAPI(self).register(self.context)
 
     def _quota_today(self) -> str:
         try:
@@ -358,6 +346,13 @@ class ImagoFusion(Star):
             self._log_prefix(task.runtime.get("source_event")) + " " + message,
             *safe_args,
         )
+
+    def _scheduler_warning(self, task, message=None, *args):
+        if message is None:  # existing transport diagnostics pass a single sanitized line
+            logger.warning("[ImagoFusion] %s", redact_debug(task))
+            return
+        args = tuple(redact_debug(arg) if isinstance(arg, str) else arg for arg in args)
+        logger.warning(self._log_prefix(task.runtime.get("source_event")) + " " + message, *args)
 
     def _scheduler_prompt_log(self, task, snapshot: str) -> None:
         # 调度器在出站边界完成逐字段脱敏；这里不截断或重写快照。
@@ -1401,101 +1396,8 @@ class ImagoFusion(Star):
                     style=resolved_style,
                     fallback_suffix=True,
                 )
-            # v1.4.2 C-PERSONA：人格图库**只读本 Persona 的目录**（不搬旧图、不跨
-            # 人格借库、不改原图），并把"缺目录 / 空库 / 读取失败"三者分开：
-            # 前两者是正常"没有图"，读取失败必须让任务安全失败（0 provider calls），
-            # 不许静默伪装成空库（t3 验收）。
-            scan = self.store.scan_references(task.persona_id)
-            if not dry_run:
-                task.runtime["persona_alias"] = self._persona_alias(task.persona_id)
-            task.runtime.setdefault(
-                "persona_source", attempt_diagnostics.PERSONA_SOURCE_UNKNOWN
-            )
-            if scan.status == persona_store.REFERENCE_STATUS_ERROR:
-                # 枚举/探测本身失败 ≠ 空库。先落"状态 + 封闭原因"并打一条 WARN
-                # （同一格式串、同一份来源），再让任务在这里安全失败：此刻还没有
-                # 任何 provider 调用，manifest/日志/终态三者说的是同一件事。
-                self._record_persona_library(
-                    task,
-                    status=scan.status,
-                    pool=0,
-                    skipped=scan.skipped,
-                    reason=scan.reason,
-                )
-                if not dry_run:
-                    self._log_persona_library(task, warn=True)
-                raise persona_store.PersonaReferenceError(scan.reason or "enum_failed")
-            persona_references = []
-            def read_persona_reference(persona_id, name):
-                if not dashboard:
-                    return self.store.read_reference(persona_id, name)
-                used = [*task.request.references, *persona_references]
-                remaining = MAX_REFERENCE_BYTES - sum(len(item.data) for item in used)
-                if remaining <= 0 or len(used) >= MAX_REFERENCE_IMAGES:
-                    raise persona_store.PersonaReferenceError("playground_limit")
-                try:
-                    return self.store.read_reference(persona_id, name, max_bytes=min(cfg.max_upload_bytes, remaining))
-                except OverflowError:
-                    raise persona_store.PersonaReferenceError("playground_limit") from None
-
-            for entry in scan.entries:
-                name = str(entry["name"])
-                try:
-                    data = read_persona_reference(task.persona_id, name)
-                except persona_store.PersonaReferenceError as error:
-                    # 只有**真的读进内存**的才算可读池：读失败时 pool 报已读张数，
-                    # 绝不把没读到的候选称成"读到了"。
-                    self._record_persona_library(
-                        task,
-                        status=persona_store.REFERENCE_STATUS_ERROR,
-                        pool=len(persona_references),
-                        skipped=scan.skipped,
-                        reason=error.reason,
-                    )
-                    if not dry_run:
-                        self._log_persona_library(task, warn=True)
-                    raise
-                mime = _persona_image_mime(name)
-                persona_references.append(ImageInput(data, mime, Path(name).name))
-            self._record_persona_library(
-                task,
-                status=scan.status,
-                pool=len(persona_references),
-                skipped=scan.skipped,
-            )
-            if members:
-                groups = [(task.persona_id, len(persona_references))]
-                skipped = scan.skipped
-                for member_id, _, name in members:
-                    member_scan = self.store.scan_references(member_id)
-                    skipped += member_scan.skipped
-                    if member_scan.status == persona_store.REFERENCE_STATUS_ERROR:
-                        self._record_persona_library(task, status=member_scan.status, pool=len(persona_references), skipped=skipped, reason=member_scan.reason)
-                        if not dry_run:
-                            self._log_persona_library(task, warn=True)
-                        raise persona_store.PersonaReferenceError(member_scan.reason or "enum_failed")
-                    group_size = 0
-                    for entry in member_scan.entries:
-                        filename = str(entry["name"])
-                        try:
-                            data = read_persona_reference(member_id, filename)
-                        except persona_store.PersonaReferenceError as exc:
-                            self._record_persona_library(task, status=persona_store.REFERENCE_STATUS_ERROR, pool=len(persona_references), skipped=skipped, reason=exc.reason)
-                            if not dry_run:
-                                self._log_persona_library(task, warn=True)
-                            raise
-                        persona_references.append(ImageInput(data, _persona_image_mime(filename), filename))
-                        group_size += 1
-                    groups.append((name, group_size))
-                    if not dry_run:
-                        logger.info(
-                            "%s task=%s 合照角色图库 alias=%s status=%s pool=%d skipped=%d",
-                            self._log_prefix(task.runtime.get("source_event")), task.id[:8],
-                            self._persona_alias(member_id), member_scan.status, group_size, member_scan.skipped,
-                        )
-                task.runtime["persona_reference_groups"] = groups
-                self._record_persona_library(task, status=scan.status if not persona_references else persona_store.REFERENCE_STATUS_OK, pool=len(persona_references), skipped=skipped)
-            task.runtime["persona_references"] = persona_references
+            task.runtime.setdefault("persona_source", attempt_diagnostics.PERSONA_SOURCE_UNKNOWN)
+            await prepare_references(self, task, cfg, members, dry_run=dry_run, mime_for_name=_persona_image_mime)
         elif use_optimizer:
             # 普通绘图经副脑（generate_fusion_image 且「普通绘图也走副脑」开启，见
             # core/config.optimizer_in_use）：副脑按解析出的成像基准整理画面；

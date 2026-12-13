@@ -29,7 +29,7 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
-from quart import Quart
+from web_client import page_call
 
 from imago_fusion.core.models import (
     DEFAULT_FALLBACK_CAPTION_PROMPT,
@@ -306,26 +306,12 @@ def base_config() -> dict:
 
 
 def build_app(raw, plugin=None):
-    api = PageAPI(plugin if plugin is not None else Plugin(raw))
-    app = Quart(__name__)
-    app.add_url_rule("/imago_fusion/providers", "providers", api.providers, methods=["GET"])
-    app.add_url_rule(
-        "/imago_fusion/providers/save", "save_providers", api.save_providers, methods=["POST"]
-    )
-    return app
+    return PageAPI(plugin if plugin is not None else Plugin(raw))
 
 
 def request(app, method="GET", body=None):
-    async def run():
-        async with app.test_client() as client:
-            response = (
-                await client.get("/imago_fusion/providers")
-                if method == "GET"
-                else await client.post("/imago_fusion/providers/save", json=body)
-            )
-        return response.status_code, await response.get_json()
-
-    return asyncio.run(run())
+    path = "/providers" if method == "GET" else "/providers/save"
+    return page_call(app, method, path, body)
 
 
 @pytest.fixture()

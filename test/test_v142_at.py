@@ -390,6 +390,13 @@ class _PluginHarness:
         self.active_send = mods["active_send"]
         self.main = mods["main"]
         self.ImageResult = mods["ImageResult"]
+        # AstrMessageEvent.send queues an unowned Metric.upload task even on fake
+        # transports. Its SQLite thread can outlive IsolatedAsyncioTestCase's loop.
+        # Isolate telemetry only; still execute the actual event and all hooks.
+        from unittest.mock import AsyncMock, patch
+        from astrbot.core.utils.metrics import Metric
+
+        self.enterContext(patch.object(Metric, "upload", new_callable=AsyncMock))
         self._registry = self.active_send.star_handlers_registry
         self.addCleanup(setattr, self.active_send, "star_handlers_registry", self._registry)
 

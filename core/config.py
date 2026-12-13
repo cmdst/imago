@@ -9,6 +9,7 @@ from .models import (
     ProviderConfig,
     QuotaConfig,
     ReferenceCompressConfig,
+    ReferenceDecisionConfig,
     ReferenceFallbackConfig,
     RuntimeConfig,
 )
@@ -250,6 +251,7 @@ def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
     storage = _group(raw, "storage_config")
     baidu_raw = _group(raw, "baidu_config")
     reference_fallback_raw = _group(raw, "reference_fallback_config")
+    decision = _group(raw, "reference_decision_config")
     reference_compress_raw = _group(raw, "reference_compress_config")
     style = _style(optimizer.get("optimizer_style", "default(通用)"))
     checkin_min = max(0, int(quota_raw.get("daily_checkin_quota_min", 1) or 0))
@@ -280,6 +282,12 @@ def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
             checkin_enabled=bool(quota_raw.get("enable_checkin", False)),
             checkin_quota_min=checkin_min,
             checkin_quota_max=checkin_max,
+        ),
+        reference_decision=ReferenceDecisionConfig(
+            enable=_bool_or_default(decision.get("enable"), False),
+            provider_id=str(decision.get("provider_id") or "").strip(),
+            mode="vision" if decision.get("mode") == "vision" else "tags",
+            max_dynamic=max(1, min(8, _int_or_default(decision.get("max_dynamic"), 2))),
         ),
         optimizer_enabled=bool(optimizer.get("enable_optimizer", True)),
         optimize_plain_draw=bool(optimizer.get("optimize_plain_draw", False)),

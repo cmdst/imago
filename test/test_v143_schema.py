@@ -107,6 +107,7 @@ class SchemaShapeTests(unittest.TestCase):
                 "log_with_bot_id",
                 "providers",
                 "optimizer_config",
+                "reference_decision_config",
                 "quota_config",
                 "task_config",
                 "persona_config",

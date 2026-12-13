@@ -9,7 +9,8 @@ import json
 import logging
 import socket
 import sys
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, redirect_stdout
+from unittest.mock import Mock, AsyncMock
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -17,7 +18,8 @@ from types import SimpleNamespace
 from hypercorn.asyncio import serve
 from hypercorn.config import Config as ServerConfig
 from PIL import Image
-from quart import Quart, Response, jsonify
+from fastapi import FastAPI, Request
+from fastapi.responses import Response
 from markupsafe import escape
 
 from dashboard_contract import load_dashboard_contract
@@ -26,8 +28,15 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 WEBUI = ROOT / "pages" / "webui"
 
-# The checkout directory need not be named imago_fusion. Load only its package,
-# stores and real handler module; do not import main.py or initialize AstrBot.
+# Derive the isolated development checkout from the explicitly supplied SDK.
+# Reserve stdout for the ephemeral listener port, not import-time framework logs.
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parents[2]))
+with redirect_stdout(sys.stderr):
+    from astrbot.api.web import PluginRequest, bind_request_context
+    from astrbot.api.provider import DecisionBooleanAnswer, DecisionProvider, ProviderType
+    from astrbot.core.provider.decision import DecisionService
+    from astrbot.core.star.context import Context
+
 spec = importlib.util.spec_from_file_location(
     "imago_fusion", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)]
 )
@@ -140,6 +149,31 @@ def make_image(color=(34, 76, 112)):
     return result.getvalue()
 
 
+def setup_decision(context):
+    # Use the real DecisionService (including its provider type check); no network.
+    async def ask(questions, state):
+        choices = {f"ref_{c['index']}": c for c in state["candidates"]}
+        assert set(questions) == set(choices)
+        return {key: DecisionBooleanAnswer(probability=0.95 if state["prompt"] in c["tags"] else 0.0)
+                for key, c in choices.items()}
+
+    provider = Mock(spec=DecisionProvider)
+    provider.meta.return_value = SimpleNamespace(id="fixture-decision", type="openai_decision",
+                                                 model="fixture-model", provider_type=ProviderType.DECISION)
+    provider.provider_config = {}
+    provider.ask = ask
+    providers = {"fixture-decision": provider,
+                 "fixture-aux": SimpleNamespace(provider_config={"modalities": ["image"]})}
+    context.provider_manager = SimpleNamespace(
+        decision_provider_insts=[provider],
+        get_provider_by_id=AsyncMock(side_effect=providers.get),
+    )
+    context.decision = DecisionService(context.provider_manager)
+    context.llm_generate = AsyncMock(return_value=SimpleNamespace(
+        completion_text=json.dumps({"tags": ["婚纱"], "note": "白色礼服"}, ensure_ascii=False),
+    ))
+
+
 class FixturePlugin:
     def __init__(self, root, scenario):
         self.store = PersonaStore(root)
@@ -152,7 +186,7 @@ class FixturePlugin:
         providers = [
             {"id": "fixture-node", "api_type": "astrbot_native", "astrbot_provider_id": "fixture-provider"}
         ] if scenario != "empty" else []
-        if scenario in {"writes", "probe", "probe-rejected", "toggle", "toggle-fail", "v155"}:
+        if scenario in {"writes", "probe", "probe-rejected", "toggle", "toggle-fail", "v155", "v160"}:
             host = "https://fixture.invalid/v1"
             keys = ["synthetic-fixture-only"]
             providers.append({"id": "fixture-http", "api_type": "openai_image", "base_url": host, "api_keys": keys})
@@ -178,7 +212,7 @@ class FixturePlugin:
                 error_code="fixture_failed", error_message="fixture failure reason",
                 final_prompt="fixture legacy prompt", reference_count=2,
             )
-        if scenario in {"persona-race", "v155"}:
+        if scenario in {"persona-race", "v155", "v160"}:
             for persona_id in ("persona-a", "persona-b"):
                 directory = self.store.persona_dir(persona_id)
                 directory.mkdir(parents=True)
@@ -187,6 +221,11 @@ class FixturePlugin:
             if scenario == "persona-race":
                 (self.store.persona_dir("persona-a") / "a-only.png").write_bytes(make_image())
         config = {"providers": providers}
+        if scenario == "v160":
+            setup_decision(self.context)
+            providers[1]["reference_image_limit"] = 1
+            config["optimizer_config"] = {"vision_provider_id": "fixture-aux"}
+            self.store.add_reference("persona-a", make_image((50, 73, 135)), "image/png")
         if scenario in {"toggle", "toggle-fail"}:
             providers[0].update(enabled=True, stream=False)
             providers[1].update(enabled=True, enable_proxy=False, model="saved-http-model")
@@ -200,14 +239,23 @@ class FixturePlugin:
         )
         self.initial_config = json.loads(self.raw_config.path.read_bytes())
         self.initial_bindings = self._binding_bytes()
-        if scenario == "v155":
+        if scenario in {"v155", "v160"}:
             self.scheduler = TaskScheduler(lambda: load_config(self.raw_config), self, self.finish, lambda *args: None,
                                            bindings=self.bindings)
 
     async def _character_registry(self):
         return {name: name for name in await self.list_persona_ids()}
 
+    def _companion_capacity(self, cfg):
+        from imago_fusion.main import ImagoFusion
+        return ImagoFusion._companion_capacity(self, cfg)
+
     async def _prepare(self, task):
+        if self.scenario == "v160":
+            from imago_fusion.main import ImagoFusion
+            instance = object.__new__(ImagoFusion)
+            instance.__dict__.update(self.__dict__)
+            return await instance._prepare(task)
         task.runtime["original_user_prompt"] = task.request.prompt
         if task.persona_id:
             picture = make_image((55, 33, 88))
@@ -265,7 +313,7 @@ class FixturePlugin:
         return [ProviderFixture(), ProviderFixtureSecondary()]
 
     async def list_persona_ids(self):
-        if self.scenario in {"persona-race", "v155"}:
+        if self.scenario in {"persona-race", "v155", "v160"}:
             return ["persona-a", "persona-b"]
         return ["fixture-astrbot"] if self.scenario == "media" else []
 
@@ -316,44 +364,24 @@ class FixturePlayground:
 
 def create_app(plugin, sdk, dashboard):
     api = PageAPI(plugin, probe_session_factory=plugin.upstream.session, probe_resolver=plugin.upstream.resolve)
-    if plugin.scenario != "v155":
+    if plugin.scenario not in {"v155", "v160"}:
         for operation in ("preview_prompt", "generate"):
             setattr(api._playground, operation, getattr(FixturePlayground(plugin), operation))
-    app = Quart(__name__)
-    app.logger.disabled = True
-    for route, method, handler in (
-        ("providers", "GET", api.providers),
-        ("providers/save", "POST", api.save_providers),
-        ("providers/rename", "POST", api.rename_provider),
-        ("providers/test", "POST", api.test_provider),
-        ("providers/toggle", "POST", api.toggle_setting),
-        ("quotas", "GET", api.quotas),
-        ("quotas/save", "POST", api.save_quotas),
-        ("personas", "GET", api.personas),
-        ("personas/create", "POST", api.create_local_persona),
-        ("personas/delete", "POST", api.delete_local_persona),
-        ("detail", "GET", api.detail),
-        ("upload", "POST", api.upload),
-        ("delete", "POST", api.delete),
-        ("preview", "GET", api.preview),
-        ("rebuild", "POST", api.rebuild),
-        ("summary", "POST", api.set_summary),
-        ("tasks", "GET", api.tasks),
-        ("tasks/detail", "GET", api.task_detail),
-        ("settings", "GET", api.settings),
-        ("settings/save", "POST", api.save_settings),
-        ("playground/preview-prompt", "POST", api.preview_prompt),
-        ("playground/generate", "POST", api.generate_playground),
-        ("playground/presets", "GET", api.list_scene_presets),
-        ("playground/presets/save", "POST", api.save_scene_preset),
-        ("playground/presets/delete", "POST", api.delete_scene_preset),
-        ("task-image", "GET", api.task_image),
-    ):
-        app.add_url_rule(PREFIX + route, route, handler, methods=[method])
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    host = SimpleNamespace(registered_web_apis=[])
+    host.register_web_api = Context.register_web_api.__get__(host)
+    api.register(host)
+    [(route, handler, methods, _)] = host.registered_web_apis
+    assert route == "/imago_fusion/<path:subpath>"
+
+    @app.api_route(PREFIX + "{subpath:path}", methods=methods)
+    async def extension(subpath: str, request: Request):
+        with bind_request_context(PluginRequest(request, path_params={"subpath": subpath}, plugin_name="imago_fusion")):
+            return await handler(subpath=subpath)
 
     @app.get("/fixture-observations")
     async def observations():
-        return jsonify(plugin.observations())
+        return plugin.observations()
 
     @app.get("/")
     async def parent_page():
@@ -363,18 +391,18 @@ def create_app(plugin, sdk, dashboard):
             '<style>html,body{margin:0;height:100%}iframe{display:block;border:0;width:100%;height:100%}</style>'
             f'<iframe title="{title}" referrerpolicy="{escape(dashboard.referrer_policy)}" '
             f'sandbox="{escape(dashboard.sandbox)}"></iframe><script src="/host.js"></script>',
-            content_type="text/html; charset=utf-8",
+            media_type="text/html",
         )
 
     @app.get("/host.js")
     async def parent_bridge():
         host = (HERE / "host.js").read_text(encoding="utf-8")
         script = host.replace("// @fixture:dashboard-contract", dashboard.script, 1)
-        return Response(script, content_type="text/javascript; charset=utf-8")
+        return Response(script, media_type="text/javascript")
 
     @app.get("/api/plugin/page/bridge-sdk.js")
     async def child_bridge():
-        return Response(sdk, content_type="text/javascript; charset=utf-8")
+        return Response(sdk, media_type="text/javascript")
 
     @app.get("/pages/index.html")
     async def child_page():
@@ -382,14 +410,14 @@ def create_app(plugin, sdk, dashboard):
         sdk_url = "/api/plugin/page/bridge-sdk.js"
         if sdk_url not in html:
             html = html.replace("</body>", f'<script src="{sdk_url}"></script></body>', 1)
-        return Response(html, content_type="text/html; charset=utf-8")
+        return Response(html, media_type="text/html")
 
-    @app.get("/pages/<name>")
+    @app.get("/pages/{name}")
     async def child_asset(name):
         content_type = {"app.js": "text/javascript", "style.css": "text/css"}.get(name)
         if content_type is None:
-            return Response(status=404)
-        return Response((WEBUI / name).read_bytes(), content_type=f"{content_type}; charset=utf-8")
+            return Response(status_code=404)
+        return Response((WEBUI / name).read_bytes(), media_type=content_type)
 
     return app
 

@@ -125,6 +125,7 @@ def app(monkeypatch):
 
     monkeypatch.setattr(socket, "getaddrinfo", network_forbidden)
     monkeypatch.setattr(socket, "create_connection", network_forbidden)
+    from astrbot.api import provider, web
     # Package/module attributes also need isolation if another test collected real AstrBot.
     for name in list(sys.modules):
         if name == "astrbot" or name.startswith("astrbot."):
@@ -142,13 +143,14 @@ def app(monkeypatch):
 
     module("astrbot")
     module("astrbot.api", logger=logging.getLogger("imago.entry-test"))
+    monkeypatch.setitem(sys.modules, "astrbot.api.web", web)
     module("astrbot.api.event", AstrMessageEvent=DecoratingEvent, filter=SimpleNamespace(
         command_group=_group, command=_decorator, llm_tool=_decorator,
         on_llm_request=_decorator, permission_type=_decorator, PermissionType=SimpleNamespace(ADMIN=1),
     ))
     module("astrbot.api.message_components", At=At, Plain=Plain, Image=Image)
-    module("astrbot.api.provider", ProviderRequest=object)
-    module("astrbot.api.star", Context=object, Star=object, StarTools=object, register=_decorator)
+    monkeypatch.setitem(sys.modules, "astrbot.api.provider", provider)
+    module("astrbot.api.star", Context=object, Star=object, StarTools=object)
     module("astrbot.core")
     module("astrbot.core.message")
     module("astrbot.core.message.message_event_result", MessageChain=MessageChain,

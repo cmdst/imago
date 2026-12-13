@@ -42,6 +42,7 @@ from ..core.references import CAPTION_MAX_IMAGES, classify_rejection
 from ..core.security import safe_label
 from ..providers import ADAPTERS, NativeAdapter
 from . import persona_store
+from .reference_selection import public_decision
 
 
 # -------------------------------------------- 文字降级常量（v1.4.3 唯一事实源 = prompting）
@@ -164,6 +165,7 @@ class ReferencePlan:
     persona_groups: tuple[tuple[str, int], ...] = ()
     raw_reference_bytes: int = 0
     relation: str = ""
+    decision: dict | None = None
 
     @property
     def total(self) -> int:
@@ -400,11 +402,7 @@ class TaskScheduler:
 
     @staticmethod
     def _plan_attempt_request(task: DrawTask, provider, cfg) -> ReferencePlan:
-        """算出**一次 adapter 调用**的参考图实发计划（显式优先 + 人格按限额补位）。
-
-        显式参考永远在前。聊天的单人/普通绘图保留不截显式图的兼容语义；合照和
-        测试台遵守节点总限额，先给显式图，再按角色顺序轮转剩余名额。``0`` 表示不限。
-        """
+        """Reserve anchors first, then external images and candidates. Keep wire roles contiguous."""
         # v1.4.1 C-COMPRESS：主流程在 ``_prepare`` 末尾把"发往 provider 的副本"算好并
         # 放进 runtime（``send_references`` / ``send_persona_references``）。这里优先取
         # 副本；缺失时退回原图（例如压缩关闭、单元测试直接调本方法）。**不得**在这里
@@ -424,27 +422,42 @@ class TaskScheduler:
         library_status = str(task.runtime.get("persona_library_status", "") or "")
         limit = max(0, int(getattr(provider, "reference_image_limit", 0) or 0))
         collage = "persona_reference_groups" in task.runtime
-        if limit > 0 and (collage or task.kind == "playground"):
-            explicit_references = explicit_references[:limit]
-        persona_budget = max(0, limit - len(explicit_references)) if limit else len(persona_references)
+        selection = task.runtime.get("reference_selection")
+        reserved = selection.anchor_count if selection else 0
+        if limit:
+            explicit_references = explicit_references[:max(0, limit - reserved)]
+        persona_budget = limit - len(explicit_references) if limit else len(persona_references)
         persona_groups: tuple[tuple[str, int], ...] = ()
-        if collage:
-            groups = _split_persona_groups(task.runtime["persona_reference_groups"], persona_references)
-            selected_persona, persona_groups = _sample_persona_groups(groups, persona_budget)
-        elif limit > 0:
-            selected_persona = random.sample(
-                persona_references,
-                min(persona_budget, len(persona_references)),
-            ) if persona_budget else []
+        decision = None
+        if selection and (reserved or selection.mode != "off"):
+            groups = task.runtime.get("persona_reference_groups")
+            if collage:
+                _split_persona_groups(groups, persona_references)  # validate counts before attributing roles
+            sent, persona_groups = selection.allocate(len(persona_references), persona_budget, groups)
+            selected_persona = [persona_references[i] for i in sent]
+            decision = selection.snapshot(sent)
         else:
-            selected_persona = persona_references
+            # Unconfigured libraries keep their pre-1.6 sampling and collage rotation.
+            if collage:
+                groups = _split_persona_groups(task.runtime["persona_reference_groups"], persona_references)
+                selected_persona, persona_groups = _sample_persona_groups(groups, persona_budget)
+            elif limit > 0:
+                selected_persona = random.sample(
+                    persona_references, min(persona_budget, len(persona_references)),
+                ) if persona_budget else []
+            else:
+                selected_persona = persona_references
+            if selection:
+                decision = selection.snapshot(range(len(selected_persona)))
         # 实发原因：只解释"人格图为什么不是全量"，绝不把池大小当实发张数。
         # ``persona_pool`` 报的是**可读池**（原始张数，`_prepare` 落盘的那个），
         # 不是本次采样集合的大小：压缩去重可能让副本比原图少，"池"若跟着副本变
         # 就等于拿实发冒充实有。采样/裁剪判定仍以真正参与采样的集合为准。
         readable_pool = task.runtime.get("persona_reference_pool")
         persona_pool = int(readable_pool) if isinstance(readable_pool, int) and readable_pool >= 0 else len(persona_references)
-        if not persona_references:
+        if decision and decision["truncated"]:
+            reason = REFERENCE_REASON_TRIMMED
+        elif not persona_references:
             if library_status == "missing":
                 reason = REFERENCE_REASON_LIBRARY_MISSING
             elif library_status == "empty":
@@ -499,6 +512,7 @@ class TaskScheduler:
             persona_groups=persona_groups,
             raw_reference_bytes=raw_reference_bytes,
             relation=relation,
+            decision=decision,
         )
 
     @staticmethod
@@ -842,6 +856,8 @@ class TaskScheduler:
                     task.runtime.get("original_user_prompt", ""), secrets,
                 )[:16000]
                 task.runtime["outbound_references"] = (plan.request.references, plan.explicit_count)
+                if plan.decision:
+                    task.runtime["outbound_decision"] = public_decision(plan.decision, secrets)
                 if capture:
                     capture(prompt, attempt, model, secrets, plan)
                 if config.debug_mode:
@@ -1491,6 +1507,8 @@ class TaskScheduler:
                 persona_budget=0,
                 reference_limit=max(0, int(getattr(attempt, "reference_image_limit", 0) or 0)),
                 reason=REFERENCE_REASON_TEXT_FALLBACK,
+                decision=(task.runtime["reference_selection"].snapshot([], text_only=True)
+                          if "reference_selection" in task.runtime else None),
                 library_status=str(task.runtime.get("persona_library_status", "") or ""),
             )
             self.debug(
@@ -1781,6 +1799,9 @@ class TaskScheduler:
                 # ``config`` 是本函数开头已取好的 RuntimeConfig，不新增一次
                 # load_config（逐图重复解析的教训就在那儿）。
                 plan = self._plan_attempt_request(task, attempt, config)
+                if plan.decision and plan.decision["truncated"] and model_index == 1:
+                    self.warn(task, "核心必传图超过节点上限 %d，已按顺序省略 %d 张。",
+                              plan.reference_limit, plan.decision["truncated"])
                 attempt_request = plan.request
                 task.runtime["current_provider_id"] = attempt.id
                 task.runtime["current_model"] = model

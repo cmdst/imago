@@ -213,12 +213,16 @@ class CommandDescriptionTests(unittest.TestCase):
         self.assertIn("generate_fusion_persona_image", tool_names)
         self.assertIn("list_local_persona", tool_names)
 
-    def test_plugin_version_is_registered(self):
-        """版本号在主注册入口同步到 1.5.5（其余版本位点由发布测试核对）。"""
-        source = (ROOT / "main.py").read_text(encoding="utf-8")
-        self.assertIn('"1.5.5"', source)
-        self.assertNotIn('"1.4.2"', source)
-        self.assertIsNotNone(plugin_main.ImagoFusion)
+    def test_plugin_uses_star_automatic_registration(self):
+        import ast
+        tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
+        self.assertFalse(any(isinstance(n, ast.alias) and n.name == "register" for n in ast.walk(tree)))
+        entry = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "ImagoFusion")
+        self.assertFalse(entry.decorator_list)
+        self.assertTrue(issubclass(plugin_main.ImagoFusion, plugin_main.Star))
+        self.assertNotIn("__del__", plugin_main.ImagoFusion.__dict__)
+        for method in ("initialize", "terminate"):
+            self.assertIn(method, plugin_main.ImagoFusion.__dict__)
 
 
 

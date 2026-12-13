@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import base64
 import copy
 import io
@@ -9,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from PIL import Image
-from quart import Quart
+from web_client import page_call
 
 from imago_fusion.core.credential_binding import CredentialBindings
 from imago_fusion.integrations import web_api
@@ -53,26 +52,9 @@ class Plugin:
 def env(tmp_path):
     plugin = Plugin(tmp_path / "new-data")
     api = web_api.PageAPI(plugin)
-    app = Quart(__name__)
-    for path, method, handler in (
-        ("personas", "GET", api.personas), ("personas/create", "POST", api.create_local_persona),
-        ("personas/delete", "POST", api.delete_local_persona), ("detail", "GET", api.detail),
-        ("upload", "POST", api.upload), ("delete", "POST", api.delete), ("preview", "GET", api.preview),
-        ("summary", "POST", api.set_summary), ("rebuild", "POST", api.rebuild),
-        ("tasks", "GET", api.tasks), ("task-image", "GET", api.task_image),
-        ("providers", "GET", api.providers), ("providers/save", "POST", api.save_providers),
-        ("providers/rename", "POST", api.rename_provider),
-        ("quotas", "GET", api.quotas), ("quotas/save", "POST", api.save_quotas),
-    ):
-        app.add_url_rule(f"/imago_fusion/{path}", path, handler, methods=[method])
 
     def call(path, *, query=None, body=None):
-        async def run():
-            client = app.test_client()
-            route = f"/imago_fusion/{path}"
-            result = await (client.get(route, query_string=query) if body is None else client.post(route, json=body))
-            return result.status_code, await result.get_json()
-        return asyncio.run(run())
+        return page_call(api, "GET" if body is None else "POST", path, body, query=query)
 
     return plugin, call
 

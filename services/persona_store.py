@@ -21,6 +21,7 @@ from threading import RLock
 from ..core.errors import DuplicateImage, SummaryError
 from ..core.images import MAX_DASHBOARD_IMAGE_PIXELS
 from ..core.models import TaskState
+from ..core.prompt_snapshot import redact_snapshot_text
 from ..core.security import redact_debug, safe_component, safe_label
 
 ALLOWED_MIME = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
@@ -230,6 +231,98 @@ class ReferenceScan:
     def pool(self) -> int:
         #: 可读参考图张数（**不是**任何节点实际发出去的张数）。
         return len(self.entries)
+
+
+_REFERENCE_METADATA = "reference_metadata"
+_METADATA_LIMIT = 8192
+_METADATA_FIELDS = {"tags", "note", "pinned"}
+_UNSAFE_METADATA = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]"
+    r"|://|data:|base64,|(?:^|\s)(?:/|[a-z]:\\)|\bsk-[a-z0-9_-]{8,}", re.I
+)
+
+
+def reference_patch(value: dict) -> dict:
+    """Use the same conservative schema for edits, vision suggestions and disk reads."""
+    def text(item: object, limit: int) -> str:
+        if not isinstance(item, str) or len(item) > limit or _UNSAFE_METADATA.search(item):
+            raise ValueError("参考图文字格式无效或过长")
+        item = " ".join(item.split())
+        if redact_debug(item) != item or redact_snapshot_text(item, ()) != item:
+            raise ValueError("参考图文字中不能包含凭据、链接、路径或图片数据")
+        return item
+
+    if not isinstance(value, dict) or not value or value.keys() - _METADATA_FIELDS:
+        raise ValueError("请仅更新参考图的置顶、标签或备注")
+    result = {}
+    if "pinned" in value:
+        if type(value["pinned"]) is not bool:
+            raise ValueError("置顶必须为布尔值")
+        result["pinned"] = value["pinned"]
+    if "tags" in value:
+        tags = value["tags"]
+        if not isinstance(tags, list) or len(tags) > 12:
+            raise ValueError("最多填写 12 个标签")
+        result["tags"] = list(dict.fromkeys(text(tag, 24) for tag in tags))
+        if "" in result["tags"]:
+            raise ValueError("标签不能为空")
+    if "note" in value:
+        result["note"] = text(value["note"], 160)
+    return result
+
+
+def _metadata_name(filename: str) -> str:
+    # Keep arbitrary legacy basenames (including NAME_MAX) out of sidecar paths.
+    return hashlib.sha256(os.fsencode(filename)).hexdigest() + ".json"
+
+
+def _asset_version(info: os.stat_result) -> tuple[int, ...]:
+    if not _regular_info(info):
+        raise FileNotFoundError("参考图不是独立普通文件")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _metadata_info(fd: int | None, name: str) -> os.stat_result | None:
+    if fd is None:
+        return None
+    try:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not _regular_info(info):
+        raise ValueError("无效的参考图元数据文件")
+    return info
+
+
+def _read_metadata(fd: int | None, filename: str) -> tuple[dict, tuple[int, ...] | None]:
+    name = _metadata_name(filename)
+    info = _metadata_info(fd, name)
+    if info is None:
+        return {"pinned": False, "tags": [], "note": ""}, None
+    raw = _read_regular_at(fd, name, _METADATA_LIMIT)
+    fields = reference_patch(json.loads(raw))
+    if fields.keys() != _METADATA_FIELDS:
+        raise ValueError("参考图元数据不完整")
+    return fields, _asset_version(info)
+
+
+def _write_metadata(fd: int, filename: str, fields: dict) -> None:
+    # Keep the same directory handle from validation through atomic publication.
+    name = _metadata_name(filename)
+    temporary = ".imago-" + secrets.token_hex(16)
+    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(json.dumps(fields, ensure_ascii=False).encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
+    except BaseException:
+        try:
+            os.unlink(temporary, dir_fd=fd)
+        except OSError:
+            pass
+        raise
 
 
 class PersonaStore:
@@ -636,6 +729,7 @@ class PersonaStore:
                             continue
                         items.append({"sha256": digest, "source": "external" if index < explicit_count else "persona"})
             self.update_task_manifest(task.id, **fields, error_code=code, error_message=message,
+                                      reference_decision=runtime.get("outbound_decision", {}),
                                       outbound_prompt=runtime.get("outbound_prompt", ""),
                                       reference_count=len(references), reference_thumbnails=items, replay=replay)
 
@@ -662,7 +756,9 @@ class PersonaStore:
             mode = manifest.get("playground_mode")
             replay = {"mode": mode if mode in ("t2i", "i2i", "persona") else "t2i",
                       "prompt": str(manifest.get("final_prompt") or "")[:16000], "partial": True}
+        from .reference_selection import public_decision
         return {"task_id": task_id, "error_code": _manifest_label(manifest.get("error_code")),
+                "reference_decision": public_decision(manifest.get("reference_decision")),
                 "error_message": str(manifest.get("error_message") or "")[:512],
                 "outbound_prompt": str(manifest.get("outbound_prompt", manifest.get("final_prompt", "")) or "")[:64000],
                 "reference_count": _manifest_int(manifest.get("reference_count")),
@@ -923,6 +1019,63 @@ class PersonaStore:
         # Check each component without resolving it; same-root symlinks can cross persona pools.
         return all(_directory_exists(self.root / path) for path in self._reference_parents(directory)) and _directory_exists(directory)
 
+    @contextmanager
+    def _open_metadata_dir(self, persona_id: str, *, create: bool = False) -> Iterator[int | None]:
+        # Older releases enumerate *every* file under references as an image. For
+        # locals keep the sibling directory inside the persona's deletion boundary.
+        directory = self.persona_dir(persona_id)
+        local = directory.parent.parent == self.local_personas
+        with ExitStack() as stack:
+            fd = stack.enter_context(_open_dir(self.root))
+            if local:
+                fd = stack.enter_context(_open_dir(self.local_personas.name, fd))
+                fd = stack.enter_context(_open_dir(directory.parent.name, fd))
+            for part in ((_REFERENCE_METADATA,) if local else (_REFERENCE_METADATA, directory.name)):
+                if create:
+                    try:
+                        os.mkdir(part, mode=0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                try:
+                    fd = stack.enter_context(_open_dir(part, fd))
+                except FileNotFoundError:
+                    if create:
+                        raise
+                    yield None
+                    return
+            yield fd
+
+    @staticmethod
+    def _image_version(fd: int, filename: str) -> tuple[int, ...]:
+        return _asset_version(os.stat(filename, dir_fd=fd, follow_symlinks=False))
+
+    def read_untagged_reference(self, persona_id: str, filename: str, *, max_bytes: int) -> tuple | None:
+        """Take a bounded snapshot; never hold the store lock during a vision call."""
+        self._validate_reference_name(filename)
+        with self._write_lock, self._open_reference_dir(persona_id) as images:
+            version = self._image_version(images, filename)
+            with self._open_metadata_dir(persona_id) as fd:
+                fields, revision = _read_metadata(fd, filename)
+            if fields["tags"] or fields["note"]:
+                return None
+            return _read_regular_at(images, filename, max_bytes), (version, revision)
+
+    def update_reference(self, persona_id: str, filename: str, patch: dict, *, expected: tuple | None = None) -> dict | None:
+        """Merge a partial edit; a stale vision result must never undo a human edit."""
+        self._validate_reference_name(filename)
+        changes = reference_patch(patch)
+        with self._write_lock, self._open_reference_dir(persona_id) as images:
+            version = self._image_version(images, filename)
+            if expected is not None and version != expected[0]:
+                return None
+            with self._open_metadata_dir(persona_id, create=True) as fd:
+                fields, revision = _read_metadata(fd, filename)
+                if expected is not None and (revision != expected[1] or fields["tags"] or fields["note"]):
+                    return None
+                fields.update(changes)
+                _write_metadata(fd, filename, fields)
+            return {"name": filename, **fields}
+
     def add_reference(self, persona_id: str, data: bytes, mime_type: str) -> dict[str, str | int]:
         if mime_type not in ALLOWED_MIME or not data or len(data) > self.max_upload_bytes:
             raise ValueError("图片格式或大小不符合要求")
@@ -938,10 +1091,15 @@ class PersonaStore:
             if any(path.name.startswith(digest + ".") for path in directory.iterdir()):
                 raise DuplicateImage("该 Persona 已有相同内容的图片")
             target = directory / f"{digest}{ALLOWED_MIME[mime_type]}"
+            # A previous version or a manual removal may have left only a sidecar.
+            with self._open_metadata_dir(persona_id) as fd:
+                key = _metadata_name(target.name)
+                if _metadata_info(fd, key) is not None:
+                    os.unlink(key, dir_fd=fd)
             _atomic_bytes(target, data)
             return {"name": target.name, "md5": digest, "size": len(data), "mime_type": mime_type}
 
-    def list_references(self, persona_id: str) -> list[dict[str, int | str]]:
+    def list_references(self, persona_id: str) -> list[dict]:
         scan = self.scan_references(persona_id)
         if scan.status == REFERENCE_STATUS_ERROR:
             raise PersonaReferenceError(scan.reason)
@@ -956,6 +1114,10 @@ class PersonaStore:
         符号链接与非普通文件不计入可读条目（与 ``reference_path`` 的拒绝口径一致），
         但计入 ``skipped``，避免"文件在那儿却发不出去"无声无息。
         """
+        with self._write_lock:
+            return self._scan_references(persona_id)
+
+    def _scan_references(self, persona_id: str) -> ReferenceScan:
         directory = self.persona_dir(persona_id)
         try:
             if not self._reference_directory_exists(directory):
@@ -982,7 +1144,7 @@ class PersonaStore:
                 if not _regular_info(info):
                     skipped += 1
                     continue
-                size = int(path.stat().st_size)
+                size = int(info.st_size)
             except OSError as error:
                 return ReferenceScan(
                     REFERENCE_STATUS_ERROR,
@@ -991,6 +1153,14 @@ class PersonaStore:
                     reason=f"stat_failed:{type(error).__name__}",
                 )
             entries.append({"name": path.name, "size": size})
+        try:
+            with self._open_metadata_dir(persona_id) as fd:
+                for item in entries:
+                    fields, _ = _read_metadata(fd, item["name"])
+                    item.update(fields)
+        except (OSError, ValueError, OverflowError, RecursionError):
+            # Do not mask unreadable human edits as an untagged image.
+            return ReferenceScan(REFERENCE_STATUS_ERROR, skipped=skipped, reason="metadata_failed")
         status = REFERENCE_STATUS_OK if entries else REFERENCE_STATUS_EMPTY
         return ReferenceScan(status, tuple(entries), skipped)
 
@@ -1080,5 +1250,12 @@ class PersonaStore:
         return path
 
     def delete_reference(self, persona_id: str, filename: str) -> None:
-        with self._write_lock:
-            self.reference_path(persona_id, filename).unlink()
+        self._validate_reference_name(filename)
+        with self._write_lock, self._open_reference_dir(persona_id) as images:
+            self._image_version(images, filename)
+            with self._open_metadata_dir(persona_id) as fd:
+                name = _metadata_name(filename)
+                exists = _metadata_info(fd, name) is not None
+                os.unlink(filename, dir_fd=images)
+                if exists:
+                    os.unlink(name, dir_fd=fd)
