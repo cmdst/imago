@@ -18,11 +18,13 @@ from ..core.config import API_TYPES, load_config
 from ..core.credential_binding import CredentialBindings, group_fingerprint, origin_of
 from ..core.errors import DuplicateImage, SummaryError, safe_creation_error_message
 from ..core.models import DEFAULT_FALLBACK_CAPTION_PROMPT
+from ..core.prompt_snapshot import redact_known_secrets
 from ..core.provider_defaults import PROVIDER_TYPE_DEFAULTS, provider_type_defaults
+from ..core.security import redact
 from ..services.persona_store import ALLOWED_MIME, PersonaReferenceError, reference_patch
 from . import node_probe
 from .playground import PLAYGROUND_MAX_BODY_BYTES, PlaygroundError, PlaygroundService, scene_preset_fields, scene_preset_id
-from .reference_assets import AssetError, auto_tag, update_asset
+from .reference_assets import AssetError, auto_tag, auto_tag_scene, scene_thumbnail, update_asset
 from .reference_decision import decision_providers
 from .web_settings import BAIDU_EXTENSION_SWITCHES, SettingsError, save_settings, settings_snapshot
 
@@ -833,6 +835,8 @@ class PageAPI:
             "playground/preview-prompt": ("POST", self.preview_prompt),
             "playground/generate": ("POST", self.generate_playground),
             "playground/presets": ("GET", self.list_scene_presets),
+            "playground/presets/thumbnail": ("GET", self.scene_preset_thumbnail),
+            "playground/presets/auto-tag": ("POST", self.auto_tag_scene_preset),
             "playground/presets/save": ("POST", self.save_scene_preset),
             "playground/presets/delete": ("POST", self.delete_scene_preset),
         }
@@ -899,17 +903,48 @@ class PageAPI:
         except Exception:
             return _err("无法读取场景预设", 500, code="preset_read_failed")
 
+    async def scene_preset_thumbnail(self):
+        try:
+            if request.query.keys() != {"id"} or len(request.query.getlist("id")) != 1:
+                raise PlaygroundError("仅允许提供一个场景预设 ID")
+            preset_id = scene_preset_id(request.query.get("id"))
+            _, url, _ = await asyncio.to_thread(scene_thumbnail, self.plugin.store, preset_id)
+            response = _ok(data_url=url)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+        except (PlaygroundError, AssetError) as exc:
+            return _err(exc.message, exc.status, code=exc.code)
+        except Exception:
+            return _err("无法读取场景图缩略图", 500, code="preset_read_failed")
+
+    async def auto_tag_scene_preset(self):
+        try:
+            body = await _json_object(max_bytes=4096)
+            if body.keys() != {"id"}:
+                raise PlaygroundError("仅允许提供场景预设 ID")
+            preset = await auto_tag_scene(self.plugin, scene_preset_id(body["id"]))
+            return _ok("场景图已标注", preset=preset)
+        except _PageInputError as exc:
+            return _input_error(exc)
+        except (PlaygroundError, AssetError) as exc:
+            return _err(exc.message, exc.status, code=exc.code)
+        except Exception:
+            return _err("无法保存场景图标注", 500, code="preset_write_failed")
+
     async def save_scene_preset(self):
         try:
-            body = await _json_object(max_bytes=128 * 1024)
+            body = await _json_object(max_bytes=PLAYGROUND_MAX_BODY_BYTES)
             cfg = load_config(self.plugin.raw_config)
-            preset_id, fields = scene_preset_fields(body, max_companions=cfg.max_companions)
+            preset_id, fields = await asyncio.to_thread(
+                scene_preset_fields, body, max_companions=cfg.max_companions,
+                max_image_bytes=min(cfg.max_upload_bytes, self._panel_image_max_bytes()),
+            )
             # Reject known pasted credentials rather than silently changing a saved user prompt.
-            from ..core.prompt_snapshot import redact_known_secrets
             secrets = await self._playground._secrets(cfg)
-            for value in (fields["name"], fields["prompt"], fields["main_persona_id"], *fields["companion_ids"]):
-                if redact_known_secrets(value, secrets) != value:
-                    raise PlaygroundError("场景包含配置凭据，请删除后再保存", 400, "preset_contains_credentials")
+            for value in (fields["name"], fields["prompt"], fields["main_persona_id"], *fields["companion_ids"],
+                          *fields.get("tags", []), fields.get("note", "")):
+                if redact_known_secrets(value, secrets) != value or redact(value) != value:
+                    raise PlaygroundError("场景包含凭据或图片数据，请删除后再保存", 400, "preset_contains_credentials")
             preset = await asyncio.to_thread(self.plugin.store.save_scene_preset, preset_id, fields)
             return _ok("场景预设已保存", preset=preset)
         except _PageInputError as exc:
@@ -920,6 +955,8 @@ class PageAPI:
             return _err("场景预设不存在", 404, code="preset_not_found")
         except OverflowError:
             return _err("预设库已满（最多 100 条）", 409, code="preset_limit")
+        except ValueError:
+            return _err("请检查场景图是否已变更，并确保有提示词或图片", 400, code="invalid_preset")
         except Exception:
             return _err("无法保存场景预设", 500, code="preset_write_failed")
 

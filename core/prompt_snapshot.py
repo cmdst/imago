@@ -143,7 +143,7 @@ def redact_snapshot_text(value: str, secrets: Iterable[str], *, identifier: bool
 def format_snapshot(
     *, task_id: str, node: str, model: str, protocol: str, prompt: str,
     explicit_count: int, persona_groups: Iterable[tuple[str, int]],
-    secrets: Iterable[str],
+    secrets: Iterable[str], scene_count: int = 0,
 ) -> str:
     clean = _snapshot_cleaner(secrets)
 
@@ -151,13 +151,13 @@ def format_snapshot(
         return " ".join(clean(value, identifier=identifier).split()) or "-"
 
     references = [f"[用户图 {index}]" for index in range(1, explicit_count + 1)]
-    number = 0
     for role, count in persona_groups:
         if count:
             name = label(role.removeprefix("local:")).replace("[", "［").replace("]", "］")
             for _ in range(count):
-                number += 1
-                references.append(f"[角色参考图 {number}: {name}]")
+                references.append(f"[角色参考图 {len(references) + 1}: {name}]")
+    if scene_count:
+        references.append(f"[场景图 {len(references) + 1}]")
     return (
         f"出站 Prompt 快照 task={label(task_id, identifier=True)} node={label(node, identifier=True)} "
         f"model={label(model, identifier=True)} protocol={label(protocol, identifier=True)}\n"

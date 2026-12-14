@@ -31,11 +31,10 @@ from ..core.models import (
 )
 from ..core import prompting
 from ..core.prompting import (
-    REFERENCE_RELATION_SUFFIX,
+    REFERENCE_RELATION_SUFFIX as REFERENCE_RELATION_SUFFIX,
     fallback_notice_text,
     fallback_text_prompt,
     reference_caption_user_prompt,
-    reference_relation_suffix,
 )
 from ..core.prompt_snapshot import configured_secrets, format_snapshot, native_secrets, redact_snapshot_text
 from ..core.references import CAPTION_MAX_IMAGES, classify_rejection
@@ -166,10 +165,20 @@ class ReferencePlan:
     raw_reference_bytes: int = 0
     relation: str = ""
     decision: dict | None = None
+    buckets: tuple[prompting.ReferenceBucket, ...] = ()
+
+    def assignment(self, secrets) -> dict:
+        return {
+            "reference_buckets": [
+                {"kind": kind, "character": redact_snapshot_text(name, secrets)[:256], "first": first, "last": last}
+                for kind, name, first, last in self.buckets
+            ],
+            "reference_relation": redact_snapshot_text(self.relation, secrets),
+        }
 
     @property
     def total(self) -> int:
-        return self.explicit_count + self.persona_count
+        return len(self.request.references)
 
     def as_record(self, *, node: str, model: str, kind: str = "normal") -> dict:
         """投影成可写进 runtime/manifest 的**脱敏**观测记录（键固定、值有界）。"""
@@ -180,6 +189,7 @@ class ReferencePlan:
             "reference_limit": max(0, int(self.reference_limit)),
             "explicit_sent": max(0, int(self.explicit_count)),
             "persona_sent": max(0, int(self.persona_count)),
+            **({"scene_sent": 1} if self.total > self.explicit_count + self.persona_count else {}),
             "persona_pool": max(0, int(self.persona_pool)),
             "persona_budget": max(0, int(self.persona_budget)),
             "library": str(self.library_status or ""),
@@ -427,15 +437,24 @@ class TaskScheduler:
         if limit:
             explicit_references = explicit_references[:max(0, limit - reserved)]
         persona_budget = limit - len(explicit_references) if limit else len(persona_references)
+        # Reserve capacity in priority order; the actual scene attachment is always last.
+        free = max(0, persona_budget - reserved) if limit else None
+        apply_scene = bool(selection and selection.include_scene(free))
+        original_scene = task.runtime.get("scene_reference")
+        scene = task.runtime.get("send_scene_reference", original_scene) if apply_scene else None
+        if scene and limit:
+            persona_budget -= 1
         persona_groups: tuple[tuple[str, int], ...] = ()
         decision = None
+        outfits = set()
         if selection and (reserved or selection.mode != "off"):
             groups = task.runtime.get("persona_reference_groups")
             if collage:
                 _split_persona_groups(groups, persona_references)  # validate counts before attributing roles
             sent, persona_groups = selection.allocate(len(persona_references), persona_budget, groups)
             selected_persona = [persona_references[i] for i in sent]
-            decision = selection.snapshot(sent)
+            outfits = {position for position, index in enumerate(sent) if index in selection.selected}
+            decision = selection.snapshot(sent, scene_sent=apply_scene)
         else:
             # Unconfigured libraries keep their pre-1.6 sampling and collage rotation.
             if collage:
@@ -448,7 +467,7 @@ class TaskScheduler:
             else:
                 selected_persona = persona_references
             if selection:
-                decision = selection.snapshot(range(len(selected_persona)))
+                decision = selection.snapshot(range(len(selected_persona)), scene_sent=apply_scene)
         # 实发原因：只解释"人格图为什么不是全量"，绝不把池大小当实发张数。
         # ``persona_pool`` 报的是**可读池**（原始张数，`_prepare` 落盘的那个），
         # 不是本次采样集合的大小：压缩去重可能让副本比原图少，"池"若跟着副本变
@@ -475,20 +494,17 @@ class TaskScheduler:
         else:
             reason = REFERENCE_REASON_COVERS
         references = [*explicit_references, *selected_persona]
+        if scene:
+            references.append(scene)
+        groups = persona_groups or (("", len(selected_persona)),)
+        buckets = prompting.reference_buckets(len(explicit_references), groups, outfits, bool(scene))
         prompt = task.request.prompt
-        # 关闭时保留原文；关系层与出站提示词使用同一份、按本腿实际图片顺序拼装的文本。
-        relation = ""
-        if cfg.inject_reference_note:
-            if collage and selected_persona and prompting.COLLAGE_REFERENCE_MARKER not in prompt:
-                relation = prompting.collage_reference_suffix(len(explicit_references), persona_groups)
-            elif explicit_references and not (collage and selected_persona) and REFERENCE_RELATION_SUFFIX not in prompt:
-                relation = reference_relation_suffix(len(explicit_references), len(selected_persona))
-            elif selected_persona and task.kind == "playground" and not collage and not explicit_references:
-                relation = prompting.collage_reference_suffix(0, ((task.persona_id, len(selected_persona)),))
-                if relation in prompt:
-                    relation = ""
-            if relation:
-                prompt = f"{prompt}\n\n{relation}"
+        hint = task.runtime.get("scene_hint") if apply_scene else ""
+        if hint:
+            prompt += "\n\n" + prompting.SCENE_HINT_PREFIX + hint
+        relation = prompting.assignment_suffix(buckets) if cfg.inject_reference_note else ""
+        if relation and not prompt.endswith("\n\n" + relation):
+            prompt = f"{prompt}\n\n{relation}"
         task.runtime["current_explicit_reference_count"] = len(explicit_references)
         task.runtime["current_persona_reference_count"] = len(selected_persona)
         task.runtime["current_reference_count"] = len(references)
@@ -498,6 +514,8 @@ class TaskScheduler:
         if task.kind == "playground":
             originals = {id(send): raw for send, raw in zip(explicit_references, original_explicit)}
             originals.update({id(send): raw for send, raw in zip(persona_references, original_persona)})
+            if scene:
+                originals[id(scene)] = original_scene
             raw_reference_bytes = sum(len(originals.get(id(image), image).data) for image in references)
             size = TaskScheduler._playground_size(task.request.aspect_ratio, provider) or size
         return ReferencePlan(
@@ -512,7 +530,7 @@ class TaskScheduler:
             persona_groups=persona_groups,
             raw_reference_bytes=raw_reference_bytes,
             relation=relation,
-            decision=decision,
+            decision=decision, buckets=buckets,
         )
 
     @staticmethod
@@ -856,8 +874,8 @@ class TaskScheduler:
                     task.runtime.get("original_user_prompt", ""), secrets,
                 )[:16000]
                 task.runtime["outbound_references"] = (plan.request.references, plan.explicit_count)
-                if plan.decision:
-                    task.runtime["outbound_decision"] = public_decision(plan.decision, secrets)
+                task.runtime["outbound_assignment"] = plan.assignment(secrets)
+                task.runtime["outbound_decision"] = public_decision(plan.decision, secrets)
                 if capture:
                     capture(prompt, attempt, model, secrets, plan)
                 if config.debug_mode:
@@ -866,6 +884,7 @@ class TaskScheduler:
                         task_id=task.id, node=attempt.id, model=model, protocol=attempt.api_type,
                         prompt=prompt, explicit_count=plan.explicit_count,
                         persona_groups=groups, secrets=secrets,
+                        scene_count=plan.total - plan.explicit_count - plan.persona_count,
                     )
                     self.prompt_log(task, snapshot)
             except Exception:  # 观测失败不得改变绘图流程，更不能回退打印原始正文。
@@ -1822,7 +1841,7 @@ class TaskScheduler:
                     "references": [
                         {
                             "role": "explicit"
-                            if index < plan.explicit_count else "persona",
+                            if index < plan.explicit_count else ("persona" if index < plan.explicit_count + plan.persona_count else "scene"),
                             "index": index,
                             "mime_type": image.mime_type,
                             "bytes": len(image.data or b""),

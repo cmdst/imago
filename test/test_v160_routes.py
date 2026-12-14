@@ -16,16 +16,16 @@ from test_v154_playground import bind_nodes, module
 from web_client import page_call, page_client
 
 
-# Independent inventory: the original 27 endpoints plus the two new writes.
+# Independent inventory: 29 v1.6.0 endpoints plus two v1.6.1 scene asset routes.
 GET = {
     "personas", "tasks", "tasks/detail", "task-image", "detail", "preview", "providers", "quotas",
-    "settings", "playground/presets",
+    "settings", "playground/presets", "playground/presets/thumbnail",
 }
 POST = {
     "personas/create", "personas/delete", "providers/rename", "upload", "delete", "rebuild", "summary",
     "providers/primary", "providers/save", "providers/test", "providers/toggle", "quotas/save", "settings/save",
     "playground/preview-prompt", "playground/generate", "playground/presets/save", "playground/presets/delete",
-    "references/update", "references/auto-tag",
+    "references/update", "references/auto-tag", "playground/presets/auto-tag",
 }
 METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
 
@@ -114,7 +114,8 @@ def test_length_checked_before_read_and_before_decode(monkeypatch):
     monkeypatch.setattr(web_api, "MAX_JSON_BODY_BYTES", 8)
     api = web_api.PageAPI(SimpleNamespace())
     lengths = {"providers/save": 8, "providers/test": 8, "settings/save": 8,
-               "playground/presets/delete": 4096, "playground/presets/save": 128 * 1024,
+               "playground/presets/delete": 4096, "playground/presets/auto-tag": 4096,
+               "playground/presets/save": web_api.PLAYGROUND_MAX_BODY_BYTES,
                "upload": web_api.MAX_UPLOAD_BODY_BYTES, "playground/generate": web_api.PLAYGROUND_MAX_BODY_BYTES}
 
     async def unreadable():

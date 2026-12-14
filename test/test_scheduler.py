@@ -187,8 +187,8 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
             request = TaskScheduler._request_for_attempt(task, provider, RuntimeConfig(providers=()))
         self.assertEqual(len(request.references), 3)
         # 采样后实际 1 张用户图 + 2 张人设图，而非全量池 3 张人设图。
-        self.assertIn("The first 1 attached image(s)", request.prompt)
-        self.assertIn("The remaining 2 image(s)", request.prompt)
+        self.assertIn("Image(s) 1 (1): user-provided", request.prompt)
+        self.assertIn("Image(s) 2–3 (2): identity references only", request.prompt)
 
     async def test_reference_prepare_runs_in_task_before_provider(self):
         prepare_started = asyncio.Event()
@@ -670,8 +670,8 @@ class InjectReferenceNoteSwitchTests(unittest.TestCase):
         self.assertEqual(task.runtime["current_persona_reference_count"], 1)
         self.assertEqual(task.runtime["current_reference_count"], 3)
 
-    def test_switch_on_matches_the_v110_output_verbatim(self):
-        """U17：``inject_reference_note=True`` ⇒ 原 prompt + "\\n\\n" + 关系声明（1.1.0 现状）。"""
+    def test_switch_on_matches_the_assignment_verbatim(self):
+        """U17：``inject_reference_note=True`` ⇒ 原 prompt + "\\n\\n" + 本次实际分桶声明。"""
         from imago_fusion.core.prompting import reference_relation_suffix
 
         task, provider, cfg, prompt, explicit, persona = self._fixture(inject=True)
@@ -679,10 +679,10 @@ class InjectReferenceNoteSwitchTests(unittest.TestCase):
         with patch.object(scheduler_module.random, "sample", return_value=persona[:1]):
             request = TaskScheduler._request_for_attempt(task, provider, cfg)
         self.assertEqual(request.prompt, f"{prompt}\n\n{reference_relation_suffix(2, 1)}")
-        self.assertIn(scheduler_module.REFERENCE_RELATION_SUFFIX, request.prompt)
-        self.assertIn("The first 2 attached image(s)", request.prompt)
-        self.assertIn("The remaining 1 image(s)", request.prompt)
-        # 默认值就是 True：不传该键时行为必须与 1.1.0 一致
+        self.assertIn("Ignore default clothing", request.prompt)
+        self.assertIn("Image(s) 1–2 (2): user-provided", request.prompt)
+        self.assertIn("Image(s) 3 (1): identity references only", request.prompt)
+        # 默认值就是 True：不传该键时行为必须与显式开启一致
         default_task, default_provider, _, default_prompt, _, _ = self._fixture(inject=True)
         with patch.object(scheduler_module.random, "sample", return_value=persona[:1]):
             default_request = TaskScheduler._request_for_attempt(

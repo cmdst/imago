@@ -96,7 +96,7 @@ def test_unlimited_no_explicit_gets_group_note_only_when_enabled():
     plan = TaskScheduler._plan_attempt_request(task, _provider(limit=0), on)
     assert plan.request.references == task.runtime["persona_references"]
     assert 'Image(s) 1–3 (3): identity references only for "主角"' in plan.request.prompt
-    assert "user-provided references." in plan.request.prompt  # generic priority clause only
+    assert "user-provided" not in plan.request.prompt  # no empty buckets
     assert "First" not in plan.request.prompt
     assert TaskScheduler._plan_attempt_request(task, _provider(limit=0), off).request.prompt == task.request.prompt
 

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>IMAGO·FUSION Studio — v1.6.0</title>
+<title>IMAGO·FUSION Studio — v1.6.1</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -11,10 +11,10 @@
   <!-- Sidebar -->
   <aside class="sidebar" id="sidebar">
     <div class="brand">
-      <div class="brand-mark">IF</div>
+      <svg class="brand-mark" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M6 14V6h8m8 0h8v8m0 8v8h-8m-8 0H6v-8"/><path d="M13 12v12m5 0V12h7m-7 6h5"/></svg>
       <div>
         <div class="brand-title">IMAGO·FUSION</div>
-        <div class="brand-sub">Studio Console <span class="v-tag">v1.6.0</span></div>
+        <div class="brand-sub">Studio <span class="v-tag">v1.6.1</span></div>
       </div>
     </div>
 
@@ -23,7 +23,6 @@
       <button type="button" class="nav-item active" data-view="playground" data-tab="playground">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"/></svg>
         <span>创作测试台</span>
-        <span class="nav-badge new">NEW</span>
       </button>
       <button type="button" class="nav-item" data-view="personas" data-tab="personas">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
@@ -36,7 +35,7 @@
         <span class="nav-badge" id="badge-tasks">0</span>
       </button>
 
-      <div class="nav-group-label" style="margin-top:8px">调度与治理</div>
+      <div class="nav-group-label" style="margin-top:8px">运行设置</div>
       <button type="button" class="nav-item" data-view="providers" data-tab="providers">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><circle cx="7" cy="6.5" r="1"/><circle cx="7" cy="17.5" r="1"/></svg>
         <span>绘图节点</span>
@@ -71,7 +70,7 @@
       <div class="topbar-left">
         <div style="min-width:0">
           <h1 class="page-title" id="topbar-title">创作测试台</h1>
-          <p class="page-desc" id="topbar-desc">测试文生图、图生图与人设合照，查看真实出站提示词与参考图压缩预估</p>
+          <p class="page-desc" id="topbar-desc">组织场景与角色，核对送往绘图节点的图文。</p>
         </div>
       </div>
       <div class="topbar-right">
@@ -88,13 +87,32 @@
     <main class="content">
       <!-- VIEW 1: PLAYGROUND -->
       <section class="view active" id="view-playground">
+        <section class="pg-library" aria-labelledby="pg-presets-title">
+          <div class="scene-head">
+            <h2 class="card-title" id="pg-presets-title">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m2 17 6-6 5 5 3-3 6 6"/><circle cx="15" cy="9" r="1.5"/></svg>场景预设</h2>
+            <button type="button" class="btn btn-accent-soft" id="pg-preset-save" disabled>
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 4v16M4 12h16"/></svg>新建预设</button>
+          </div>
+          <div id="pg-scene-strip" aria-label="快捷载入场景" hidden></div>
+          <div class="scene-tools" id="pg-scene-tools" hidden>
+            <div id="pg-preset-select"></div>
+            <button type="button" class="btn btn-accent-soft" id="pg-preset-load" disabled>载入</button>
+            <div id="pg-scene-actions" class="row" hidden>
+              <button type="button" class="btn" id="pg-preset-apply">只用场景图</button>
+              <button type="button" class="btn" id="pg-preset-edit" disabled>编辑</button>
+              <button type="button" class="btn" id="pg-preset-tag" hidden>AI 视觉打标</button>
+              <button type="button" class="btn btn-ghost" id="pg-preset-delete" disabled>删除</button>
+            </div>
+          </div>
+          <div id="pg-scene-info" hidden></div>
+          <p class="hint" id="pg-preset-status" role="status">正在读取场景预设…</p>
+          <button type="button" class="btn btn-sm" id="pg-preset-retry" hidden>重新读取</button>
+        </section>
         <div class="pg-layout">
           <div class="card stack">
             <div class="card-head" style="margin-bottom:0">
-              <div>
-                <h2 class="card-title">生成参数与场景输入</h2>
-                <p class="card-sub">可仅预览提示词，或运行真实节点试跑</p>
-              </div>
+              <h2 class="card-title">创作参数</h2>
               <div class="segmented" id="pg-mode-seg">
                 <button type="button" class="seg-btn active" data-mode="t2i">文生图</button>
                 <button type="button" class="seg-btn" data-mode="i2i">图生图</button>
@@ -104,27 +122,18 @@
 
             <div class="field">
               <div class="row" style="justify-content:space-between">
-                <label class="field-label" for="pg-prompt">画面需求 / 原始提示词</label>
+                <label class="field-label" for="pg-prompt">画面需求</label>
                 <div class="row" style="gap:5px">
-                  <button type="button" class="btn btn-sm btn-ghost pg-preset" data-text="黄昏云端之上的玻璃花房，点亮温暖提灯，远方弯月高悬，电影级光影">示例：云端花房</button>
-                  <button type="button" class="btn btn-sm btn-ghost pg-preset" data-text="在秋日银杏公园长椅旁微笑回眸，夕阳洒在头发与针织开衫上，柔和景深">示例：秋日人像</button>
+                  <button type="button" class="btn btn-sm btn-ghost pg-preset" data-text="黄昏云端之上的玻璃花房，点亮温暖提灯，远方弯月高悬，电影级光影">云端花房</button>
+                  <button type="button" class="btn btn-sm btn-ghost pg-preset" data-text="在秋日银杏公园长椅旁微笑回眸，夕阳洒在头发与针织开衫上，柔和景深">秋日人像</button>
                 </div>
               </div>
-              <textarea id="pg-prompt" class="textarea" rows="3" placeholder="输入想生成的画面描述…"></textarea>
+              <div class="scene-active" id="pg-scene-active" hidden>
+                <span id="pg-scene-name"></span><button type="button" class="btn btn-sm btn-ghost" id="pg-scene-release">解除锁定</button>
+              </div>
+              <textarea id="pg-prompt" class="textarea" rows="3" placeholder="描述主体、动作和光线，或从上方载入预设…"></textarea>
             </div>
 
-            <section class="field pg-library" aria-labelledby="pg-presets-title">
-              <h3 class="field-label" id="pg-presets-title">场景预设库</h3>
-              <div id="pg-preset-select"></div>
-              <div class="row">
-                <button type="button" class="btn btn-sm btn-accent-soft" id="pg-preset-save" disabled>保存当前场景</button>
-                <button type="button" class="btn btn-sm" id="pg-preset-load" disabled>载入</button>
-                <button type="button" class="btn btn-sm" id="pg-preset-edit" disabled>编辑</button>
-                <button type="button" class="btn btn-sm btn-danger" id="pg-preset-delete" disabled>删除</button>
-                <button type="button" class="btn btn-sm" id="pg-preset-retry" hidden>重新读取</button>
-              </div>
-              <p class="hint" id="pg-preset-status" role="status">正在读取场景预设…</p>
-            </section>
             <p class="hint pg-restore-notice" id="pg-restore-notice" role="status" hidden></p>
 
             <div class="grid-2">
@@ -181,26 +190,26 @@
                   <div class="toggle-label">经由副脑润色</div>
                   <div class="toggle-desc">调用副脑整理出站提示词</div>
                 </div>
-                <label class="switch"><input type="checkbox" id="pg-use-opt" checked><span class="switch-track"></span><span class="switch-thumb"></span></label>
+                <label class="switch"><input type="checkbox" id="pg-use-opt" aria-label="经由副脑润色" checked><span class="switch-track"></span><span class="switch-thumb"></span></label>
               </div>
               <div class="toggle-row">
                 <div class="toggle-info">
                   <div class="toggle-label">百度增强后处理</div>
                   <div class="toggle-desc">出图后执行清晰度增强</div>
                 </div>
-                <label class="switch"><input type="checkbox" id="pg-use-baidu"><span class="switch-track"></span><span class="switch-thumb"></span></label>
+                <label class="switch"><input type="checkbox" id="pg-use-baidu" aria-label="百度增强后处理"><span class="switch-track"></span><span class="switch-thumb"></span></label>
               </div>
             </div>
 
-            <p class="card-sub" id="pg-dry-hint">预览（Dry-Run）不会出图，但可能调用副脑或参考图决策模型并产生费用。</p>
-            <div class="row" style="justify-content:flex-end;padding-top:4px">
+            <p class="card-sub" id="pg-dry-hint">预览不出图，副脑或决策模型可能计费。</p>
+            <div class="row pg-run-actions">
               <button type="button" class="btn btn-accent-soft" id="pg-dry-run" aria-describedby="pg-dry-hint">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-                仅预览最终提示词
+                预览提示词
               </button>
               <button type="button" class="btn btn-primary" id="pg-run-btn">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-                运行测试出图
+                测试出图
               </button>
             </div>
           </div>
@@ -209,15 +218,17 @@
           <div class="card">
             <div class="card-head" style="margin-bottom:12px">
               <div>
-                <h2 class="card-title">出图预览与提示词透视镜</h2>
-                <p class="card-sub">点击画面打开高清灯箱；下方实时拆解最终发送给上游模型的完整文本</p>
+                <h2 class="card-title">成图与出站检查</h2>
+                <p class="card-sub">点击成图可放大查看。</p>
               </div>
               <span class="pill good" id="pg-status-pill">就绪</span>
             </div>
 
             <div class="canvas-stage" id="pg-stage">
               <button id="pg-result-zoom" class="image-preview" type="button" hidden aria-label="查看试跑结果大图"><img id="pg-result-img" hidden alt="生成预览"></button>
-              <span id="pg-stage-empty" class="empty">尚未生成图像</span>
+              <span id="pg-stage-empty" class="empty">
+                <svg width="60" height="44" aria-hidden="true" viewBox="0 0 60 44" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2 12V2h10m36 0h10v10m0 20v10H48m-36 0H2V32"/><circle cx="36" cy="15" r="4"/><path d="m10 32 13-15 10 11 6-5 11 9H10Z"/></svg>
+                <span>测试出图后在这里查看</span></span>
                <div class="stage-overlay" id="pg-overlay" role="status">
                 <div class="spinner"></div>
                 <div id="pg-overlay-text" style="font-weight:700">正在组装提示词…</div>
@@ -231,14 +242,14 @@
               <div class="pi-head">
                 <span style="font-weight:700;font-size:13px;display:flex;align-items:center;gap:6px">
                   <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--accent-2)"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-                  最终出站提示词预览 (Final Outbound Prompt)
+                  最终出站提示词
                 </span>
                 <button type="button" class="btn btn-sm" id="pg-copy-prompt">复制全文</button>
               </div>
               <div class="pi-body">
+                <div id="pg-reference-decision"></div>
                 <div class="pi-final" id="pg-final-prompt"></div>
                 <div class="pi-layers" id="pg-prompt-layers"></div>
-                <div id="pg-reference-decision"></div>
                 <div class="row" style="justify-content:space-between;font-size:12px;color:var(--text-2);padding-top:4px;border-top:1px solid var(--border)" id="pg-payload-stats"></div>
               </div>
             </div>

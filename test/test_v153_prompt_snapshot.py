@@ -135,7 +135,7 @@ def test_http_snapshot_matches_adapter_wire_after_crop_and_note(protocol, extra)
     assert run(scheduler(config, session, on_snapshot), task)
     (header, refs, prompt), = map(snapshot_parts, logs)
     assert header == f"出站 Prompt 快照 task={task_id} node=node-a model={model} protocol={protocol}"
-    assert refs == "[用户图 1] [角色参考图 1: 主角] [角色参考图 2: 客串]"
+    assert refs == "[用户图 1] [角色参考图 2: 主角] [角色参考图 3: 客串]"
     wire_prompt, wire_images = wire_prompt_and_images(protocol, session.calls[0][1])
     assert wire_images == [b"compressed-user", b"compressed-a1", b"compressed-b1"]
     assert prompt == wire_prompt
@@ -202,8 +202,8 @@ def test_text_fallback_retry_and_next_node_model_switch_have_distinct_wire_snaps
         "primary model=first", "primary model=first", "primary model=first", "backup model=second", "backup model=third",
     ]
     assert [refs for _, refs, _ in parts] == [
-        "[用户图 1] [角色参考图 1: 本地姓名] [角色参考图 2: 本地姓名]",
-        "无", "无", "[用户图 1] [角色参考图 1: 本地姓名]", "[用户图 1] [角色参考图 1: 本地姓名]",
+        "[用户图 1] [角色参考图 2: 本地姓名] [角色参考图 3: 本地姓名]",
+        "无", "无", "[用户图 1] [角色参考图 2: 本地姓名]", "[用户图 1] [角色参考图 2: 本地姓名]",
     ]
     for (_header, _refs, prompt), (_url, kwargs) in zip(parts, session.calls):
         assert prompt == kwargs["json"]["prompt"]
@@ -266,7 +266,7 @@ def test_native_observes_real_subcalls_and_not_missing_provider(monkeypatch, str
     for log, kwargs in zip(logs, calls):
         header, refs, prompt = snapshot_parts(log)
         assert "model=native-model12345678 protocol=astrbot_native" in header
-        suffix = "\n\n" + prompting.REFERENCE_RELATION_SUFFIX
+        suffix = "\n\n" + prompting.reference_relation_suffix(1, 0)
         assert refs == "[用户图 1]" and prompt == "调度正文\n" + " ".join(["<redacted>"] * 4) + suffix
         assert kwargs["prompt"] == task.request.prompt + suffix  # log projection is never sent
         assert kwargs["image_urls"] == ["data:image/png;base64,bmF0aXZlLWltYWdl"]

@@ -20,7 +20,7 @@ from threading import RLock
 
 from ..core.errors import DuplicateImage, SummaryError
 from ..core.images import MAX_DASHBOARD_IMAGE_PIXELS
-from ..core.models import TaskState
+from ..core.models import ImageInput, TaskState
 from ..core.prompt_snapshot import redact_snapshot_text
 from ..core.security import redact_debug, safe_component, safe_label
 
@@ -34,6 +34,14 @@ _THUMB_DIR = ".reference_thumbnails"
 _THUMB_HASH = re.compile(r"[0-9a-f]{64}")
 _THUMB_LIMIT = 20
 _THUMB_BYTES = 128 * 1024
+_SCENE_DIRECTORY = "scene_images"
+_SCENE_LOCK = RLock()  # Serialize scene writes across store instances in this process.
+_SCENE_LIBRARY_BYTES = 8 * 1024 * 1024
+_SCENE_IMAGE_BYTES = 32 * 1024 * 1024
+_SCENE_ID = re.compile(r"[0-9a-f]{32}")
+_SCENE_NAME = re.compile(r"([0-9a-f]{32})-([0-9a-f]{32})-([0-9a-f]{64})(\.(?:png|jpg|webp|gif))")
+_SCENE_TEXT = {"name": 80, "prompt": 16000, "mode": 10, "ratio": 5, "style_override": 64, "main_persona_id": 256}
+_SCENE_FIELDS = {*_SCENE_TEXT, "id", "companion_ids", "tags", "note", "candidate", "image"}
 _DELIVERED_STATES = (TaskState.SUCCEEDED.value, TaskState.PARTIAL_SUCCESS.value)
 
 
@@ -347,46 +355,205 @@ class PersonaStore:
             self.root.mkdir(parents=True, exist_ok=True)
         _directory_exists(self.root)
 
+    @staticmethod
+    def _scene_row(preset_id: str, row: dict) -> dict:
+        # Project old text-only rows in memory; never migrate on a read or infer consent.
+        if (not _SCENE_ID.fullmatch(preset_id) or not isinstance(row, dict)
+                or row.keys() - _SCENE_FIELDS or row.get("id", preset_id) != preset_id):
+            raise ValueError("无效的场景预设")
+        item = {"id": preset_id, "prompt": "", "ratio": "", "style_override": "", "main_persona_id": "",
+                "companion_ids": [], "tags": [], "note": "", "candidate": False, "image": "", **row}
+        if (any(not isinstance(item.get(k), str) or len(item[k]) > n for k, n in _SCENE_TEXT.items())
+                or not item["name"].strip() or item["mode"] not in ("t2i", "i2i", "persona")
+                or not isinstance(item["companion_ids"], list)
+                or any(not isinstance(c, str) or len(c) > 256 for c in item["companion_ids"])
+                or type(item["candidate"]) is not bool or not isinstance(item["image"], str)):
+            raise ValueError("无效的场景预设字段")
+        if item["image"]:
+            match = _SCENE_NAME.fullmatch(item["image"])
+            if not match or match[1] != preset_id:
+                raise ValueError("场景图不属于此预设")
+        elif not item["prompt"].strip():
+            raise ValueError("请填写提示词或上传场景图")
+        item.update(reference_patch({"tags": item["tags"], "note": item["note"]}))
+        return item
+
     def _load_scene_presets(self) -> dict:
         try:
             with _open_dir(self.root) as fd:
-                raw = _read_regular_at(fd, self.scene_presets.name, 8 * 1024 * 1024)
+                raw = _read_regular_at(fd, self.scene_presets.name, _SCENE_LIBRARY_BYTES)
         except FileNotFoundError:
             # Missing library starts empty; do not treat a nonregular file as absence.
-            if self.scene_presets.exists() or self.scene_presets.is_symlink():
+            if self.scene_presets.is_symlink() or self.scene_presets.exists():
                 raise ValueError("无效的场景预设库文件") from None
             return {}
-        presets = json.loads(raw)
-        if not isinstance(presets, dict) or any(not isinstance(row, dict) for row in presets.values()):
+        try:
+            presets = json.loads(raw)
+        except RecursionError:
+            raise ValueError("无效的场景预设库") from None
+        if not isinstance(presets, dict) or len(presets) > 100:
             raise ValueError("无效的场景预设库")
-        return presets
+        return {key: self._scene_row(key, row) for key, row in presets.items()}
 
     def list_scene_presets(self) -> list[dict]:
-        with self._write_lock:
+        with _SCENE_LOCK:
             return list(reversed(self._load_scene_presets().values()))
 
-    def save_scene_preset(self, preset_id: str, fields: dict) -> dict:
-        with self._write_lock:
+    @contextmanager
+    def _scene_directory(self, *, create: bool = False) -> Iterator[int]:
+        with _open_dir(self.root) as root_fd:
+            if create:
+                try:
+                    os.mkdir(_SCENE_DIRECTORY, mode=0o700, dir_fd=root_fd)
+                except FileExistsError:
+                    pass
+            with _open_dir(_SCENE_DIRECTORY, root_fd) as images:
+                yield images
+
+    @staticmethod
+    def _scene_digest(prefix: str, data: bytes) -> str:
+        # Bind bytes to this row and upload, without exposing a stable cross-library fingerprint.
+        digest = hashlib.sha256(prefix.encode("ascii"))
+        digest.update(data)
+        return digest.hexdigest()
+
+    def _read_scene_file(self, item: dict, max_bytes: int) -> ImageInput:
+        name = item["image"]
+        if not name:
+            raise ValueError("预设没有场景图")
+        match = _SCENE_NAME.fullmatch(name)  # Checked against the row ID by _scene_row.
+        with self._scene_directory() as fd:
+            data = _read_regular_at(fd, name, min(max_bytes, self.max_upload_bytes, _SCENE_IMAGE_BYTES))
+        if not data or self._scene_digest(f"{match[1]}-{match[2]}{match[4]}", data) != match[3]:
+            raise ValueError("场景图已变更")
+        mime = next(mime for mime, ext in ALLOWED_MIME.items() if ext == match[4])
+        return ImageInput(data, mime, "scene" + match[4])
+
+    def read_scene_image(self, preset: dict, *, max_bytes: int) -> ImageInput:
+        """Read only the exact listed row, never a replacement or a client-selected filename."""
+        with _SCENE_LOCK:
+            if not isinstance(preset, dict) or not isinstance(preset.get("id"), str):
+                raise ValueError("无效的场景预设")
+            item = self._load_scene_presets()[preset["id"]]
+            if preset != item:
+                raise ValueError("场景预设已变更")
+            return self._read_scene_file(item, max_bytes)
+
+    def _scene_version(self, item: dict) -> tuple:
+        # Comparing fields alone misses edit-then-clear while vision is in flight.
+        with self._scene_directory() as fd:
+            image = os.stat(item["image"], dir_fd=fd, follow_symlinks=False)
+        return _asset_version(self.scene_presets.lstat()), _asset_version(image)
+
+    def scene_image_snapshot(self, preset_id: str, *, max_bytes: int, untagged: bool = False) -> tuple | None:
+        with _SCENE_LOCK:
+            item = self._load_scene_presets()[preset_id]
+            if untagged and (not item["image"] or item["tags"] or item["note"]):
+                return None
+            if not item["image"]:
+                raise ValueError("预设没有场景图")
+            version = self._scene_version(item)
+            image = self._read_scene_file(item, max_bytes)
+            if version != self._scene_version(item):
+                raise ValueError("场景图已变更")
+            return item, image, version
+
+    def tag_scene_preset(self, item: dict, version: tuple, changes: dict) -> dict | None:
+        with _SCENE_LOCK:
             presets = self._load_scene_presets()
+            key = item["id"]
+            if (presets.get(key) != item or not item["image"] or item["tags"] or item["note"]
+                    or self._scene_version(item) != version):
+                return None
+            if changes.keys() != {"tags", "note"}:
+                raise ValueError("无效的场景图标注")
+            presets[key] = {**item, **reference_patch(changes)}
+            self._write_scene_index(presets)
+            return presets[key]
+
+    def _write_scene_index(self, presets: dict) -> None:
+        if len(json.dumps(presets, ensure_ascii=False, indent=2).encode()) > _SCENE_LIBRARY_BYTES:
+            raise OverflowError("预设库已满")
+        _atomic_json(self.scene_presets, presets)
+
+    def _publish_scene(self, before: dict, after: dict, old: str, new: str = "", upload: ImageInput | None = None) -> None:
+        # A unique immutable file becomes visible only at the atomic JSON commit. Never
+        # truncate the current image, even on failure or a same-content replacement.
+        self._make_root()
+        if old == new:
+            self._write_scene_index(after)
+            return
+        # A lost image must not permanently prevent repair or removal of its preset.
+        if upload is None and not _directory_exists(self.root / _SCENE_DIRECTORY):
+            self._write_scene_index(after)
+            return
+        with self._scene_directory(create=upload is not None) as fd:
+            if old:
+                try:
+                    info = os.stat(old, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    old = ""
+                else:
+                    _asset_version(info)
+            if upload is not None:
+                handle = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+            try:
+                if upload is not None:
+                    with os.fdopen(handle, "wb") as stream:
+                        stream.write(upload.data)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                self._write_scene_index(after)
+            except BaseException:
+                if upload is not None:
+                    os.unlink(new, dir_fd=fd)
+                raise
+            if old:
+                try:
+                    os.unlink(old, dir_fd=fd)
+                except OSError:
+                    # Keep a referenced image intact if cleanup fails. Never remove the new
+                    # file until publication of the original index has succeeded.
+                    _atomic_json(self.scene_presets, before)
+                    if upload is not None:
+                        os.unlink(new, dir_fd=fd)
+                    raise
+
+    def save_scene_preset(self, preset_id: str, fields: dict) -> dict:
+        with _SCENE_LOCK:
+            before = self._load_scene_presets()
+            presets = before.copy()
             if preset_id:
-                if preset_id not in presets:
-                    raise KeyError(preset_id)
-                presets.pop(preset_id)
+                previous = presets.pop(preset_id)
             else:
                 if len(presets) >= 100:
                     raise OverflowError("预设库已满")
                 preset_id = secrets.token_hex(16)
-            item = {"id": preset_id, **fields}
+                previous = {}
+            old = previous.get("image", "")
+            fields = fields.copy()
+            if fields.pop("image", old) != old:
+                raise ValueError("不能指定场景图文件")
+            new = old if "scene_image" not in fields else ""
+            upload = fields.pop("scene_image", None)
+            if upload is not None:
+                if (not isinstance(upload, ImageInput) or upload.mime_type not in ALLOWED_MIME
+                        or not upload.data or len(upload.data) > min(self.max_upload_bytes, _SCENE_IMAGE_BYTES)):
+                    raise ValueError("无效的场景图")
+                ext = ALLOWED_MIME[upload.mime_type]
+                prefix = f"{preset_id}-{secrets.token_hex(16)}"
+                new = f"{prefix}-{self._scene_digest(prefix + ext, upload.data)}{ext}"
+            item = self._scene_row(preset_id, {**previous, **fields, "image": new})
             presets[preset_id] = item
-            self._make_root()
-            _atomic_json(self.scene_presets, presets)
+            self._publish_scene(before, presets, old, new, upload)
             return item
 
     def delete_scene_preset(self, preset_id: str) -> None:
-        with self._write_lock:
-            presets = self._load_scene_presets()
-            presets.pop(preset_id)
-            _atomic_json(self.scene_presets, presets)
+        with _SCENE_LOCK:
+            before = self._load_scene_presets()
+            presets = before.copy()
+            item = presets.pop(preset_id)
+            self._publish_scene(before, presets, item["image"])
 
     @staticmethod
     def _local_name(name: str) -> str:
@@ -666,16 +833,17 @@ class PersonaStore:
     def _thumbnail_records(manifest):
         records = manifest.get("reference_thumbnails")
         if isinstance(records, list):
-            for item in records[:_THUMB_LIMIT]:
+            for pos, item in enumerate(records[:_THUMB_LIMIT], 1):
                 if not isinstance(item, dict):
                     continue
                 digest, source = item.get("sha256"), item.get("source")
-                if isinstance(digest, str) and _THUMB_HASH.fullmatch(digest) and source in ("external", "persona"):
-                    yield digest, source
+                if isinstance(digest, str) and _THUMB_HASH.fullmatch(digest) and source in ("external", "persona", "identity", "outfit", "scene"):
+                    yield digest, source, _manifest_int(item.get("position")) or pos
 
     def task_diagnostics(self, task, fields: dict) -> None:
         runtime = task.runtime
         references, explicit_count = runtime.get("outbound_references", ((), 0))
+        assignment = runtime.get("outbound_assignment", {})
         code, message = "", ""
         if task.state.value not in _DELIVERED_STATES:
             generic = {
@@ -688,7 +856,7 @@ class PersonaStore:
                                  and not runtime.get("succeeded") else None) or (task.state.value, generic[task.state.value])
         playground = task.kind == "playground"
         replay = {
-            "mode": runtime.get("playground_mode") if playground else "i2i" if references else "t2i",
+            "mode": runtime.get("playground_mode") if playground else "i2i" if explicit_count else "t2i",
             "prompt": runtime.get("outbound_original", ""),
             "ratio": task.request.aspect_ratio,
             "style_override": runtime.get("playground_style", "") or "" if playground else "",
@@ -727,11 +895,14 @@ class PersonaStore:
                                 continue
                         except (OSError, OverflowError):
                             continue
-                        items.append({"sha256": digest, "source": "external" if index < explicit_count else "persona"})
+                        source = next((row["kind"] for row in assignment.get("reference_buckets", ())
+                                       if row["first"] <= index + 1 <= row["last"]),
+                                      "external" if index < explicit_count else "persona")
+                        items.append({"sha256": digest, "source": source, "position": index + 1})
             self.update_task_manifest(task.id, **fields, error_code=code, error_message=message,
                                       reference_decision=runtime.get("outbound_decision", {}),
                                       outbound_prompt=runtime.get("outbound_prompt", ""),
-                                      reference_count=len(references), reference_thumbnails=items, replay=replay)
+                                      reference_count=len(references), reference_thumbnails=items, replay=replay, **assignment)
 
     def task_detail(self, task_id: str) -> dict:
         task_id = self._task_id(task_id)
@@ -741,13 +912,13 @@ class PersonaStore:
             items = []
             try:
                 with _open_dir(_THUMB_DIR, cache_fd) as fd:
-                    for digest, source in self._thumbnail_records(manifest):
+                    for digest, source, pos in self._thumbnail_records(manifest):
                         try:
                             data = _read_regular_at(fd, digest + ".jpg", _THUMB_BYTES)
                         except (OSError, OverflowError):
                             continue
                         if data.startswith(b"\xff\xd8\xff"):
-                            items.append({"sha256": digest, "source": source, "mime_type": "image/jpeg",
+                            items.append({"sha256": digest, "source": source, "position": pos, "mime_type": "image/jpeg",
                                           "data_url": "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")})
             except OSError:
                 pass
@@ -759,6 +930,8 @@ class PersonaStore:
         from .reference_selection import public_decision
         return {"task_id": task_id, "error_code": _manifest_label(manifest.get("error_code")),
                 "reference_decision": public_decision(manifest.get("reference_decision")),
+                "reference_buckets": manifest.get("reference_buckets", []),
+                "reference_relation": str(manifest.get("reference_relation") or "")[:64000],
                 "error_message": str(manifest.get("error_message") or "")[:512],
                 "outbound_prompt": str(manifest.get("outbound_prompt", manifest.get("final_prompt", "")) or "")[:64000],
                 "reference_count": _manifest_int(manifest.get("reference_count")),
@@ -839,7 +1012,7 @@ class PersonaStore:
                                 manifest = self._read_task_manifest(task_fd, task_id)
                         except (OSError, ValueError, RecursionError):
                             continue
-                        live.update(digest + ".jpg" for digest, _ in self._thumbnail_records(manifest))
+                        live.update(digest + ".jpg" for digest, _, _ in self._thumbnail_records(manifest))
                     for name in os.listdir(fd):
                         if name not in live and name.endswith(".jpg") and _THUMB_HASH.fullmatch(name[:-4]):
                             try:

@@ -270,65 +270,74 @@ DEFAULT_CAMERA_SUFFIX = (
     "the user explicitly specified a viewpoint, framing, selfie or camera position, follow the user."
 )
 
-# 显式参考图（消息附图/引用图/正文 URL）存在时追加到最终 prompt 末尾的
-# 低优先级关系声明：LLM 触发的 prompt 是模型重写的全新画面描述，可能丢掉
-# “基于参考图修改”的语义，导致图片模型忽略参考图；该声明把参考图重新锚定
-# 为源素材并要求保持主体一致，用户明确要求变更时以用户为准。
-REFERENCE_RELATION_SUFFIX = (
-    "Reference image(s) attached: treat them as the source material of this request. "
-    "If the user asked to edit, modify, restyle or recreate based on them, keep the "
-    "subject, identity and overall composition consistent with the reference image(s) "
-    "unless the user explicitly asked to change them."
-)
-
-
-def reference_relation_suffix(explicit_count: int, persona_count: int) -> str:
-    """显式参考图关系声明；人设固定图并存时补充两者的位置与角色。
-
-    发送顺序为 [显式参考图..., 人设固定图...]：明确告诉图片模型前 N 张是用户
-    指定的参考（照它做姿势/服装/风格/构图），其余只是人设身份参考，避免模型
-    在图片较多时默认跟随数量占优的人设图。
-    """
-    parts = [REFERENCE_RELATION_SUFFIX]
-    if persona_count > 0:
-        parts.append(
-            f"The first {max(1, explicit_count)} attached image(s) are the user-provided "
-            "reference(s) for this request — follow them for the requested pose, outfit, "
-            f"style or composition. The remaining {persona_count} image(s) are the "
-            "character identity references."
-        )
-    return "\n\n".join(parts)
-
-
+# A run is (role, character, first, last); positions are one-based, inclusive and in wire order.
+ReferenceBucket = tuple[str, str, int, int]
+REFERENCE_RELATION_SUFFIX = "Reference image(s) attached: follow the requested edits; preserve unspecified details."
+SCENE_HINT_PREFIX = "Setting and lighting only (defer to the requested subject and action): "
 COLLAGE_REFERENCE_MARKER = "Reference image assignment (in attachment order):"
 
 
-def collage_reference_suffix(explicit_count: int, groups: Sequence[tuple[str, int]]) -> str:
-    """合照附件映射：使用节点的实发张数，正数角色组按实际顺序列出。"""
-    if not any(count > 0 for _, count in groups):
-        return reference_relation_suffix(explicit_count, 0) if explicit_count else ""
-    lines = [COLLAGE_REFERENCE_MARKER]
-    if explicit_count:
-        lines.append(
-            f"- First {explicit_count} attached image(s): user-provided references. Follow them "
-            "for the requested pose, outfit, style or composition; follow explicit user changes."
-        )
-    start = explicit_count + 1
-    for label, count in groups:
-        if count <= 0:
-            continue
-        last = start + count - 1
-        position = str(start) if start == last else f"{start}–{last}"
-        lines.append(
-            f"- Image(s) {position} ({count}): identity references only for "
-            f"{json.dumps(label, ensure_ascii=False)}."
-        )
-        start = last + 1
-    lines.append(
-        "Keep each person's identity separate. Do not copy identity-reference backgrounds, "
-        "framing or composition; compose the requested scene from the text and any user-provided references."
-    )
+def reference_buckets(explicit: int, groups: Sequence[tuple[str, int]], outfits: set[int],
+                      scene: bool) -> tuple[ReferenceBucket, ...]:
+    """Merge adjacent identical assignments, not identical files or disjoint character runs."""
+    runs: list[ReferenceBucket] = []
+    if explicit:
+        runs.append(("external", "", 1, explicit))
+    offset = 0
+    for name, count in groups:
+        for _ in range(count):
+            kind = "outfit" if offset in outfits else "identity"
+            offset += 1
+            pos = explicit + offset
+            if runs and runs[-1][:2] == (kind, name):
+                runs[-1] = (kind, name, runs[-1][2], pos)
+            else:
+                runs.append((kind, name, pos, pos))
+    if scene:
+        pos = explicit + offset + 1
+        runs.append(("scene", "", pos, pos))
+    return tuple(runs)
+
+
+def assignment_suffix(buckets: Sequence[ReferenceBucket]) -> str:
+    if not buckets:
+        return ""
+    kinds = {kind for kind, *_ in buckets}
+    lines = [REFERENCE_RELATION_SUFFIX if kinds == {"external"} else COLLAGE_REFERENCE_MARKER]
+    for kind, name, first, last in buckets:
+        span = str(first) if first == last else f"{first}–{last}"
+        who = " for " + json.dumps(name, ensure_ascii=False) if name else ""
+        if kind == "external":
+            instruction = "user-provided source. Follow the requested pose, framing, composition and edits."
+            if "identity" in kinds:
+                instruction += " Use the pose, not the model's identity."
+            if "outfit" in kinds:
+                instruction += " For wardrobe, defer to the dedicated outfit references."
+            elif "identity" in kinds:
+                instruction += " Use the source outfit unless the user specifies another."
+        elif kind == "identity":
+            instruction = f"identity references only{who}. Preserve facial features, hair, proportions and art style."
+            if kinds & {"outfit", "external"}:
+                instruction += " Ignore default clothing, even if repeated; never let it replace the target outfit."
+            instruction += " Ignore the background and pose."
+        elif kind == "outfit":
+            instruction = f"target outfit{who}. Copy the garments, cut, fabrics and accessories, not the wearer or setting."
+        else:
+            instruction = "scene only. Use the setting, spatial layout, light and atmosphere; ignore people and clothing."
+        lines.append(f"- Image(s) {span} ({last - first + 1}): {instruction}")
+    if len({name for _, name, *_ in buckets if name}) > 1:
+        lines.append("Keep each person's identity and wardrobe separate.")
+    if kinds != {"external"}:
+        lines.append("Explicit user instructions take precedence over these references.")
     return "\n".join(lines)
+
+
+def reference_relation_suffix(explicit_count: int, persona_count: int) -> str:
+    return assignment_suffix(reference_buckets(explicit_count, [("", persona_count)], set(), False))
+
+
+def collage_reference_suffix(explicit_count: int, groups: Sequence[tuple[str, int]]) -> str:
+    return assignment_suffix(reference_buckets(explicit_count, groups, set(), False))
 
 
 CAMERA_REQUEST_MARKER = "Camera request"
@@ -708,6 +717,12 @@ def playground_prompt_layers(task, final_prompt: str, *, api_type: str, relation
     layers = [("原始提示词", original)]
     # The selected attempt carries the exact appended declaration, including on a rewritten prompt.
     base = final_prompt.removesuffix("\n\n" + relation) if relation else final_prompt
+    hint = task.runtime.get("scene_hint")
+    setting = SCENE_HINT_PREFIX + hint if hint else ""
+    # A narrow fallback node or a text-only retry may have omitted the selected scene.
+    has_setting = bool(setting and base.endswith("\n\n" + setting))
+    if has_setting:
+        base = base.removesuffix("\n\n" + setting)
     style_suffix = style_prompt_suffix(task.runtime.get("resolved_style", ""))
     main, sep, scene = base.partition("\nCurrent scene: ") if task.persona_id else ("", "", base)
     if sep:
@@ -719,6 +734,8 @@ def playground_prompt_layers(task, final_prompt: str, *, api_type: str, relation
         layers.append(("风格基准", style_suffix + tail))
     if scene != original:
         layers.append(("实际画面提示词", scene))
+    if has_setting:
+        layers.append(("场景预设", setting))
     if relation:
         layers.append(("参考图声明", relation))
     if api_type == "astrbot_native":

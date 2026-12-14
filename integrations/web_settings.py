@@ -25,7 +25,9 @@ _GROUPS: dict[str, dict[str, Any]] = {
         "optimizer_style": "default(通用)", "optimizer_prompt": "", "optimize_plain_draw": False,
         "fallback_style_injection": False,
     },
-    "reference_decision_config": {"enable": False, "provider_id": "", "mode": "tags", "max_dynamic": 2},
+    "reference_decision_config": {
+        "enable": False, "provider_id": "", "mode": "tags", "max_dynamic": 2, "skip_with_external": True,
+    },
     "task_config": {
         "generation_timeout": 300, "llm_retry": 1, "max_concurrent_tasks": 2, "debug_mode": False,
         "llm_caption": False, "llm_caption_pregen": False, "at_trigger_user": True,

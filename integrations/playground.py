@@ -25,7 +25,7 @@ PLAYGROUND_MAX_BODY_BYTES = 45 * 1024 * 1024
 _MIME_EXTENSION = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
 _RATIO = re.compile(r"[1-9][0-9]?:[1-9][0-9]?\Z")
 _FIELDS = frozenset({"mode", "prompt", "node_id", "style_override", "ratio", "main_persona_id",
-                     "companion_ids", "use_optimizer", "reference_images", "use_baidu"})
+                     "companion_ids", "use_optimizer", "reference_images", "use_baidu", "scene_preset_id", "scene_revision"})
 
 
 class PlaygroundError(Exception):
@@ -42,16 +42,20 @@ def _text(value, max_chars: int) -> str:
     return value.strip()
 
 
-def scene_preset_fields(body, *, max_companions: int) -> tuple[str, dict]:
-    keys = {"id", "name", "prompt", "mode", "ratio", "style_override", "main_persona_id", "companion_ids"}
-    if body.keys() - keys:
+def scene_preset_fields(body, *, max_companions: int, max_image_bytes: int = MAX_REFERENCE_BYTES) -> tuple[str, dict]:
+    keys = {"id", "name", "prompt", "mode", "ratio", "style_override", "main_persona_id", "companion_ids",
+            "tags", "note", "candidate", "image", "scene_image"}
+    if not isinstance(body, Mapping) or body.keys() - keys:
         raise PlaygroundError("未知的场景预设字段")
     preset_id = scene_preset_id(body["id"]) if "id" in body else ""
     name = _text(body.get("name", ""), 80)
     prompt = _text(body.get("prompt", ""), 16000)
     mode = body.get("mode", "")
-    if not name or not prompt or mode not in ("t2i", "i2i", "persona"):
-        raise PlaygroundError("请填写预设名称、提示词和有效的模式")
+    if not name or mode not in ("t2i", "i2i", "persona"):
+        raise PlaygroundError("请填写预设名称和有效的模式")
+    # On edits an omitted upload means retain the stored image; check again under the store lock.
+    if not prompt and body.get("scene_image") is None and (not preset_id or "scene_image" in body):
+        raise PlaygroundError("请填写提示词或上传场景图")
     ratio = _text(body.get("ratio", ""), 5)
     if ratio and not _RATIO.fullmatch(ratio):
         raise PlaygroundError("图片比例必须如 1:1 或 16:9")
@@ -67,8 +71,29 @@ def scene_preset_fields(body, *, max_companions: int) -> tuple[str, dict]:
     selected = ([main] if main else []) + companions
     if not all(companions) or len(set(selected)) != len(selected) or (selected and mode != "persona"):
         raise PlaygroundError("角色不得重复，且仅人设模式可保存角色")
-    return preset_id, {"name": name, "prompt": prompt, "mode": mode, "ratio": ratio,
-                       "style_override": style, "main_persona_id": main, "companion_ids": companions}
+    fields = {"name": name, "prompt": prompt, "mode": mode, "ratio": ratio,
+              "style_override": style, "main_persona_id": main, "companion_ids": companions}
+    metadata = {key: body[key] for key in ("tags", "note") if key in body}
+    if metadata:
+        try:
+            fields.update(persona_store.reference_patch(metadata))
+        except ValueError as exc:
+            raise PlaygroundError(str(exc), 400, "invalid_preset_metadata") from None
+    if "candidate" in body:
+        fields["candidate"] = _flag(body, "candidate")
+    if "image" in body:
+        # Legacy clients may echo the row. Only the store can check this against the current version.
+        if not isinstance(body["image"], str) or len(body["image"]) > 255 or (not preset_id and body["image"]):
+            raise PlaygroundError("不能指定场景图文件")
+        fields["image"] = body["image"]
+    if "scene_image" in body:
+        upload = body["scene_image"]
+        if upload is not None:
+            if not isinstance(upload, Mapping) or upload.keys() != {"data", "mime_type"}:
+                raise PlaygroundError("场景图仅支持一张内嵌图片")
+            upload, = _references([upload], max_image_bytes)
+        fields["scene_image"] = upload
+    return preset_id, fields
 
 
 def scene_preset_id(value) -> str:
@@ -180,6 +205,27 @@ class PlaygroundService:
             playground_baidu=use_baidu, playground_dry_run=dry_run,
             playground_main=main, playground_companions=companions, playground_node_requested=node_id,
         )
+        if "scene_preset_id" in body:
+            preset_id = scene_preset_id(body["scene_preset_id"])
+            try:
+                rows = await asyncio.to_thread(self.plugin.store.list_scene_presets)
+                scene = next((row for row in rows if row["id"] == preset_id), None)
+                if not scene or body.get("scene_revision", scene["image"]) != scene["image"]:
+                    raise ValueError
+                task.runtime["manual_scene"] = scene
+                if scene["image"]:
+                    if len(images) >= MAX_REFERENCE_IMAGES:
+                        raise OverflowError
+                    budget = MAX_REFERENCE_BYTES - sum(len(img.data) for img in images)
+                    task.runtime["manual_scene_image"] = await asyncio.to_thread(
+                        self.plugin.store.read_scene_image, scene, max_bytes=min(budget, cfg.max_upload_bytes),
+                    )
+            except OverflowError:
+                raise PlaygroundError("场景图与上传图合计超过上限", 413, "scene_budget") from None
+            except (ValueError, OSError, KeyError):
+                raise PlaygroundError("场景预设已变更或不可用，请重新载入", 409, "scene_changed") from None
+        elif "scene_revision" in body:
+            raise PlaygroundError("缺少场景预设 ID")
         return task, main, companions
 
     async def _prepare(self, task, main, companions, cfg, *, provider=None):
@@ -255,6 +301,7 @@ class PlaygroundService:
                                           api_type=getattr(provider, "api_type", ""), relation=plan.relation),
                     "reference_stats": self._reference_stats(plan, cfg),
                     "reference_decision": public_decision(plan.decision, secrets),
+                    **plan.assignment(secrets),
                 }
         except TimeoutError:
             raise PlaygroundError("提示词预览超时", 504, "playground_timeout") from None
@@ -324,5 +371,6 @@ class PlaygroundService:
             "image": {"mime_type": mime, "data_url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"},
             "reference_stats": task.runtime["playground_reference_stats"],
             "reference_decision": task.runtime.get("outbound_decision", {}),
+            **task.runtime["outbound_assignment"],
             **task.runtime["playground_prompt_result"],
         }

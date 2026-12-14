@@ -1145,13 +1145,13 @@ class ReferencePlanTests(unittest.TestCase):
             task, _provider(limit=1), RuntimeConfig(providers=())
         )
         self.assertEqual(limited.persona_count, 0)
-        self.assertNotIn("remaining", limited.request.prompt, "1+0 时不该声称还有人设图")
+        self.assertNotIn("identity references", limited.request.prompt, "1+0 时不该声称还有人设图")
         wide = TaskScheduler._plan_attempt_request(
             task, _provider(limit=2), RuntimeConfig(providers=())
         )
         self.assertEqual(wide.persona_count, 1)
-        self.assertIn("The remaining 1 image(s)", wide.request.prompt)
-        self.assertIn("first 1 attached", wide.request.prompt)
+        self.assertIn("Image(s) 2 (1): identity references only", wide.request.prompt)
+        self.assertIn("Image(s) 1 (1): user-provided", wide.request.prompt)
 
     def test_plan_record_is_bounded_and_carries_no_identity(self):
         task = self._task(explicit=[_image(seed=1)], persona=[_persona_image(seed=2)])

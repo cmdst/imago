@@ -1106,7 +1106,9 @@ class TestWebuiAssets:
         sidebar_rule = mobile.split(".sidebar{", 1)[1].split("}", 1)[0]
         assert "right:0" in sidebar_rule and "left:auto" in sidebar_rule
         assert "transform:translateX(100%)" in sidebar_rule
-        assert ".sidebar.open{transform:translateX(0)}" in mobile
+        opened = mobile.split(".sidebar.open{", 1)[1].split("}", 1)[0].split(";")
+        assert "transform:translateX(0)" in opened and "visibility:visible" in opened
+        assert "visibility:hidden" in sidebar_rule
 
     def test_studio_mobile_grid_and_node_header_stack(self):
         css = "".join((REPO_ROOT / "pages" / "webui" / "style.css").read_text(encoding="utf-8").split())

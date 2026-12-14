@@ -373,7 +373,8 @@ class ReferenceDecisionConfig:
     enable: bool = False
     provider_id: str = ""
     mode: str = "tags"
-    max_dynamic: int = 2
+    max_dynamic: int = 2  # Clothing only; a matched scene gets its own slot.
+    skip_with_external: bool = True
 
 
 @dataclass(frozen=True, slots=True)

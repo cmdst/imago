@@ -95,7 +95,9 @@ test('部分打标失败可继续；保留草稿、手工备注和选集', async
 test('视觉回退：预览区区分必传与动态选中，转义所有回执文本；修改输入后清除', async () => {
   const ui = boot(() => ({success:true, final_prompt:'x', layers:[],
     reference_stats:{count:2, raw_kb:1, estimated_kb:1, compress_enabled:true},
+    reference_buckets:[{kind:'identity',character:'<角色>',first:1,last:1},{kind:'outfit',first:2,last:2}],
     reference_decision:{mode:'tags', status:'selected', fallback:true, skipped:3, truncated:1,
+      scene:{manual:false,applied:true,has_image:false,name:'<布景>'},
       pinned:[{name:'<a>', tags:['肖像'], reason:'固定'}], selected:[{name:'b', tags:['<婚纱>'], reason:'<理由>'}]},
   }));
   ui.state.bridgeReady = true;
@@ -105,7 +107,8 @@ test('视觉回退：预览区区分必传与动态选中，转义所有回执�
   assert.match(panel.innerHTML, /视觉.*回退/);
   assert.match(panel.innerHTML, /data-decision="pinned"/);
   assert.match(panel.innerHTML, /data-decision="selected"/);
-  for (const text of ['&lt;a&gt;', '&lt;婚纱&gt;', '&lt;理由&gt;', '跳过 3 张', '截断 1 张']) assert.ok(panel.innerHTML.includes(text));
+  for (const text of ['&lt;a&gt;', '&lt;婚纱&gt;', '&lt;理由&gt;', '跳过候选 3 项', '截断 1 张',
+    '&lt;角色&gt;', '&lt;布景&gt;', '仅文字', '未注入关系声明', '服装参考']) assert.ok(panel.innerHTML.includes(text));
   await ui.el('#pg-prompt').listeners.input({target:{value:'别的场景'}});
   assert.equal(panel.innerHTML, '');
 });

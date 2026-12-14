@@ -288,6 +288,7 @@ def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
             provider_id=str(decision.get("provider_id") or "").strip(),
             mode="vision" if decision.get("mode") == "vision" else "tags",
             max_dynamic=max(1, min(8, _int_or_default(decision.get("max_dynamic"), 2))),
+            skip_with_external=_bool_or_default(decision.get("skip_with_external"), True),
         ),
         optimizer_enabled=bool(optimizer.get("enable_optimizer", True)),
         optimize_plain_draw=bool(optimizer.get("optimize_plain_draw", False)),

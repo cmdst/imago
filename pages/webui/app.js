@@ -24,7 +24,7 @@ const state={
   catalog:{version:1,api_types:[],groups:[],thinking_values:[],thinking_labels:{}},
   chatProviders:[], settingsChatProviders:[], decisionProviders:[], config:{}, settingsBaseline:{},settingsEdits:new Map(),settingsLoaded:false,settingsSub:'optimizer',
   view:'playground', personaSourceFilter:'all', personaReferences:new Map(),taskFilter:'all', taskThumbs:new WeakMap(), quotasLoaded:false,
-  pg:{mode:'t2i',prompt:'',nodeId:'auto',styleOverride:'',ratio:'1:1',mainPersona:'',companions:[],i2iFiles:[],useOptimizer:true,useBaidu:false,busy:false,result:null,inspection:null,error:'',status:'就绪',restoreNotice:''},
+  pg:{scene:null,mode:'t2i',prompt:'',nodeId:'auto',styleOverride:'',ratio:'1:1',mainPersona:'',companions:[],i2iFiles:[],useOptimizer:true,useBaidu:false,busy:false,result:null,inspection:null,error:'',status:'就绪',restoreNotice:''},
   presets:[],presetId:'',presetLoading:false,presetLoaded:false,presetError:'',
   dirty:false,quotaDirty:false,quotaSaving:false,quotas:[],quotaPolicy:{},deletedQuotaIds:new Set(),quotaSort:{key:'user_id',direction:'asc'},
   rebuilding:false,selectedReferences:new Set(),expanded:new Set(),warnings:[],bindings:null,providersLoaded:false,
@@ -278,11 +278,14 @@ function referenceCaption(ref){
   if(needsTags(ref))return '<span class="card-sub">未标注</span>';
   return referenceTags(ref.tags)+(ref.note?`<p class="ref-note">${esc(ref.note)}</p>`:'');
 }
+function assetTitle(name){
+  return name.replace(/^([\da-f]{6})[\da-f]{18,}([\da-f]{4})(?=\.|$)/i,'素材 $1…$2');
+}
 function referenceCard(ref,image,label,checked){
   const name=attr(ref.name);
   return `<div class="ref-card ${checked?'selected':''}" data-ref-card="${name}">
-    <div class="ref-media">${image}${label}<span class="ref-badge" ${ref.pinned?'':'hidden'}>核心必传</span></div>
-    <div class="ref-foot"><span title="${name}">${esc(ref.name)}</span><button type="button" class="btn btn-sm btn-ghost" data-delete="${name}" aria-label="移除 ${name}">移除</button></div>
+    <div class="ref-media">${image}<span class="ref-badge" ${ref.pinned?'':'hidden'}>核心必传</span></div>
+    <div class="ref-foot">${label}<span title="${name}">${esc(assetTitle(ref.name))}</span><button type="button" class="btn btn-sm btn-ghost" data-delete="${name}" aria-label="移除 ${name}">移除</button></div>
     <div class="ref-caption">${referenceCaption(ref)}</div>
     <div class="ref-pin"><span>核心必传</span><label class="switch"><input type="checkbox" data-ref-pin="${name}" aria-label="核心必传：${name}" ${ref.pinned?'checked':''}><span class="switch-track"></span><span class="switch-thumb"></span></label></div>
     <div class="ref-actions">
@@ -368,11 +371,18 @@ async function writeReference(detail,filename,patch){
 function autoTagReferences(filename){
   if(renderedGalleryTarget('AI 打标'))return writeReference(state.personaDetail,filename);
 }
+function annotationFields(prefix){
+  const tags=[...new Set($('#'+prefix+'-tags').value.split(/[,，、\n]/).map(tag=>tag.trim()).filter(Boolean))];
+  const note=$('#'+prefix+'-note').value.trim();
+  if(tags.length>12||tags.some(tag=>[...tag].length>24))throw new Error('最多 12 个标签，每个不超过 24 字。');
+  if([...note].length>160)throw new Error('备注不能超过 160 字。');
+  return {tags,note};
+}
 function editReference(filename){
   if(!renderedGalleryTarget('编辑标注'))return;
   const detail=state.personaDetail, ref=state.galleryRefs.get(filename);
   if(!ref)return;
-  return openModal({title:'编辑标签和备注',desc:`${detail.personaId} · ${filename}`,confirmText:'保存标注',
+  return openModal({title:'编辑标签和备注',desc:`${detail.personaId} · ${assetTitle(filename)}`,confirmText:'保存标注',
     content:`<div class="stack">
       <label class="field"><span class="field-label">标签</span><input class="input" id="ref-tags" aria-describedby="ref-tags-help" autocomplete="off">
         <span class="card-sub" id="ref-tags-help">用逗号分隔，最多 12 个，每个不超过 24 字。</span></label>
@@ -380,10 +390,7 @@ function editReference(filename){
     </div>`,
     setup:()=>{$('#ref-tags').value=(ref.tags||[]).join('，');$('#ref-note').value=ref.note||''},
     onConfirm:()=>{
-      const tags=[...new Set($('#ref-tags').value.split(/[,，、\n]/).map(tag=>tag.trim()).filter(Boolean))];
-      const note=$('#ref-note').value.trim();
-      if(tags.length>12||tags.some(tag=>[...tag].length>24))throw new Error('最多 12 个标签，每个不超过 24 字。');
-      if([...note].length>160)throw new Error('备注不能超过 160 字。');
+      const {tags,note}=annotationFields('ref');
       return writeReference(detail,filename,{tags,note});
     }});
 }
@@ -401,7 +408,7 @@ async function renderGallery(refs,request){
     }
     const src=imageDataUrl(preview);
     const checked=state.galleryPersona===generation.personaId&&state.selectedReferences.has(ref.name);
-    const label=`<label class="ref-select-btn"><input type="checkbox" data-reference="${attr(ref.name)}" ${checked?'checked':''}> 用于识图</label>`;
+    const label=`<label class="ref-select-btn"><input type="checkbox" data-reference="${attr(ref.name)}" ${checked?'checked':''}><svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="m3 8 3 3 7-7"/></svg>用于识图</label>`;
     const image=src
       ? `<button type="button" class="image-preview" data-preview-reference="${attr(ref.name)}" aria-label="查看参考图 ${attr(ref.name)}"><img class="ref-thumb" src="${attr(src)}" alt=""></button>`
       : `<div class="ref-thumb preview-error">${esc(preview?.message||'预览图片无效')}</div>`;
@@ -1234,7 +1241,7 @@ async function saveQuotas(){
   }
   document.addEventListener('click',()=>document.querySelectorAll('.cselect.open').forEach(closeCustomSelect));
   const VIEW_META = {
-    playground: ["创作测试台", "测试文生图、图生图与人设合照，查看真实出站提示词与参考图压缩预估"],
+    playground: ["创作测试台", "组织场景与角色，核对送往绘图节点的图文。"],
     personas: ["人设与素材库", "卡片式角色管理、外观摘要编辑与拖拽式参考图素材库"],
     tasks: ["任务画廊", "可视化查看近期生图任务、交付结果图与错误排障信息"],
     providers: ["绘图节点", "管理生图渠道、主节点优先级、即点即存开关与只读模型探测"],
@@ -1301,7 +1308,7 @@ async function saveQuotas(){
             ${toggleHtml("task_config.llm_caption","主动 LLM 配文","出图成功时附带角色口吻配文",t.llm_caption)}
             ${toggleHtml("task_config.llm_caption_pregen","预生成成功版配文","并行预生成配文降低交付延迟",t.llm_caption_pregen)}
             ${toggleHtml("task_config.at_trigger_user","结果 @ 触发者","群聊交付结果图时自动 @ 发起用户",t.at_trigger_user)}
-            ${toggleHtml("task_config.inject_reference_note","注入参考图关系声明","携带参考图时向模型声明人物对应关系",t.inject_reference_note)}
+            ${toggleHtml("task_config.inject_reference_note","注入参考图关系声明","按实发编号说明外部图、身份、服装和场景图的分工",t.inject_reference_note)}
           </div>
         </div>
       `;
@@ -1315,18 +1322,19 @@ async function saveQuotas(){
         <div class="stack">
           ${rd?`<div class="card stack decision-settings">
             <div>
-              <h2 class="card-title">参考图决策选图</h2>
-              <p class="card-sub">先为核心必传图预留名额，再按画面需求动态补选。开启后只选匹配的图片，关闭时沿用原有采样方式。</p>
+              <h2 class="card-title">服装与场景决策</h2>
+              <p class="card-sub">优先保留核心必传图。一次决策可选服装和一个候选场景，没有匹配就不补选。关闭时沿用原有角色采样。</p>
             </div>
             ${toggleHtml('reference_decision_config.enable','启用参考图决策','开关即时保存。预览和出图都可能调用决策模型并产生费用。',rd.enable)}
+            ${toggleHtml('reference_decision_config.skip_with_external','有外部图时跳过决策','避免覆盖仿拍需求。不影响核心必传图和手动载入的场景。',rd.skip_with_external!==false)}
             <div class="grid-3">
               <div class="field"><span class="field-label">决策 Provider</span><div id="set-decision-provider"></div></div>
               <div class="field"><span class="field-label">决策方式</span><div id="set-decision-mode"></div></div>
-              <label class="field"><span class="field-label">最多动态补选（1–8 张）</span>
+              <label class="field"><span class="field-label">服装上限（1–8 张）</span>
                 <input class="input" type="number" min="1" max="8" step="1" required data-cfg-num="reference_decision_config.max_dynamic" value="${esc(rd.max_dynamic)}">
               </label>
             </div>
-            <p class="card-sub">标签模式只读取标签和备注。视觉直选需选择支持图片的聊天模型，会发送候选缩略图；不支持或调用失败时回退到标签决策。</p>
+            <p class="card-sub">标签模式读取标注和场景简介。视觉直选需选择支持图片的聊天模型，会发送候选缩略图；不支持或调用失败时回退到标签决策。</p>
           </div>`:''}
           <div class="card stack">
             <div class="card-head" style="margin-bottom:0"><div><h2 class="card-title">参考图压缩管线 <span class="pill good">强烈建议开启</span></h2><p class="card-sub">避免多张原图走代理上行时触碰 180s 节点超时</p></div></div>
@@ -1551,7 +1559,7 @@ function applySettings(result){
   // 旧版回执没有决策组：不显示不可保存的控件；新版则校验这个组和独立 Provider 目录。
   const decision=data.settings.reference_decision_config;
   if(decision!==undefined||state.settingsBaseline.reference_decision_config!==undefined){
-    if(!record(decision)||typeof decision.enable!=='boolean'||typeof decision.provider_id!=='string'||
+    if(!record(decision)||typeof decision.enable!=='boolean'||(decision.skip_with_external!==undefined&&typeof decision.skip_with_external!=='boolean')||typeof decision.provider_id!=='string'||
       !['tags','vision'].includes(decision.mode)||!validDynamicLimit(decision.max_dynamic)||!Array.isArray(data.decision_providers)){
       throw new Error('系统设置回执缺少有效的参考图决策配置或模型列表。');
     }
@@ -1689,10 +1697,12 @@ async function saveAll(){
   state.configSaving=true;views.forEach(el=>{el.inert=true});updateSaveBar();
   try{
     // Policy before balances ensures removals are evaluated against the new lists.
+    const settingsOnly=!state.dirty&&!state.quotaDirty;
     if(state.settingsEdits.size&&!await saveSettings())return;
     if(state.dirty&&!await saveProviderConfig())return;
     if(state.quotaDirty&&!await saveQuotas())return;
-    notify('配置已保存。');
+    // Keep the specific save receipt (including any warnings) instead of replacing it.
+    if(settingsOnly)notify('配置已保存。');
   }catch(error){notify(error.message||'保存失败，请重试。',true)}
   finally{state.configSaving=false;views.forEach(el=>{el.inert=false});updateSaveBar()}
 }
@@ -1760,6 +1770,8 @@ function committedPrimary(){
 function renderPlayground(){
   const pg=state.pg;
   $('#pg-prompt').value=pg.prompt;
+  $('#pg-scene-active').hidden=!pg.scene;
+  $('#pg-scene-name').textContent=pg.scene?`已锁定${pg.scene.image?'场景图':'文字场景'} · ${pg.scene.name}`:'';
   $('#pg-use-opt').checked=pg.useOptimizer;
   $('#pg-use-baidu').checked=pg.useBaidu;
   for(const btn of document.querySelectorAll('[data-mode]'))setActive(btn,btn.dataset.mode===pg.mode);
@@ -1785,15 +1797,29 @@ function renderPlayground(){
     return `<button type="button" class="pick-chip ${pg.mainPersona===id?'active':''}" aria-pressed="${pg.mainPersona===id}" data-main-p="${esc(id)}">${avatar?`<img src="${esc(avatar)}" alt="">`:''}${esc(id)}</button>`;
   }).join('')||'<span class="empty">暂无角色，请先前往人设与素材库。</span>';
   $('#pg-companion-chips').innerHTML=state.personas.filter(id=>id!==pg.mainPersona).map(id=>`<button type="button" class="pick-chip ${pg.companions.includes(id)?'active':''}" aria-pressed="${pg.companions.includes(id)}" data-comp-p="${esc(id)}">${esc(id)}</button>`).join('');
-  $('#pg-i2i-thumbs').innerHTML=pg.i2iFiles.map((file,index)=>`<span class="pick-chip active"><img src="${esc(file.url)}" alt="">${esc(file.name)} (${Math.ceil(file.size/1024)} KB) <button type="button" data-rm-i2i="${index}" class="btn btn-sm btn-ghost" aria-label="移除 ${esc(file.name)}">×</button></span>`).join('');
+  $('#pg-i2i-thumbs').innerHTML=pg.i2iFiles.map((file,index)=>`<span class="pick-chip active"><img src="${esc(file.url)}" alt="">${esc(assetTitle(file.name))} (${Math.ceil(file.size/1024)} KB) <button type="button" data-rm-i2i="${index}" class="btn btn-sm btn-ghost" aria-label="移除 ${esc(file.name)}">×</button></span>`).join('');
   renderPlaygroundOutput();
 }
 // 测试台和任务历史都只展示本次回执，不从当前设置或角色库推断旧任务的选图结果。
+const roleTitles={external:'外部参考',identity:'角色素材 · 身份',outfit:'服装参考',scene:'场景参考',persona:'角色素材'};
+function assignmentHtml(receipt,detail=false){
+  const rows=receipt?.reference_buckets;
+  if(!Array.isArray(rows)||!rows.length)return '';
+  const labels=rows.filter(row=>row&&Object.hasOwn(roleTitles,row.kind)&&Number.isSafeInteger(row.first)&&
+    Number.isSafeInteger(row.last)&&row.first>0&&row.last>=row.first).map(row=>{
+    const span=row.first===row.last?row.first:`${row.first}–${row.last}`;
+    return `<li data-bucket="${row.kind}"><b>图 ${span}</b><span>${roleTitles[row.kind]}</span>${row.character?`<span>${esc(row.character)}</span>`:''}</li>`;
+  });
+  if(!labels.length)return '';
+  return `<section class="assignment"><h3>参考图分工</h3><ol>${labels.join('')}</ol>
+    ${receipt.reference_relation?detail?`<h3>参考图声明</h3><pre class="pi-final">${esc(receipt.reference_relation)}</pre>`:''
+      :'<p class="hint">本次未注入关系声明。</p>'}</section>`;
+}
 function referenceDecisionHtml(decision){
   if(!record(decision)||!decision.status)return '';
   const modes={off:'动态决策已关闭',tags:'标签极速决策',vision:'视觉直选'};
-  const statuses={disabled:'核心必传优先，其余沿用原有采样',capacity:'节点名额已满，未补选',
-    no_candidates:'没有可补选的参考图',selected:'模型已选图',no_match:'没有匹配的参考图，未补选',
+  const statuses={external:'有外部图，本次跳过决策',disabled:'核心必传优先，其余沿用原有采样',capacity:'节点名额已满，未补选',
+    no_candidates:'没有可补选的参考图',selected:'已匹配候选',no_match:'没有匹配的参考图，未补选',
     unavailable:'决策模型不可用，未补选',text_only:'本次仅发送文字，未附带参考图'};
   const mode=Object.hasOwn(modes,decision.mode)?modes[decision.mode]:'未知模式';
   const status=Object.hasOwn(statuses,decision.status)?statuses[decision.status]:'未记录决策结果';
@@ -1803,7 +1829,7 @@ function referenceDecisionHtml(decision){
     if(!rows.length)return '';
     return `<div class="decision-group" data-decision="${key}">
       <strong>${title} · ${rows.length} 张</strong>
-      <ul>${rows.map(item=>`<li><span>${esc(item.name)}</span>${referenceTags(item.tags)}<span class="decision-reason">${esc(item.reason||'未记录原因')}</span></li>`).join('')}</ul>
+      <ul>${rows.map(item=>`<li><span>${esc(assetTitle(item.name))}</span>${referenceTags(item.tags)}<span class="decision-reason">${esc(item.reason||'未记录原因')}</span></li>`).join('')}</ul>
     </div>`;
   };
   return `<section class="reference-decision" aria-label="参考图决策透视">
@@ -1811,7 +1837,8 @@ function referenceDecisionHtml(decision){
     <p>${status}</p>
     ${decision.fallback===true?'<p class="ref-warning">视觉直选不可用，已回退到标签模式。</p>':''}
     ${group('pinned','核心必传（Pinned）')}${group('selected','决策模型动态选中')}
-    <p class="decision-counts">候选图跳过 ${count(decision.skipped)} 张 · 必传图截断 ${count(decision.truncated)} 张</p>
+    ${decision.scene?`<p data-decision="scene">${decision.scene.manual?'手动场景':'决策场景'} · ${esc(decision.scene.name)} · ${decision.scene.applied?decision.scene.has_image?'已附图':'仅文字':'名额不足，未附图'}</p>`:''}
+    <p class="decision-counts">跳过候选 ${count(decision.skipped)} 项 · 必传图截断 ${count(decision.truncated)} 张</p>
   </section>`;
 }
 function renderPlaygroundOutput(){
@@ -1834,7 +1861,7 @@ function renderPlaygroundOutput(){
     const relation=layer.kind==='reference_relation'||layer.tag==='reference_relation';
     return `<div class="pi-layer"${relation?' data-layer="reference_relation"':''}><span class="pi-tag">${esc(layer.tag)}</span><span>${esc(layer.text)}</span></div>`;
   }).join('');
-  $('#pg-reference-decision').innerHTML=referenceDecisionHtml(data?.reference_decision);
+  $('#pg-reference-decision').innerHTML=assignmentHtml(data)+referenceDecisionHtml(data?.reference_decision);
   const stats=data?.reference_stats;
   $('#pg-payload-stats').innerHTML=stats?`<span>附带参考图：<strong>${stats.count} 张</strong> · 原始 ${stats.raw_kb} KB</span><span class="pill ${stats.count&&!stats.compress_enabled?'warn':'good'}">预估 ${stats.estimated_kb} KB（压缩${stats.compress_enabled?'已开启':'已关闭'}）</span>`:'';
   for(const id of ['pg-dry-run','pg-run-btn'])$('#'+id).disabled=Boolean(pg.busy||pg.reading||!state.bridgeReady);
@@ -1870,6 +1897,7 @@ function playgroundPayload(generate){
   const payload={mode:pg.mode,prompt:pg.prompt,node_id:pg.nodeId,style_override:pg.styleOverride,ratio:pg.ratio,
     main_persona_id:pg.mode==='persona'?pg.mainPersona:'',companion_ids:pg.mode==='persona'?[...pg.companions]:[],
     use_optimizer:pg.useOptimizer,reference_images:pg.mode!=='t2i'?pg.i2iFiles.map(({name,data,mime_type})=>({name,data,mime_type})):[]};
+  if(pg.scene){payload.scene_preset_id=pg.scene.id;payload.scene_revision=pg.scene.image||''}
   if(generate)payload.use_baidu=pg.useBaidu;
   return payload;
 }
@@ -1878,7 +1906,8 @@ function playgroundReply(result,generate){
   if(typeof result.final_prompt!=='string'||!Array.isArray(result.layers)||result.layers.some(layer=>typeof layer?.tag!=='string'||typeof layer?.text!=='string'))throw new Error('服务端未返回有效的提示词及分层。');
   const stats=result.reference_stats;
   if((!generate||stats!==undefined)&&(!record(stats)||!['count','raw_kb','estimated_kb'].every(key=>typeof stats[key]==='number'&&Number.isFinite(stats[key])&&stats[key]>=0)||typeof stats.compress_enabled!=='boolean'))throw new Error('服务端未返回有效的参考图统计。');
-  if(!generate)return {final_prompt:result.final_prompt,layers:result.layers,reference_stats:stats,reference_decision:result.reference_decision};
+  if(!generate)return {final_prompt:result.final_prompt,layers:result.layers,reference_stats:stats,reference_decision:result.reference_decision,
+    reference_buckets:result.reference_buckets,reference_relation:result.reference_relation};
   const image=safeImageUrl(result.image?.data_url);
   if(!image)throw new Error('测试任务返回的结果不是安全可显示的图片，请查看任务画廊。');
   if(typeof result.task_id!=='string'||!result.task_id||typeof result.node_id!=='string'||typeof result.model!=='string'||!Number.isFinite(result.elapsed_ms))throw new Error('测试任务回执缺少有效元数据，请查看任务画廊。');
@@ -1945,7 +1974,7 @@ async function copyOutbound(text,element){
   }
 }
 
-/* Scene presets store text and role choices, never uploaded images. */
+/* The active scene is a snapshot, not the item being browsed in the library. */
 function currentScene(){
   const pg=state.pg, persona=pg.mode==='persona';
   return {mode:pg.mode,prompt:pg.prompt,ratio:pg.ratio,style_override:sceneStyle(pg.styleOverride),
@@ -1967,7 +1996,7 @@ function restoreScene(scene){
     pg.companions=Number.isInteger(max)?companions.slice(0,max):companions;
     if(pg.companions.length<ids.length)missing.push('部分客串角色不可用或超出当前上限，请核对。');
   }
-  pg.i2iFiles=[];pg.result=null;
+  pg.i2iFiles=[];pg.result=null;pg.scene=null;
   return missing;
 }
 function presetRecord(item){
@@ -1975,22 +2004,64 @@ function presetRecord(item){
     &&Boolean(item.id&&item.name)&&Object.hasOwn(MODE_LABELS,item.mode)
     &&(item.ratio===''||SCENE_RATIO.test(item.ratio))&&Array.isArray(item.companion_ids)&&item.companion_ids.every(id=>typeof id==='string');
 }
+const sceneThumbs=new Map();
+async function showSceneThumb(img,preset){
+  if(!preset.image)return;
+  const revision=preset.image;
+  if(!sceneThumbs.has(revision)){
+    sceneThumbs.set(revision,apiGet('playground/presets/thumbnail',{id:preset.id})
+      .then(result=>result.success&&safeImageUrl(result.data_url)).catch(()=>''));
+  }
+  const url=await sceneThumbs.get(revision);
+  if(!url){sceneThumbs.delete(revision);return}
+  if(!img.isConnected||img.dataset.revision!==revision)return;
+  img.src=url;img.hidden=false;
+}
 function renderPresetControls(){
-  const selected=state.presets.some(item=>item.id===state.presetId);
-  for(const id of ['load','edit','delete'])$('#pg-preset-'+id).disabled=!selected||state.presetLoading;
-  $('#pg-preset-save').disabled=!state.presetLoaded||state.presetLoading;
+  const selected=selectedPreset(), busy=state.presetLoading||state.presetTagging;
+  for(const id of ['load','edit','delete'])$('#pg-preset-'+id).disabled=!selected||Boolean(busy);
+  $('#pg-preset-save').disabled=!state.presetLoaded||Boolean(busy);
   $('#pg-preset-retry').hidden=!state.presetError||state.presetLoading;
+  $('#pg-scene-tools').hidden=!state.presets.length;
+  $('#pg-scene-actions').hidden=!selected;
+  $('#pg-preset-apply').hidden=!selected?.image;
+  const tag=$('#pg-preset-tag');
+  tag.hidden=!selected?.image||!needsTags(selected);
+  tag.disabled=Boolean(busy);tag.textContent=state.presetTagging===selected?.id&&selected?'打标中…':'AI 视觉打标';
+  const info=$('#pg-scene-info');
+  info.hidden=!selected;
+  info.innerHTML=selected?`<div class="scene-summary"><strong>${selected.candidate?'参与自动决策':'仅手动使用'}</strong>${referenceTags(selected.tags)}
+    <span>${esc(selected.note||selected.prompt||'仅场景图')}</span></div>`:'';
   const status=$('#pg-preset-status');
   status.classList.toggle('field-error',Boolean(state.presetError));
   status.textContent=state.presetError||(state.presetLoading?'正在读取场景预设…':state.presets.length
-    ?`${state.presets.length} 项预设 · 不包含外部参考图`
-    :state.presetLoaded?'还没有预设。可保存当前输入，也可在弹窗内编辑。':'等待连接后读取场景预设…');
+    ?`共 ${state.presets.length} 项 · 点缩略图载入，载入会替换当前输入。${!tag.hidden?' AI 打标可能计费。':''}`
+    :state.presetLoaded?'还没有预设。新建时可保存当前参数，另配一张场景图。':'等待连接后读取场景预设…');
 }
 function renderPresetLibrary(){
-  const options=state.presets.length?[{value:'',label:'选择场景预设'},...state.presets.map(item=>({value:item.id,label:item.name}))]:[];
-  renderCustomSelect($('#pg-preset-select'),options,state.presetId,id=>{state.presetId=id;renderPresetControls()},'场景预设');
+  const options=state.presets.length?[{value:'',label:'管理全部场景'},...state.presets.map(item=>({value:item.id,label:item.name}))]:[];
+  renderCustomSelect($('#pg-preset-select'),options,state.presetId,id=>{state.presetId=id;renderPresetLibrary()},'场景预设');
+  const strip=$('#pg-scene-strip');
+  strip.hidden=!state.presets.length;
+  const rows=[selectedPreset(),...state.presets.filter(item=>item.id!==state.presetId)].filter(Boolean).slice(0,4);
+  strip.innerHTML=rows.map(item=>`<button type="button" class="scene-tile" data-load-scene="${attr(item.id)}" aria-label="载入场景：${attr(item.name)}">
+    <span class="scene-art">${item.image?'图':'文'}<img alt="" hidden data-revision="${attr(item.image)}"></span>
+    <span><strong>${esc(item.name)}</strong><small>${item.image?item.prompt?'图文':'场景图':'文字'} · ${item.candidate?'候选':'手动'}</small></span></button>`).join('');
+  strip.querySelectorAll('img').forEach((img,i)=>showSceneThumb(img,rows[i]));
   renderPresetControls();
 }
+async function tagSelectedScene(){
+  const preset=selectedPreset();
+  if(!preset?.image||!needsTags(preset)||state.presetTagging)return;
+  state.presetTagging=preset.id;renderPresetControls();
+  try{
+    const result=await apiPost('playground/presets/auto-tag',{id:preset.id});
+    if(!result.success||!presetRecord(result.preset)||result.preset.id!==preset.id)throw new Error(result.message||'打标失败，请重新读取场景。');
+    state.presets=state.presets.map(item=>item===preset?result.preset:item);
+    invalidatePlayground();notify(`已标注「${preset.name}」。`);
+  }finally{state.presetTagging='';renderPresetControls()}
+}
+function releaseScene(){state.pg.scene=null;invalidatePlayground();renderPlayground()}
 async function loadPresets(){
   if(state.presetLoading)return;
   state.presetLoading=true;state.presetError='';renderPresetControls();
@@ -2008,6 +2079,8 @@ function loadSelectedPreset(){
   const preset=selectedPreset();if(!preset)return;
   const hadFiles=state.pg.i2iFiles.length>0;
   const notice=restoreScene(preset);
+  state.pg.scene=preset;
+  if(!preset.prompt)notice.push('已载入场景图，请补充画面需求。');
   if(preset.mode==='i2i')notice.unshift('预设不保存外部参考图，请补图后再运行。');
   else if(hadFiles)notice.unshift('已清除上一场景的外部参考图；可按需重新添加。');
   state.pg.restoreNotice=notice.join(' ');
@@ -2032,15 +2105,33 @@ function renderPresetCompanions(draft){
 }
 function presetBody(scene,name){
   if(!name||[...name].length>80)throw new Error('请填写 1–80 字符的场景名称。');
-  if(!scene.prompt||[...scene.prompt].length>16000)throw new Error('请填写 1–16000 字符的提示词。');
+  if([...scene.prompt].length>16000)throw new Error('提示词最多 16000 字。');
   if(scene.ratio&&!SCENE_RATIO.test(scene.ratio))throw new Error('比例请填写如 1:1 或 16:9，或留空跟随节点。');
   const {mode,prompt,ratio,style_override,main_persona_id,companion_ids}=scene;
   return {name,mode,prompt,ratio,style_override,main_persona_id:mode==='persona'?main_persona_id:'',companion_ids:mode==='persona'?companion_ids:[]};
 }
 function openPresetEditor(preset){
   const draft=preset?{...preset,style_override:sceneStyle(preset.style_override)}:currentScene();
+  let change,reading=false;
   const content=`
+    <div class="scene-editor">
+      <img id="preset-preview" hidden alt="场景预览" data-revision="${attr(draft.image)}">
+      <div class="field">
+        <div class="row"><button type="button" class="btn" id="preset-choose">${draft.image?'更换':'添加'}场景图</button>
+        <button type="button" class="btn btn-ghost" id="preset-remove" ${draft.image?'':'hidden'}>移除图片</button></div>
+        <input type="file" id="preset-file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+        <span class="hint" id="preset-file-status" role="status">${draft.image?'已保存场景图':'可选，最多一张。不会保存测试台的外部图。'}</span>
+      </div>
+    </div>
     <label class="field"><span class="field-label">场景提示词</span><textarea class="textarea" id="preset-prompt" rows="4">${esc(draft.prompt)}</textarea></label>
+    <div class="grid-2">
+      <label class="field"><span class="field-label">标签（逗号分隔）</span><input class="input" id="preset-tags" value="${attr((draft.tags||[]).join('，'))}" placeholder="夜景，雨天，街道"></label>
+      <label class="field"><span class="field-label">备注</span><input class="input" id="preset-note" value="${attr(draft.note)}" placeholder="适用场合或光线特点"></label>
+    </div>
+    <div class="toggle-row"><div class="toggle-info"><div class="toggle-label">加入场景候选</div>
+      <div class="toggle-desc">允许其他绘图请求使用此场景。决策模型会收到标注和简介，视觉模式还会收到缩略图。</div></div>
+      <label class="switch"><input type="checkbox" id="preset-candidate" aria-label="加入场景候选" ${draft.candidate?'checked':''}><span class="switch-track"></span><span class="switch-thumb"></span></label>
+    </div>
     <div class="grid-2">
       <div class="field"><span class="field-label">模式</span><div id="preset-mode"></div></div>
       <label class="field"><span class="field-label">画面比例</span><input class="input input-mono" id="preset-ratio" value="${esc(draft.ratio)}" placeholder="留空跟随节点" spellcheck="false"></label>
@@ -2050,9 +2141,27 @@ function openPresetEditor(preset){
       <div class="field"><span class="field-label">主角色（可选）</span><div id="preset-main"></div></div>
       <div class="field"><span class="field-label">客串角色（可选）</span><div class="chip-list" id="preset-companions"></div></div>
     </div>`;
-  return openModal({title:preset?'编辑场景预设':'保存当前场景',desc:'预设保存提示词、模式、比例、风格和角色选择，不保存外部参考图。',
+  return openModal({title:preset?'编辑场景预设':'新建场景预设',desc:'提示词和场景图至少保留一项。保存后可为未标注的图片进行 AI 打标。',
     confirmText:'保存预设',inputPlaceholder:'场景名称',defaultValue:preset?.name||'',content,
     setup:()=>{
+      const preview=$('#preset-preview'), file=$('#preset-file'), status=$('#preset-file-status');
+      const remove=$('#preset-remove'), choose=$('#preset-choose');
+      if(preset?.image)showSceneThumb(preview,preset);
+      on('#preset-choose','click',()=>file.click());
+      on('#preset-remove','click',()=>{
+        change=null;preview.dataset.revision='';preview.hidden=true;preview.removeAttribute('src');
+        remove.hidden=true;choose.textContent='添加场景图';status.textContent='未设置场景图';
+      });
+      on('#preset-file','change',async()=>{
+        const selected=file.files[0];file.value='';if(!selected||reading)return;
+        reading=choose.disabled=remove.disabled=true;status.textContent='读取中…';
+        try{
+          const {url,data,mime_type}=await readImageFile(selected);
+          change={data,mime_type};preview.dataset.revision='';preview.src=url;preview.hidden=false;
+          remove.hidden=false;choose.textContent='更换场景图';status.textContent='新图片将在保存后生效';
+        }catch(error){status.textContent=error.message||'无法读取图片，请重试。'}
+        finally{reading=choose.disabled=remove.disabled=false}
+      });
       renderCustomSelect($('#preset-mode'),Object.entries(MODE_LABELS).map(([value,label])=>({value,label})),draft.mode,value=>{draft.mode=value;renderPresetRoles(draft)},'生成模式');
       renderCustomSelect($('#preset-style'),sceneStyleOptions(),draft.style_override,value=>{draft.style_override=value},'成像基准风格');
       renderPresetRoles(draft);
@@ -2065,21 +2174,29 @@ function openPresetEditor(preset){
     },
     onConfirm:async(name)=>{
       const body=presetBody({...draft,prompt:$('#preset-prompt').value.trim(),ratio:$('#preset-ratio').value.trim()},name);
-      if(preset)body.id=preset.id;
+      if(reading)throw new Error('图片还在读取，请稍后保存。');
+      if(!body.prompt&&!(change===undefined?draft.image:change))throw new Error('请填写提示词或添加场景图。');
+      Object.assign(body,annotationFields('preset'),{candidate:$('#preset-candidate').checked});
+      if(change!==undefined)body.scene_image=change;
+      if(preset){body.id=preset.id;body.image=preset.image||''}
       const result=await apiPost('playground/presets/save',body);
       if(!result.success)throw new Error(result.message||'保存场景预设失败。');
       if(!presetRecord(result.preset))throw new Error('服务端返回的预设格式无效，请重新读取。');
       const saved=result.preset;
-      state.presets=state.presets.some(item=>item.id===saved.id)?state.presets.map(item=>item.id===saved.id?saved:item):[...state.presets,saved];
-      state.presetId=saved.id;renderPresetLibrary();notify(`已保存场景「${saved.name}」。`);
+      state.presets=[saved,...state.presets.filter(item=>item.id!==saved.id)];
+      if(preset?.image&&preset.image!==saved.image)sceneThumbs.delete(preset.image);
+      if(state.pg.scene?.id===saved.id){state.pg.scene=saved;renderPlayground()}
+      state.presetId=saved.id;invalidatePlayground();renderPresetLibrary();notify(`已保存场景「${saved.name}」。`);
     }});
 }
 function deleteSelectedPreset(){
   const preset=selectedPreset();if(!preset)return;
-  return openModal({title:'删除场景预设',desc:`确认删除场景「${preset.name}」？当前测试台的输入不会改变。`,confirmText:'删除预设',danger:true,
+  return openModal({title:'删除场景预设',desc:`确认删除场景「${preset.name}」？保留当前输入，已载入的场景将解除锁定。`,confirmText:'删除预设',danger:true,
     onConfirm:async()=>{
       const result=await apiPost('playground/presets/delete',{id:preset.id});
       if(!result.success)throw new Error(result.message||'删除场景预设失败。');
+      sceneThumbs.delete(preset.image);
+      if(state.pg.scene?.id===preset.id)releaseScene();else invalidatePlayground();
       state.presets=state.presets.filter(item=>item.id!==preset.id);state.presetId='';renderPresetLibrary();notify('已删除场景预设。');
     }});
 }
@@ -2140,7 +2257,7 @@ async function loadTasks(){
 
 function taskReferences(task){
   if(!Array.isArray(task.reference_thumbnails))return [];
-  return task.reference_thumbnails.filter(ref=>record(ref)&&['external','persona'].includes(ref.source)
+  return task.reference_thumbnails.filter(ref=>record(ref)&&Object.hasOwn(roleTitles,ref.source)
     &&safeImageUrl(ref.data_url)&&ref.data_url.startsWith(`data:${ref.mime_type};base64,`));
 }
 function taskScene(task,item){
@@ -2163,7 +2280,8 @@ function replayTask(task,item,refs){
     return {url:ref.data_url,mime_type:ref.mime_type,data,size,name:`任务参考缩略图 ${index+1}`};
   });
   if(pg.i2iFiles.length)notice.push('只复填了低分辨率外部参考缩略图，不是原图；运行前请核对或替换。');
-  if(refs.some(ref=>ref.source==='persona'))notice.push('角色缩略图仅供查看，不会当作外部图复填。');
+  if(task.reference_decision?.scene||refs.some(ref=>ref.source==='scene'))notice.push('场景未自动复用，按需重新载入。');
+  if(refs.some(ref=>['identity','outfit','persona'].includes(ref.source)))notice.push('角色缩略图仅供查看，不会当作外部图复填。');
   if(!task.replay||scene.partial||pg.mode==='i2i'&&!pg.i2iFiles.length||Number(task.reference_count)>refs.length)notice.push('任务历史可能不完整，请核对参数并按需补图。');
   pg.restoreNotice=['已送入测试台，未发起生成请求。',...notice].join(' ');
   invalidatePlayground();selectView('playground');$('#pg-prompt').focus();
@@ -2173,7 +2291,7 @@ function showTaskDetail(task,item){
   const prompt=typeof task.outbound_prompt==='string'?task.outbound_prompt:'';
   const replay=taskScene(task,item);
   const thumbs=refs.map((ref,index)=>{
-    const label=`${ref.source==='external'?'外部参考':'角色素材'} ${index+1}`;
+    const label=`${roleTitles[ref.source]} ${Number.isSafeInteger(ref.position)?ref.position:index+1}`;
     return `<button type="button" class="image-preview task-reference" data-task-reference="${index}" aria-label="放大${label}"><img src="${esc(ref.data_url)}" alt=""><span>${label}</span></button>`;
   }).join('');
   const content=`<dl class="task-diagnostic">
@@ -2183,17 +2301,18 @@ function showTaskDetail(task,item){
     <div class="field"><div class="row task-prompt-head"><span class="field-label">出站提示词</span>
       ${prompt?'<button type="button" class="btn btn-sm btn-ghost" id="task-copy-prompt">复制出站提示词</button>':''}</div>
       <pre class="pi-final" id="task-outbound-prompt">${esc(prompt||'未记录')}</pre></div>
+    ${assignmentHtml(task,true)}
     ${referenceDecisionHtml(task.reference_decision)}
     <div class="field"><span class="field-label">引用参考图 · ${count}${count==='未记录'?'':' 张'}</span>
       ${thumbs?`<div class="task-reference-list" id="task-reference-list">${thumbs}</div>`:'<p class="hint task-detail-status">没有可查看的引用缩略图。</p>'}
-      <p class="hint task-detail-status">复填只能使用外部参考缩略图，角色素材仅供查看；运行前请核对参数与图像。</p>
+      <p class="hint task-detail-status">复填只能使用外部参考缩略图，角色和场景素材仅供查看；运行前请核对参数与图像。</p>
     </div>`;
   return openModal({title:'任务详情',desc:`任务 ${item.task_id}`,content,confirmText:'把参数送入测试台',readOnly:!replay.prompt,
     setup:()=>{
       if(prompt)on('#task-copy-prompt','click',()=>copyOutbound(prompt,$('#task-outbound-prompt')));
       if(thumbs)delegate('#task-reference-list','click','[data-task-reference]',button=>{
         const index=Number(button.dataset.taskReference), thumb=refs[index];if(!thumb)return;
-        const name=`${thumb.source==='external'?'外部参考':'角色素材'} ${index+1} · 缩略图`;
+        const name=`${roleTitles[thumb.source]} ${Number.isSafeInteger(thumb.position)?thumb.position:index+1} · 缩略图`;
         return openLightbox(name,()=>({success:true,data_url:thumb.data_url}),{inModal:true,alt:name,loading:'正在打开缩略图…'});
       });
     }}).then(confirmed=>{if(confirmed)replayTask(task,item,refs)});
@@ -2220,7 +2339,9 @@ function notify(message, error=false){
   const toast=document.createElement('div');
   toast.className=`toast ${error?'danger':'good'}`;
   toast.textContent=String(message);
-  $('#toast-wrap').append(toast);
+  const region=$('#toast-wrap');
+  region.textContent='';
+  region.append(toast);
   setTimeout(()=>toast.remove(),error?6500:3500);
 }
 function notifyProvider(message,error=false){notify(message,error)}
@@ -2245,8 +2366,8 @@ function openModal({title,desc,confirmText='确认',danger=false,inputPlaceholde
   $('#modal-box').classList.toggle('is-wide',Boolean(content));showModalError('');
   return new Promise(resolve=>{
     modal={hasInput,resolve,trigger,onConfirm,confirmText,readOnly};
-    setup?.();backdrop.classList.add('open');
-    (hasInput?input:cancel).focus();
+    setup?.();backdrop.classList.add('open');$('#modal-box').scrollTop=0;
+    (hasInput?input:cancel).focus({preventScroll:true});
   });
 }
 async function finishModal(confirmed){
@@ -2332,7 +2453,7 @@ async function actOnSummary(rebuild){
 }
 async function removeReference(filename){
   const personaId=renderedGalleryTarget('移除参考图');
-  if(!personaId||!await confirmAction(`移除「${personaId}」的参考图「${filename}」？`,'移除图片'))return;
+  if(!personaId||!await confirmAction(`移除「${personaId}」的参考图「${assetTitle(filename)}」？`,'移除图片'))return;
   if(renderedGalleryTarget('移除参考图')!==personaId)return;
   const result=await apiPost('delete',{persona_id:personaId,filename});
   if(!result.success)throw new Error(result.message||'移除参考图失败。');
@@ -2515,6 +2636,15 @@ function bindControls(){
   on('#btn-discard-all','click',discardAll);
 
   const pg=state.pg;
+  delegate('#pg-scene-strip','click','[data-load-scene]',button=>{
+    state.presetId=button.dataset.loadScene;renderPresetLibrary();loadSelectedPreset();
+  });
+  on('#pg-preset-tag','click',tagSelectedScene);
+  on('#pg-scene-release','click',releaseScene);
+  on('#pg-preset-apply','click',()=>{
+    const preset=selectedPreset();if(!preset?.image)return;
+    state.pg.scene=preset;invalidatePlayground();renderPlayground();$('#pg-prompt').focus();
+  });
   on('#pg-preset-save','click',()=>openPresetEditor());
   on('#pg-preset-load','click',loadSelectedPreset);
   on('#pg-preset-edit','click',()=>{const item=selectedPreset();if(item)return openPresetEditor(item)});

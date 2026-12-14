@@ -186,7 +186,7 @@ class FixturePlugin:
         providers = [
             {"id": "fixture-node", "api_type": "astrbot_native", "astrbot_provider_id": "fixture-provider"}
         ] if scenario != "empty" else []
-        if scenario in {"writes", "probe", "probe-rejected", "toggle", "toggle-fail", "v155", "v160"}:
+        if scenario in {"writes", "probe", "probe-rejected", "toggle", "toggle-fail", "v155", "v160", "v161"}:
             host = "https://fixture.invalid/v1"
             keys = ["synthetic-fixture-only"]
             providers.append({"id": "fixture-http", "api_type": "openai_image", "base_url": host, "api_keys": keys})
@@ -212,7 +212,7 @@ class FixturePlugin:
                 error_code="fixture_failed", error_message="fixture failure reason",
                 final_prompt="fixture legacy prompt", reference_count=2,
             )
-        if scenario in {"persona-race", "v155", "v160"}:
+        if scenario in {"persona-race", "v155", "v160", "v161"}:
             for persona_id in ("persona-a", "persona-b"):
                 directory = self.store.persona_dir(persona_id)
                 directory.mkdir(parents=True)
@@ -221,11 +221,20 @@ class FixturePlugin:
             if scenario == "persona-race":
                 (self.store.persona_dir("persona-a") / "a-only.png").write_bytes(make_image())
         config = {"providers": providers}
-        if scenario == "v160":
+        if scenario in {"v160", "v161"}:
             setup_decision(self.context)
             providers[1]["reference_image_limit"] = 1
             config["optimizer_config"] = {"vision_provider_id": "fixture-aux"}
             self.store.add_reference("persona-a", make_image((50, 73, 135)), "image/png")
+            if scenario == "v161":
+                providers[1]["reference_image_limit"] = 4
+                config["reference_decision_config"] = {"enable": True, "provider_id": "fixture-decision"}
+                self.store.update_reference("persona-a", "shared.png", {"pinned": True})
+                outfit = next(row for row in self.store.list_references("persona-a") if not row["pinned"])
+                self.store.update_reference("persona-a", outfit["name"], {"tags": ["婚纱"]})
+                self.context.llm_generate.return_value = SimpleNamespace(
+                    completion_text=json.dumps({"tags": ["婚纱", "海边"], "note": "海边落日"}, ensure_ascii=False),
+                )
         if scenario in {"toggle", "toggle-fail"}:
             providers[0].update(enabled=True, stream=False)
             providers[1].update(enabled=True, enable_proxy=False, model="saved-http-model")
@@ -239,7 +248,7 @@ class FixturePlugin:
         )
         self.initial_config = json.loads(self.raw_config.path.read_bytes())
         self.initial_bindings = self._binding_bytes()
-        if scenario in {"v155", "v160"}:
+        if scenario in {"v155", "v160", "v161"}:
             self.scheduler = TaskScheduler(lambda: load_config(self.raw_config), self, self.finish, lambda *args: None,
                                            bindings=self.bindings)
 
@@ -251,7 +260,7 @@ class FixturePlugin:
         return ImagoFusion._companion_capacity(self, cfg)
 
     async def _prepare(self, task):
-        if self.scenario == "v160":
+        if self.scenario in {"v160", "v161"}:
             from imago_fusion.main import ImagoFusion
             instance = object.__new__(ImagoFusion)
             instance.__dict__.update(self.__dict__)
@@ -313,7 +322,7 @@ class FixturePlugin:
         return [ProviderFixture(), ProviderFixtureSecondary()]
 
     async def list_persona_ids(self):
-        if self.scenario in {"persona-race", "v155", "v160"}:
+        if self.scenario in {"persona-race", "v155", "v160", "v161"}:
             return ["persona-a", "persona-b"]
         return ["fixture-astrbot"] if self.scenario == "media" else []
 
@@ -364,7 +373,7 @@ class FixturePlayground:
 
 def create_app(plugin, sdk, dashboard):
     api = PageAPI(plugin, probe_session_factory=plugin.upstream.session, probe_resolver=plugin.upstream.resolve)
-    if plugin.scenario not in {"v155", "v160"}:
+    if plugin.scenario not in {"v155", "v160", "v161"}:
         for operation in ("preview_prompt", "generate"):
             setattr(api._playground, operation, getattr(FixturePlayground(plugin), operation))
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)

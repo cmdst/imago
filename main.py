@@ -1437,6 +1437,8 @@ class ImagoFusion(Star):
             suffix = style_prompt_suffix(resolved_style)
             if suffix:
                 task.request.prompt = f"{task.request.prompt}\n\n{suffix}"
+        if not task.persona_id and (cfg.reference_decision.enable or task.runtime.get("manual_scene")):
+            await prepare_references(self, task, cfg, (), dry_run=dry_run, mime_for_name=_persona_image_mime)
         # ── v1.4.1 C-COMPRESS：全入口压缩的**唯一**决策点 ─────────────────────
         # 此时显式（含 deferred 已解析）与 Persona 参考图都已就绪，但还没有任何
         # attempt 请求被构造。压缩结果只写 runtime 的 send_* 副本，``task.request``
@@ -1483,6 +1485,9 @@ class ImagoFusion(Star):
         explicit = list(task.request.references)
         persona = list(task.runtime.get("persona_references", []) or [])
         combined = [*explicit, *persona]
+        scene = task.runtime.get("scene_reference")
+        if scene:
+            combined.append(scene)
         if not combined:
             return {}
         position: dict[str, int] = {}
@@ -1534,7 +1539,8 @@ class ImagoFusion(Star):
         )
         return {
             "send_references": send[: len(explicit)],
-            "send_persona_references": send[len(explicit):],
+            "send_persona_references": send[len(explicit):len(explicit) + len(persona)],
+            **({"send_scene_reference": send[-1]} if scene else {}),
             "reference_compress": stats,
             "reference_compress_map": resize_map,
         }

@@ -10,7 +10,8 @@
     'detail', 'upload', 'delete', 'preview', 'rebuild', 'summary', 'tasks', 'task-image',
     'references/update', 'references/auto-tag',
     'settings', 'settings/save', 'playground/preview-prompt', 'playground/generate',
-    'playground/presets', 'playground/presets/save', 'playground/presets/delete', 'tasks/detail',
+    'playground/presets', 'playground/presets/thumbnail', 'playground/presets/auto-tag',
+    'playground/presets/save', 'playground/presets/delete', 'tasks/detail',
   ]);
   const apiPrefix = '/api/v1/plugins/extensions/imago_fusion/';
   const stats = Object.create(null);

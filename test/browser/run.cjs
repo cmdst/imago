@@ -1024,6 +1024,131 @@ async function studioV160(ui, width, touch) {
   await activate(el('#modal-cancel'));
 }
 
+async function studioV161(ui, width, touch) {
+  const { el, page, waitCount } = ui;
+  const activate = locator => touch ? locator.tap() : locator.click();
+  const room = async label => {
+    await studioLayout(ui, width)(label);
+    const issue = await el('body').evaluate(() => {
+      const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
+      const root = document.querySelector('#modal-backdrop.open #modal-box') || document.querySelector('.view.active');
+      const buttons = [...root.querySelectorAll('button, .switch, .ref-select-btn')].filter(visible);
+      for (const [index, node] of buttons.entries()) {
+        const a = node.getBoundingClientRect();
+        if (a.left < -1 || a.right > innerWidth + 1 || node.scrollWidth > node.clientWidth + 1) return `overflow-${node.id}-${node.className}-${a.left}-${a.right}-${node.scrollWidth}-${node.clientWidth}`;
+        for (const other of buttons.slice(index+1)) {
+          const b = other.getBoundingClientRect();
+          if (Math.min(a.right,b.right) - Math.max(a.left,b.left) > 1 &&
+              Math.min(a.bottom,b.bottom) - Math.max(a.top,b.top) > 1) return `overlap-${node.className}-${other.className}`;
+        }
+      }
+      return '';
+    });
+    verify(!issue, `${label}-controls-${issue}`);
+  };
+  const upload = async (selector, color) => el(selector).evaluate((input, fill) => {
+    const c = document.createElement('canvas'); c.width = 320; c.height = 160;
+    const ctx = c.getContext('2d'); ctx.fillStyle = fill; ctx.fillRect(0,0,320,160);
+    const raw = Uint8Array.from(atob(c.toDataURL().split(',')[1]), ch => ch.charCodeAt(0));
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([raw], 'a'.repeat(64)+'.png', {type:'image/png'}));
+    input.files = transfer.files; input.dispatchEvent(new Event('change', {bubbles:true}));
+  }, color);
+  await waitCount('GET','playground/presets');
+  if (touch) {
+    const menu = await el('#menu-btn').boundingBox();
+    verify(menu.x > width-75 && menu.y < 32 && menu.height >= 44, 'v161-top-right-menu');
+    await activate(el('#menu-btn'));
+    await tab(ui, 'playground').waitFor();
+    await activate(tab(ui, 'playground'));
+    await el('#sidebar').waitFor({state:'hidden'});
+  }
+  await room('v161-light');
+  await activate(el('#theme-toggle'));
+  await el('html[data-theme=dark]').waitFor();
+  await activate(el('#pg-preset-save'));
+  await el('#modal-input').fill('海边落日 <safe-text>'+'x'.repeat(60));
+  await activate(el('#modal-confirm'));
+  await has(el('#modal-error'), '提示词或添加场景图');
+  await el('#preset-prompt').fill('海边暖光');
+  await upload('#preset-file', '#ba7966');
+  await loadedImage(el('#preset-preview'), 320);
+  verify(!await el('#preset-candidate').isChecked(), 'v161-scene-default-private');
+  await activate(el('#preset-candidate').locator('..'));
+  await room('v161-editor');
+  await activate(el('#modal-confirm'));
+  await waitCount('POST','playground/presets/save');
+  await waitCount('GET','playground/presets/thumbnail');
+  await loadedImage(el('.scene-tile img'), 280);
+  verify(await el('safe-text').count() === 0, 'v161-escaped-name');
+  await room('v161-management');
+  await activate(el('#pg-preset-tag'));
+  await waitCount('POST','playground/presets/auto-tag');
+  await has(el('#pg-scene-info .ref-tags'), '海边');
+  verify(await el('#pg-preset-tag').isHidden(), 'v161-never-overwrite');
+  await page.reload({waitUntil:'domcontentloaded'});
+  await activate(el('.scene-tile'));
+  await equalInput(el('#pg-prompt'), '海边暖光', 'v161-tile-load');
+  await has(el('#pg-scene-active'), '海边落日');
+  if (await el('#pg-use-opt').isChecked()) await activate(el('#pg-use-opt').locator('..'));
+  const preview = async (n, roles) => {
+    await activate(el('#pg-dry-run'));
+    await waitCount('POST','playground/preview-prompt',200,n);
+    await has(el('#pg-status-pill'), '提示词已预览');
+    const actual = await el('#pg-reference-decision [data-bucket]').evaluateAll(items => items.map(i=>i.dataset.bucket));
+    verify(actual.join(',')===roles, `v161-roles-${n}`);
+  };
+  await preview(1, 'scene');
+  await has(el('[data-decision=scene]'), '手动场景');
+  await activate(el('#pg-scene-release'));
+  await el('#pg-prompt').fill('婚纱');
+  await preview(2, 'scene');
+  await has(el('[data-decision=scene]'), '决策场景');
+  await activate(el('[data-mode=persona]'));
+  await activate(el('[data-main-p="persona-a"]'));
+  await preview(3, 'identity,outfit,scene');
+  await upload('#pg-file-input', '#8395a0');
+  await el('#pg-i2i-thumbs img').waitFor();
+  verify(!(await el('#pg-i2i-thumbs').textContent()).includes('a'.repeat(24)), 'v161-short-hash');
+  await preview(4, 'external,identity');
+  await has(el('#pg-reference-decision'), '跳过决策');
+  await activate(el('#pg-preset-apply'));
+  await equalInput(el('#pg-prompt'), '婚纱', 'v161-image-only-keeps-input');
+  await preview(5, 'external,identity,scene');
+  await activate(el('#pg-scene-release'));
+  await openTab(ui,'settings',touch);
+  await activate(el('[data-sub=reference]'));
+  const skip = setting(ui,'bool','reference_decision_config.skip_with_external');
+  verify(await skip.isChecked(), 'v161-old-config');
+  await activate(skip.locator('..'));
+  await waitCount('POST','settings/save');
+  await skip.and(el('[aria-busy="false"]')).waitFor({state:'attached'});
+  verify(!await skip.isChecked(), 'v161-allow-opt-in');
+  verify(await el('#toast-wrap .toast:visible').count() <= 1, 'v161-notice-stack');
+  await room('v161-decision-settings');
+  await openTab(ui,'playground',touch);
+  await preview(6, 'external,identity,outfit,scene');
+  const relation = await el('#pg-prompt-layers [data-layer=reference_relation] span').last().textContent();
+  verify(relation.includes('Ignore default clothing') && relation.includes('Image(s) 4 (1): scene only'), 'v161-relation');
+  await room('v161-preview');
+  await activate(el('#pg-run-btn'));
+  await waitCount('POST','playground/generate');
+  await loadedImage(el('#pg-result-img'), 480);
+  await openTab(ui,'tasks',touch);
+  await activate(el('[data-task-detail]').first());
+  await has(el('#modal-content .assignment pre'), relation);
+  verify(await el('#modal-content [data-bucket]').count()===4 && await el('[data-task-reference]').count()===4, 'v161-gallery-roles');
+  await has(el('[data-task-reference]').last(), '场景参考 4');
+  await room('v161-receipt');
+  await activate(el('#modal-confirm'));
+  await has(el('#pg-restore-notice'), '场景未自动复用');
+  verify(await el('#pg-i2i-thumbs img').count()===1, 'v161-no-scene-as-upload');
+  await openTab(ui, 'personas',touch);
+  await el('#gallery .ref-card').nth(1).waitFor();
+  await room('v161-gallery');
+  verify(!/[a-f0-9]{32}/i.test(await el('#gallery').innerText()), 'v161-gallery-hashes');
+}
+
 const desktop = {viewport: {width: 1280, height: 900}};
 const android = width => ({
   viewport: {width, height: 873}, deviceScaleFactor: 2.75, isMobile: true, hasTouch: true,
@@ -1065,6 +1190,8 @@ const cases = {
   'studio-v155-touch-375': ['v155', android(375), ui => studioV155(ui, 375, true)],
   'v160-desktop': ['v160', desktop, ui => studioV160(ui, 1280, false)],
   'v160-touch-375': ['v160', android(375), ui => studioV160(ui, 375, true)],
+  'v161-desktop': ['v161', desktop, ui => studioV161(ui, 1280, false)],
+  ...Object.fromEntries([360,375,393].map(width=>[`v161-touch-${width}`, ['v161',android(width),ui=>studioV161(ui,width,true)]])),
   'persona-race': () => personaRace({fixture, check, verify}),
 };
 
