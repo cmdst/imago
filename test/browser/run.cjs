@@ -1024,6 +1024,77 @@ async function studioV160(ui, width, touch) {
   await activate(el('#modal-cancel'));
 }
 
+async function uploadSolid(el, selector, color) {
+  await el(selector).evaluate((input, fill) => {
+    const c = document.createElement('canvas'); c.width = 320; c.height = 160;
+    const ctx = c.getContext('2d'); ctx.fillStyle = fill; ctx.fillRect(0,0,320,160);
+    const raw = Uint8Array.from(atob(c.toDataURL().split(',')[1]), ch => ch.charCodeAt(0));
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([raw], 'a'.repeat(64)+'.png', {type:'image/png'}));
+    input.files = transfer.files; input.dispatchEvent(new Event('change', {bubbles:true}));
+  }, color);
+}
+
+async function studioV162(ui, width, touch, fail = false) {
+  const {el, page, waitCount} = ui;
+  const activate = locator => touch ? locator.tap() : locator.click();
+  const room = studioLayout(ui, width);
+  const summary = setting(ui, 'bool', 'task_config.inject_identity_summary');
+  const settings = async () => {
+    await openTab(ui, 'settings', touch);
+    await activate(el('[data-sub=task]'));
+    await summary.waitFor({state:'attached'});
+  };
+  await settings();
+  verify(await summary.isChecked(), 'v162-old-default');
+  await activate(summary.locator('..'));
+  await waitCount('POST', 'settings/save', fail ? 500 : 200);
+  await summary.and(el('[aria-busy="false"]')).waitFor({state:'attached'});
+  verify(await summary.isChecked() === fail, 'v162-saved-state');
+  await room('v162-settings');
+  const observed = await ui.observations();
+  verify(observed.diskMatchesMemory && !observed.bindingsChanged, 'v162-persisted');
+  verify(observed.changedConfigPaths.join() === (fail ? '' : 'task_config/inject_identity_summary'), 'v162-single-key');
+  await page.reload({waitUntil:'domcontentloaded'});
+  await settings();
+  verify(await summary.isChecked() === fail, 'v162-reload');
+  if (fail) return;
+  await openTab(ui,'playground',touch);
+  await activate(el('[data-mode=persona]'));
+  await activate(el('[data-main-p="persona-a"]'));
+  await has(el('#pg-identity-status'), '外观摘要已关闭');
+  await el('#pg-prompt').fill('只借前一张的裙子和后一张的光线');
+  await uploadSolid(el, '#pg-file-input', '#8395a0');
+  await el('#pg-i2i-thumbs img').first().waitFor();
+  await uploadSolid(el, '#pg-file-input', '#aa803d');
+  await el('#pg-i2i-thumbs img').nth(1).waitFor();
+  await activate(el('#pg-dry-run'));
+  await waitCount('POST','playground/preview-prompt');
+  await has(el('#pg-status-pill'), '提示词已预览');
+  const receipt = async selector => {
+    const rows = el(`${selector} [data-bucket=external]`);
+    await has(rows.nth(0), 'Use the dress only');
+    await has(rows.nth(1), 'Take only the light');
+    verify((await rows.locator('b').allTextContents()).join() === '图 1,图 2', 'v162-uses-order');
+    verify(await rows.locator('wearer').count() === 0 && (await rows.first().innerText()).includes('<wearer>'), 'v162-escaped');
+    verify(await el(`${selector} [data-bucket=identity] b`).innerText() === '图 3', 'v162-identity-position');
+  };
+  await receipt('#pg-reference-decision');
+  const prompt = await el('#pg-final-prompt').textContent();
+  verify(prompt.startsWith('Sunset walk') && !/stable|persona-a-summary|external_uses/.test(prompt), 'v162-identity-off');
+  verify((await ui.observations()).generationRequests === 0, 'v162-dry-run');
+  await room('v162-preview');
+  await activate(el('#pg-run-btn'));
+  await waitCount('POST','playground/generate');
+  await loadedImage(el('#pg-result-img'), 480);
+  await receipt('#pg-reference-decision');
+  await openTab(ui, 'tasks', touch);
+  await activate(el('[data-task-detail]').first());
+  await receipt('#modal-content');
+  verify(await el('#task-outbound-prompt').textContent() === prompt, 'v162-outbound');
+  await room('v162-receipt');
+}
+
 async function studioV161(ui, width, touch) {
   const { el, page, waitCount } = ui;
   const activate = locator => touch ? locator.tap() : locator.click();
@@ -1046,14 +1117,6 @@ async function studioV161(ui, width, touch) {
     });
     verify(!issue, `${label}-controls-${issue}`);
   };
-  const upload = async (selector, color) => el(selector).evaluate((input, fill) => {
-    const c = document.createElement('canvas'); c.width = 320; c.height = 160;
-    const ctx = c.getContext('2d'); ctx.fillStyle = fill; ctx.fillRect(0,0,320,160);
-    const raw = Uint8Array.from(atob(c.toDataURL().split(',')[1]), ch => ch.charCodeAt(0));
-    const transfer = new DataTransfer();
-    transfer.items.add(new File([raw], 'a'.repeat(64)+'.png', {type:'image/png'}));
-    input.files = transfer.files; input.dispatchEvent(new Event('change', {bubbles:true}));
-  }, color);
   await waitCount('GET','playground/presets');
   if (touch) {
     const menu = await el('#menu-btn').boundingBox();
@@ -1071,7 +1134,7 @@ async function studioV161(ui, width, touch) {
   await activate(el('#modal-confirm'));
   await has(el('#modal-error'), '提示词或添加场景图');
   await el('#preset-prompt').fill('海边暖光');
-  await upload('#preset-file', '#ba7966');
+  await uploadSolid(el, '#preset-file', '#ba7966');
   await loadedImage(el('#preset-preview'), 320);
   verify(!await el('#preset-candidate').isChecked(), 'v161-scene-default-private');
   await activate(el('#preset-candidate').locator('..'));
@@ -1107,7 +1170,7 @@ async function studioV161(ui, width, touch) {
   await activate(el('[data-mode=persona]'));
   await activate(el('[data-main-p="persona-a"]'));
   await preview(3, 'identity,outfit,scene');
-  await upload('#pg-file-input', '#8395a0');
+  await uploadSolid(el, '#pg-file-input', '#8395a0');
   await el('#pg-i2i-thumbs img').waitFor();
   verify(!(await el('#pg-i2i-thumbs').textContent()).includes('a'.repeat(24)), 'v161-short-hash');
   await preview(4, 'external,identity');
@@ -1192,6 +1255,9 @@ const cases = {
   'v160-touch-375': ['v160', android(375), ui => studioV160(ui, 375, true)],
   'v161-desktop': ['v161', desktop, ui => studioV161(ui, 1280, false)],
   ...Object.fromEntries([360,375,393].map(width=>[`v161-touch-${width}`, ['v161',android(width),ui=>studioV161(ui,width,true)]])),
+  'v162-desktop': ['v161', desktop, ui => studioV162(ui,1280,false)],
+  'v162-rollback': ['settings-fail', desktop, ui => studioV162(ui,1280,false,true)],
+  ...Object.fromEntries([360,393].map(width=>[`v162-touch-${width}`, ['v161',android(width),ui=>studioV162(ui,width,true)]])),
   'persona-race': () => personaRace({fixture, check, verify}),
 };
 

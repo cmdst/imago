@@ -232,9 +232,21 @@ class FixturePlugin:
                 self.store.update_reference("persona-a", "shared.png", {"pinned": True})
                 outfit = next(row for row in self.store.list_references("persona-a") if not row["pinned"])
                 self.store.update_reference("persona-a", outfit["name"], {"tags": ["婚纱"]})
-                self.context.llm_generate.return_value = SimpleNamespace(
-                    completion_text=json.dumps({"tags": ["婚纱", "海边"], "note": "海边落日"}, ensure_ascii=False),
-                )
+                config["task_config"] = {"inject_reference_note": True}
+                config["optimizer_config"]["optimizer_provider_id"] = "fixture-aux"
+
+                def respond(**request):
+                    if "external_uses" in request.get("system_prompt", ""):
+                        assert not request["image_urls"]
+                        answer = {"scene": "Sunset walk", "external_uses": [
+                            "Use the dress only; ignore the <wearer> and the three-view layout.",
+                            "Take only the light and atmosphere, not the setting.",
+                        ]}
+                    else:
+                        answer = {"tags": ["婚纱", "海边"], "note": "海边落日"}
+                    return SimpleNamespace(completion_text=json.dumps(answer, ensure_ascii=False))
+
+                self.context.llm_generate.side_effect = respond
         if scenario in {"toggle", "toggle-fail"}:
             providers[0].update(enabled=True, stream=False)
             providers[1].update(enabled=True, enable_proxy=False, model="saved-http-model")

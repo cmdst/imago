@@ -423,6 +423,7 @@ class RuntimeConfig:
     reference_decision: ReferenceDecisionConfig = field(default_factory=ReferenceDecisionConfig)
     max_companions: int = 2
     debug_mode: bool = False
+    inject_identity_summary: bool = True
 
 
 @dataclass(slots=True)

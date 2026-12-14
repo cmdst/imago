@@ -31,7 +31,7 @@ _GROUPS: dict[str, dict[str, Any]] = {
     "task_config": {
         "generation_timeout": 300, "llm_retry": 1, "max_concurrent_tasks": 2, "debug_mode": False,
         "llm_caption": False, "llm_caption_pregen": False, "at_trigger_user": True,
-        "inject_reference_note": True,
+        "inject_reference_note": True, "inject_identity_summary": True,
     },
     "persona_config": {"max_companions": 2},
     "storage_config": {"max_upload_mb": 20, "temp_cache_mb": 512, "block_private_networks": True},

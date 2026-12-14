@@ -83,6 +83,7 @@ from .core.prompting import (
     fallback_caption_system,
     merge_camera_request,
     optimizer_system,
+    parse_optimizer_reply,
     persona_optimizer_input,
     resolve_style,
     sanitize_caption,
@@ -492,7 +493,7 @@ class ImagoFusion(Star):
             image_urls=image_urls or [],
             request_max_retries=cfg.llm_retry,
         )
-        text = getattr(result, "completion_text", None) or getattr(result, "text", None) or str(result)
+        text = getattr(result, "completion_text", None) or getattr(result, "text", None) or (result if isinstance(result, str) else "")
         text = " ".join(text.split())
         if log_content:
             self._debug("[ImagoFusion] LLM响应 purpose=%s provider=%s output=%s", purpose, redact_debug(provider_id), redact_debug(text))
@@ -1235,6 +1236,28 @@ class ImagoFusion(Star):
             getattr(result, "completion_text", "") or "", max_length=max_chars,
         )
 
+    async def _optimize_scene(self, task, cfg, style, *, summary=None, identities=()) -> str:
+        """One text-only call after resolving uploads, before provider-specific allocation."""
+        self.scheduler.set_stage(task, TaskStage.OPTIMIZING_PROMPT)
+        count = len(task.request.references)
+        original = task.runtime["original_user_prompt"]
+        if identities:
+            system = collage_optimizer_system(cfg.optimizer_prompt, style, external_count=count)
+            prompt = collage_optimizer_input(identities, original, names_only=summary is None)
+        else:
+            system = optimizer_system(cfg.optimizer_prompt, style, persona=bool(task.persona_id), external_count=count)
+            prompt = scene_optimizer_input(original) if summary is None else persona_optimizer_input(summary, original)
+        reply = await self._chat(
+            task.umo, system, prompt, purpose="persona_scene_optimizer" if task.persona_id else "scene_optimizer",
+            log_content=task.kind != "playground" and not count,
+        )
+        scene, uses = parse_optimizer_reply(reply, count)
+        if not scene:
+            raise ValueError("副脑未返回可用画面描述")
+        if uses:
+            task.runtime["external_uses"] = uses
+        return scene
+
     async def _prepare(self, task: DrawTask):
         cfg = load_config(self.raw_config)
         # v1.3.0：生成阶段会多次覆盖 task.request.prompt（配文/副脑/人格组合），
@@ -1291,7 +1314,7 @@ class ImagoFusion(Star):
         if task.persona_id:
             self.scheduler.set_stage(task, TaskStage.BUILDING_PERSONA)
             summary_get = self.store.peek_summary if dry_run else self.store.get_summary
-            cached = summary_get(task.persona_id, task.persona_prompt)
+            cached = summary_get(task.persona_id, task.persona_prompt) if cfg.inject_identity_summary else None
             # 摘要与 Persona 提示词的绑定校验：``source_hash`` 与当前 Persona 文本一致
             # 才算"本任务可用的已验证身份文本"。不一致只降级为**不提供**身份文本，
             # 绝不拿旧摘要冒充、也不因此在正常链路里重建摘要（契约 §5.1）。
@@ -1299,7 +1322,7 @@ class ImagoFusion(Star):
                 cached
                 and str(cached.get("source_hash") or "") == self.store.prompt_hash(task.persona_prompt)
             )
-            may_generate_summary = not dashboard or use_optimizer
+            may_generate_summary = cfg.inject_identity_summary and (not dashboard or use_optimizer)
             generated = may_generate_summary and not cached and not task.persona_id.startswith("local:")
             summary = cached["summary"] if cached else ""
             if generated:
@@ -1327,13 +1350,13 @@ class ImagoFusion(Star):
                 identities.append((task.persona_id, summary))
                 verified = [(task.persona_id, summary)] if cached_fresh or generated else []
                 for member_id, member_prompt, name in members:
-                    member_cache = summary_get(member_id, member_prompt)
+                    member_cache = summary_get(member_id, member_prompt) if cfg.inject_identity_summary else None
                     if member_cache and member_cache.get("source_hash") == self.store.prompt_hash(member_prompt):
                         member_summary = member_cache["summary"]
                         verified.append((name, member_summary))
-                    elif member_id.startswith("local:") or not may_generate_summary:
-                        # 没有经过验证的本地角色摘要时，仅让模型按该角色自己的参考图作画。
-                        member_summary = ""
+                    elif member_cache or member_id.startswith("local:") or not may_generate_summary:
+                        # 与主角一致：保留旧摘要，但不把来源已变的文本用于纯文字降级。
+                        member_summary = member_cache["summary"] if member_cache else ""
                     else:
                         member_summary = await self._generate_summary(member_id, member_prompt, task.umo, **chat_options)
                         if not dry_run:
@@ -1345,23 +1368,11 @@ class ImagoFusion(Star):
             base_dynamic = dynamic
             optimizer_applied = False
             if use_optimizer:
-                self.scheduler.set_stage(task, TaskStage.OPTIMIZING_PROMPT)
-                optimizer_system_prompt = optimizer_system(cfg.optimizer_prompt, resolved_style, persona=True)
-                optimizer_input = persona_optimizer_input(summary, dynamic)
-                if identities:
-                    optimizer_system_prompt = collage_optimizer_system(cfg.optimizer_prompt, resolved_style)
-                    optimizer_input = collage_optimizer_input(identities, dynamic)
                 try:
-                    optimized = await self._chat(
-                        task.umo,
-                        optimizer_system_prompt,
-                        optimizer_input,
-                        purpose="persona_scene_optimizer",
-                        **chat_options,
+                    dynamic = await self._optimize_scene(
+                        task, cfg, resolved_style, summary=summary if cfg.inject_identity_summary else None,
+                        identities=identities,
                     )
-                    if not optimized.strip():
-                        raise RuntimeError("副脑返回空内容")
-                    dynamic = optimized
                     optimizer_applied = True
                 except Exception as exc:
                     # 副脑失败降级：保留原始画面描述继续生成，不因副脑失败终止任务。
@@ -1377,24 +1388,16 @@ class ImagoFusion(Star):
                         type(exc).__name__,
                     )
                     dynamic = base_dynamic
+            fallback = cfg.fallback_style_injection and not optimizer_applied
             if identities:
                 task.request.prompt = compose_collage_prompt(
-                    identities, dynamic, style=resolved_style,
-                    fallback_suffix=cfg.fallback_style_injection and not optimizer_applied,
+                    identities, dynamic, style=resolved_style, fallback_suffix=fallback,
+                    names_only=not cfg.inject_identity_summary,
                 )
-            elif optimizer_applied or not cfg.fallback_style_injection:
-                # 副脑正常完成：风格/视角已由副脑消化，纯拼接不注入后缀；
-                # 开关关闭：降级路径同样保持原始描述。
-                task.request.prompt = compose_persona_prompt(summary, dynamic)
             else:
-                # 副脑关闭或失败降级且开关启用：注入低优先级后缀（基准口径 +
-                # 默认第三方视角）。不注入副脑自定义提示词（元指令语义，会
-                # 污染出图，见 core/prompting.persona_prompt_suffix）。
                 task.request.prompt = compose_persona_prompt(
-                    summary,
-                    dynamic,
-                    style=resolved_style,
-                    fallback_suffix=True,
+                    summary if cfg.inject_identity_summary else None, dynamic,
+                    style=resolved_style, fallback_suffix=fallback,
                 )
             task.runtime.setdefault("persona_source", attempt_diagnostics.PERSONA_SOURCE_UNKNOWN)
             await prepare_references(self, task, cfg, members, dry_run=dry_run, mime_for_name=_persona_image_mime)
@@ -1402,20 +1405,8 @@ class ImagoFusion(Star):
             # 普通绘图经副脑（generate_fusion_image 且「普通绘图也走副脑」开启，见
             # core/config.optimizer_in_use）：副脑按解析出的成像基准整理画面；
             # 降级时保留原始描述。/f画 指令与开关关闭时不进这里，直接出图。
-            self.scheduler.set_stage(task, TaskStage.OPTIMIZING_PROMPT)
-            scene = task.request.prompt
-            base_scene = scene
             try:
-                optimized = await self._chat(
-                    task.umo,
-                    optimizer_system(cfg.optimizer_prompt, resolved_style, persona=False),
-                    scene_optimizer_input(scene),
-                    purpose="scene_optimizer",
-                    **chat_options,
-                )
-                if not optimized.strip():
-                    raise RuntimeError("副脑返回空内容")
-                task.request.prompt = optimized
+                task.request.prompt = await self._optimize_scene(task, cfg, resolved_style)
             except Exception as exc:
                 # 与 Persona 路径同策略：副脑失败不终止任务，降级原因只进日志与
                 # runtime，不算作“部分图片绘制失败”。
@@ -1428,7 +1419,6 @@ class ImagoFusion(Star):
                     task.id[:8],
                     type(exc).__name__,
                 )
-                task.request.prompt = base_scene
                 if cfg.fallback_style_injection:
                     suffix = style_prompt_suffix(resolved_style)
                     if suffix:
@@ -2882,7 +2872,7 @@ class ImagoFusion(Star):
         用户只是讨论、评价或询问已有图片时不要调用。
         用户当前消息、引用消息及消息正文中可访问的 HTTP/HTTPS 图片会自动作为本轮参考图；
         插件会等待这些图片完成本地化后再请求图片节点。本轮存在参考图时，prompt 必须明确
-        写出与参考图的关系（例如“基于参考图，保持主体不变，改为动漫风格”），不得只写
+        保留用户指定的参考要素及各图分工，不得只写
         全新的画面描述。工具只创建后台任务，不等待生成完成。
         不得承诺完成百分比、排队名次或准确完成时间。
 
@@ -2921,10 +2911,10 @@ class ImagoFusion(Star):
         适用于自拍、他拍、第三人称场景照、全身照、特写、合影或其他需要当前 Persona 出镜的画面。
         当前会话 Persona 本人不需要出镜的普通绘图应改用 generate_fusion_image。
         用户只是讨论、评价或询问已有照片时不要调用。
-        不要在 action 中重复 Persona 的稳定外貌；插件会自动加入外观摘要和 Persona 固定参考图。
+        不要在 action 中重复 Persona 的稳定外貌；插件按设置添加外观摘要和角色参考图。
         用户当前消息、引用消息及消息正文中可访问的 HTTP/HTTPS 图片也会自动加入本轮参考图；
         插件会等待这些图片完成本地化后再请求图片节点。本轮存在参考图时，action 必须明确
-        写出与参考图的关系（例如“基于参考图，保持主体不变，改为动漫风格”），不得只写
+        保留用户指定的参考要素及各图分工，不得只写
         全新的画面描述。工具只创建后台任务，不等待生成完成。
         不得承诺完成百分比、排队名次或准确完成时间。
 

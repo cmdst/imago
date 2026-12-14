@@ -347,9 +347,20 @@ class ConfigTests(unittest.TestCase):
             set(schema["task_config"]["items"]),
             {
                 "generation_timeout", "llm_retry", "max_concurrent_tasks", "llm_caption",
-                "llm_caption_pregen", "at_trigger_user", "inject_reference_note", "debug_mode",
+                "llm_caption_pregen", "at_trigger_user", "inject_reference_note", "inject_identity_summary", "debug_mode",
             },
         )
+
+    def test_identity_summary_defaults_on_without_migration(self):
+        from imago_fusion.core.models import RuntimeConfig
+
+        item = json.loads((ROOT / "_conf_schema.json").read_text("utf-8"))["task_config"]["items"]["inject_identity_summary"]
+        self.assertEqual(item["type"], "bool")
+        self.assertIs(item["default"], True)
+        self.assertIs(RuntimeConfig(providers=()).inject_identity_summary, True)
+        self.assertIs(load_config({}).inject_identity_summary, True)
+        for value in (True, False):
+            self.assertIs(load_config({"task_config": {"inject_identity_summary": value}}).inject_identity_summary, value)
 
     def test_debug_mode_defaults_off_without_migration(self):
         from imago_fusion.core.models import RuntimeConfig

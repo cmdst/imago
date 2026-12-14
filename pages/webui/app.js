@@ -1296,7 +1296,7 @@ async function saveQuotas(){
       const t = c.task_config;
       panel.innerHTML = `
         <div class="card stack">
-          <div class="card-head" style="margin-bottom:0"><div><h2 class="card-title">后台任务、并发与群聊配文</h2><p class="card-sub">控制绘图并发、重试和群聊结果交付</p></div></div>
+          <div class="card-head" style="margin-bottom:0"><div><h2 class="card-title">后台任务、并发与群聊配文</h2><p class="card-sub">控制绘图并发、提示词注入和群聊结果交付</p></div></div>
           <div class="grid-4">
             <div class="field"><span class="field-label">单任务总超时（秒）</span><input type="number" class="input" data-cfg-num="task_config.generation_timeout" value="${esc(t.generation_timeout)}"></div>
             <div class="field"><span class="field-label">最大并发任务数</span><input type="number" class="input" data-cfg-num="task_config.max_concurrent_tasks" value="${esc(t.max_concurrent_tasks)}"></div>
@@ -1308,6 +1308,7 @@ async function saveQuotas(){
             ${toggleHtml("task_config.llm_caption","主动 LLM 配文","出图成功时附带角色口吻配文",t.llm_caption)}
             ${toggleHtml("task_config.llm_caption_pregen","预生成成功版配文","并行预生成配文降低交付延迟",t.llm_caption_pregen)}
             ${toggleHtml("task_config.at_trigger_user","结果 @ 触发者","群聊交付结果图时自动 @ 发起用户",t.at_trigger_user)}
+            ${toggleHtml("task_config.inject_identity_summary","注入人设外观摘要","换装时可关闭。预览和出图仍使用角色参考图，不改已保存的摘要。",t.inject_identity_summary!==false)}
             ${toggleHtml("task_config.inject_reference_note","注入参考图关系声明","按实发编号说明外部图、身份、服装和场景图的分工",t.inject_reference_note)}
           </div>
         </div>
@@ -1808,6 +1809,9 @@ function assignmentHtml(receipt,detail=false){
   const labels=rows.filter(row=>row&&Object.hasOwn(roleTitles,row.kind)&&Number.isSafeInteger(row.first)&&
     Number.isSafeInteger(row.last)&&row.first>0&&row.last>=row.first).map(row=>{
     const span=row.first===row.last?row.first:`${row.first}–${row.last}`;
+    const uses=row.kind==='external'&&Array.isArray(row.uses)&&row.uses.length===row.last-row.first+1&&
+      row.uses.every(note=>typeof note==='string'&&note.trim())?row.uses:[];
+    if(uses.length)return uses.map((note,i)=>`<li data-bucket="external"><b>图 ${row.first+i}</b><span>外部参考 · 副脑用途</span><div class="external-use">${esc(note)}</div></li>`).join('');
     return `<li data-bucket="${row.kind}"><b>图 ${span}</b><span>${roleTitles[row.kind]}</span>${row.character?`<span>${esc(row.character)}</span>`:''}</li>`;
   });
   if(!labels.length)return '';
@@ -1843,6 +1847,9 @@ function referenceDecisionHtml(decision){
 }
 function renderPlaygroundOutput(){
   const pg=state.pg, result=pg.result;
+  const identity=$('#pg-identity-status');
+  identity.hidden=!state.settingsLoaded;
+  identity.textContent=state.settingsBaseline.task_config?.inject_identity_summary===false?'外观摘要已关闭':'外观摘要已开启';
   const img=$('#pg-result-img');
   img.hidden=!result;$('#pg-result-zoom').hidden=!result;
   $('#pg-stage-empty').hidden=Boolean(result);

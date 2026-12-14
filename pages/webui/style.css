@@ -446,6 +446,7 @@ details.fold .fold-body{padding:0 14px 14px;border-top:1px solid var(--border);p
 .assignment ol{list-style:none;margin:6px 0 14px;padding:0}
 .assignment li{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;border-bottom:1px solid var(--border);padding:7px 0}
 .assignment b{color:var(--accent-2);font-variant-numeric:tabular-nums;min-width:58px}
+.assignment .external-use{flex-basis:100%;color:var(--text-2);line-height:1.55}
 .assignment span+span{margin-left:auto;color:var(--text-2)}
 .ref-select-btn svg{border:1px solid var(--border-strong);border-radius:5px;color:transparent;background:var(--surface)}
 .ref-select-btn input:checked+svg{color:var(--accent-on);background:var(--accent);border-color:var(--accent)}

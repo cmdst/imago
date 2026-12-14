@@ -99,7 +99,8 @@ def test_preview_to_wire_to_history(make_plugin, monkeypatch, external, skip, en
         assert prompt.endswith(relation) and 'Ignore default clothing' in relation
         assert relation.count('Image(s)') == len(roles)
         if external:
-            assert ('Use the source outfit' in relation) == ('outfit' not in roles)
+            assert 'Use only the elements requested' in relation and 'three-view' in relation
+            assert 'Use the source outfit' not in relation and 'Use the pose' not in relation
             assert ('defer to the dedicated outfit' in relation) == ('outfit' in roles)
         assert ('scene only' in relation) == ('scene' in roles)
         assert ('target outfit.' in relation and 'Copy the garments' in relation) == ('outfit' in roles)

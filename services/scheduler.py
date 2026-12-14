@@ -166,13 +166,17 @@ class ReferencePlan:
     relation: str = ""
     decision: dict | None = None
     buckets: tuple[prompting.ReferenceBucket, ...] = ()
+    external_uses: tuple[str, ...] = ()
 
     def assignment(self, secrets) -> dict:
+        rows = []
+        for kind, name, first, last in self.buckets:
+            row = {"kind": kind, "character": redact_snapshot_text(name, secrets)[:256], "first": first, "last": last}
+            if kind == "external" and self.external_uses:
+                row["uses"] = [redact_snapshot_text(note, secrets) for note in self.external_uses]
+            rows.append(row)
         return {
-            "reference_buckets": [
-                {"kind": kind, "character": redact_snapshot_text(name, secrets)[:256], "first": first, "last": last}
-                for kind, name, first, last in self.buckets
-            ],
+            "reference_buckets": rows,
             "reference_relation": redact_snapshot_text(self.relation, secrets),
         }
 
@@ -502,7 +506,9 @@ class TaskScheduler:
         hint = task.runtime.get("scene_hint") if apply_scene else ""
         if hint:
             prompt += "\n\n" + prompting.SCENE_HINT_PREFIX + hint
-        relation = prompting.assignment_suffix(buckets) if cfg.inject_reference_note else ""
+        # External attachments retain upload order and may be shortened to a prefix per node.
+        uses = task.runtime.get("external_uses", ())[:len(explicit_references)]
+        relation = prompting.assignment_suffix(buckets, uses) if cfg.inject_reference_note else ""
         if relation and not prompt.endswith("\n\n" + relation):
             prompt = f"{prompt}\n\n{relation}"
         task.runtime["current_explicit_reference_count"] = len(explicit_references)
@@ -530,7 +536,7 @@ class TaskScheduler:
             persona_groups=persona_groups,
             raw_reference_bytes=raw_reference_bytes,
             relation=relation,
-            decision=decision, buckets=buckets,
+            decision=decision, buckets=buckets, external_uses=uses,
         )
 
     @staticmethod

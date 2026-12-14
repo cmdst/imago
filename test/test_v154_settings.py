@@ -46,6 +46,7 @@ def test_snapshot_returns_named_groups_and_masks_credentials(config):
         "baidu_config", "quota_config", "reference_decision_config",
     }
     assert settings["task_config"]["inject_reference_note"] is True
+    assert settings["task_config"]["inject_identity_summary"] is True
     assert settings["optimizer_config"]["optimizer_style"] == "default(通用)"
     assert settings["quota_config"]["daily_checkin_quota_min"] == 1
     assert settings["proxy_url"] == settings["baidu_config"]["api_key"] == settings["baidu_config"]["secret_key"] == "********"

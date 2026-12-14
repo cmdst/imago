@@ -338,6 +338,12 @@
         "default": true,
         "hint": "主动发送结果/失败通知时，在群聊中 @ 触发任务的人（私聊不加）；取不到触发者 ID 时不加。关闭后仅发送内容本身。"
       },
+      "inject_identity_summary": {
+        "description": "注入人设外观摘要",
+        "type": "bool",
+        "default": true,
+        "hint": "关闭后，出图和预览都不读取或自动生成外观摘要。保留角色参考图、合照名单和已保存的摘要。"
+      },
       "inject_reference_note": {
         "description": "注入参考图关系声明",
         "type": "bool",
