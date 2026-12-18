@@ -1227,14 +1227,29 @@ class PageAPI:
                 limit = int(request.query.get("limit", "30"))
             except ValueError:
                 limit = 30
-            items = await asyncio.to_thread(self.plugin.store.list_tasks, max(1, min(_TASK_LIST_MAX, limit)))
-            return _ok(tasks=items)
+            # Snapshot *before* disk I/O. If a job finishes while scanning, it stays
+            # live for this response and the next live-only poll requests the handoff.
+            from ..core.task_progress import live_task
+            active = getattr(getattr(self.plugin, "scheduler", None), "tasks", {})
+            live = {key: live_task(task) for key, (task, _) in reversed(active.items())}
+            rows = list(live.values())
+            if request.query.get("live") != "1":
+                limit = max(1, min(_TASK_LIST_MAX, limit))
+                archived = await asyncio.to_thread(self.plugin.store.list_tasks, limit)
+                rows.extend(item for item in archived if item["task_id"] not in live)
+                rows = rows[:max(limit, len(live))]
+            return _ok(tasks=rows, active_count=len(live))
         except Exception:
             return _err("无法读取任务列表", 500)
 
     async def task_detail(self):
         try:
-            detail = await asyncio.to_thread(self.plugin.store.task_detail, request.query.get("task_id", ""))
+            from ..core.task_progress import live_task
+            task_id = request.query.get("task_id", "")
+            active = getattr(getattr(self.plugin, "scheduler", None), "tasks", {})
+            if task_id in active:
+                return _ok(task=live_task(active[task_id][0], detail=True))
+            detail = await asyncio.to_thread(self.plugin.store.task_detail, task_id)
             return _ok(task=detail)
         except (ValueError, FileNotFoundError, NotADirectoryError, RecursionError):
             return _err("任务详情不存在", 404, code="task_not_found")

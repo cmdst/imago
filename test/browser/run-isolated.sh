@@ -21,11 +21,11 @@ done
 
 scratch=$(mktemp -d /tmp/imago-browser.XXXXXXXX)
 printf 'Browser sandbox: %s\n' "$scratch"
-mkdir "$scratch"/{checkout,home,tmp}
+mkdir "$scratch"/{checkout,home,tmp,cwd}
 # Stage from filesystem contents, not a Git worktree or symlinks back to it.
 git -C "$repo" ls-files -z --cached --others --exclude-standard --deduplicate \
   | rsync -a --no-links --ignore-missing-args --from0 --files-from=- -- "$repo/" "$scratch/checkout/"
-cd "$scratch/checkout"
+cd "$scratch/cwd"
 
 unshare --net --fork --kill-child sh -c '
   set -eu
@@ -35,5 +35,5 @@ unshare --net --fork --kill-child sh -c '
   exec env -i PATH="$binary_path" LANG=C.UTF-8 HOME="$scratch/home" TMPDIR="$scratch/tmp" \
     ASTRBOT_ROOT="$scratch/data" ASTRBOT_PAGE_SDK="$sdk" ASTRBOT_PLUGIN_VIEW_FRAME="$frame" \
     IMAGO_BROWSER_PYTHON="$python" IMAGO_BROWSER_PLAYWRIGHT="$playwright" IMAGO_BROWSER_CHROMIUM="$chrome" \
-    IMAGO_BROWSER_DEBUG="$debug" node test/browser/run.cjs "$@"
+    IMAGO_SCREENSHOTS="$scratch/screenshots" IMAGO_BROWSER_DEBUG="$debug" node "$scratch/checkout/test/browser/run.cjs" "$@"
 ' _ "$PATH" "$scratch" "$sdk" "$frame" "$python" "$playwright" "$chrome" "${IMAGO_BROWSER_DEBUG:-0}" "$@"

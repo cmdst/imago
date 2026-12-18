@@ -156,12 +156,9 @@ class GeminiAdapter(ProviderAdapter):
         candidates = payload.get("candidates", [])
         if not isinstance(candidates, list):
             raise UnsupportedResponse("Gemini candidates 格式无效")
-        finish_reason = ""
         for candidate in candidates:
             if not isinstance(candidate, dict):
                 continue
-            if not finish_reason:
-                finish_reason = str(candidate.get("finishReason") or "")
             content = candidate.get("content", {})
             parts = content.get("parts", []) if isinstance(content, dict) else []
             for part in parts if isinstance(parts, list) else []:
@@ -185,27 +182,8 @@ class GeminiAdapter(ProviderAdapter):
                             url=_file_uri_with_key(str(file_data["fileUri"]), api_key, api_host),
                         ))
         if not results:
-            block_reason = ""
-            feedback = payload.get("promptFeedback")
-            if isinstance(feedback, dict):
-                block_reason = str(feedback.get("blockReason") or "")
-            if block_reason:
-                raise NoOutputError(
-                    "Gemini 因内容安全策略拒绝了本次请求",
-                    code=block_reason.lower(),
-                    block_reason=block_reason,
-                    finish_reason=finish_reason,
-                    status=200,
-                    source="body",
-                )
-            if finish_reason:
-                # 带 finishReason 但无 promptFeedback 的分支同样是上游业务拒绝，
-                # 必须保留已知状态与来源（R2-04）。
-                raise NoOutputError(
-                    "Gemini 响应中没有图片",
-                    finish_reason=finish_reason,
-                    status=200,
-                    source="body",
-                )
-            raise NoOutputError("Gemini 响应中没有图片")
+            fields = self._body_fields(payload)
+            if fields.get("block_reason") and not fields.get("code"):
+                fields["code"] = fields["block_reason"].lower()
+            raise NoOutputError("Gemini 响应中没有图片", status=200, source="body", **fields)
         return results

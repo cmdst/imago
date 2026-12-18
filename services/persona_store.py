@@ -854,6 +854,8 @@ class PersonaStore:
             if task.state.value in generic:
                 code, message = (runtime.get("attempt_failure") if task.state in (TaskState.FAILED, TaskState.NO_OUTPUT)
                                  and not runtime.get("succeeded") else None) or (task.state.value, generic[task.state.value])
+        if runtime.get("review_block") and task.state == TaskState.NO_OUTPUT:
+            code, message = runtime["review_block"]
         playground = task.kind == "playground"
         replay = {
             "mode": runtime.get("playground_mode") if playground else "i2i" if explicit_count else "t2i",
@@ -899,7 +901,15 @@ class PersonaStore:
                                        if row["first"] <= index + 1 <= row["last"]),
                                       "external" if index < explicit_count else "persona")
                         items.append({"sha256": digest, "source": source, "position": index + 1})
+            # Keep prompt-heavy diagnostics out of the 1 MiB list manifest. Publish
+            # them first and reference only a complete, private, task-local file.
+            timeline = runtime.get("timeline")
+            if timeline:
+                directory = self.task_dir(task.id)
+                directory.mkdir(parents=True, exist_ok=True)
+                _atomic_json(directory / "timeline.json", {"task_id": task.id, "timeline": timeline})
             self.update_task_manifest(task.id, **fields, error_code=code, error_message=message,
+                                      has_timeline=bool(timeline),
                                       reference_decision=runtime.get("outbound_decision", {}),
                                       outbound_prompt=runtime.get("outbound_prompt", ""),
                                       reference_count=len(references), reference_thumbnails=items, replay=replay, **assignment)
@@ -909,6 +919,14 @@ class PersonaStore:
         with self._write_lock, _open_dir(self.root) as root_fd, _open_dir(self.task_cache.name, root_fd) as cache_fd:
             with _open_dir(task_id, cache_fd) as task_fd:
                 manifest = self._read_task_manifest(task_fd, task_id)
+                timeline = []
+                if manifest.get("has_timeline") is True:
+                    try:
+                        record = json.loads(_read_regular_at(task_fd, "timeline.json", 16 * 1024 * 1024))
+                        if isinstance(record, dict) and record.get("task_id") == task_id and isinstance(record.get("timeline"), list):
+                            timeline = record["timeline"]
+                    except (OSError, OverflowError, ValueError, RecursionError):
+                        pass  # Losing optional diagnostics must not hide the task.
             items = []
             try:
                 with _open_dir(_THUMB_DIR, cache_fd) as fd:
@@ -929,6 +947,10 @@ class PersonaStore:
                       "prompt": str(manifest.get("final_prompt") or "")[:16000], "partial": True}
         from .reference_selection import public_decision
         return {"task_id": task_id, "error_code": _manifest_label(manifest.get("error_code")),
+                "state": _manifest_label(manifest.get("state")), "stage": _manifest_label(manifest.get("stage")),
+                "timeline": timeline, "live": False, "review_warning": manifest.get("review_warning") is True,
+                "elapsed_seconds": _manifest_int(manifest["elapsed_ms"]) / 1000 if "elapsed_ms" in manifest else None,
+                "fallback_reason": str(manifest.get("fallback_reason") or "")[:256],
                 "reference_decision": public_decision(manifest.get("reference_decision")),
                 "reference_buckets": manifest.get("reference_buckets", []),
                 "reference_relation": str(manifest.get("reference_relation") or "")[:64000],
@@ -973,6 +995,8 @@ class PersonaStore:
                     items.append({
                         "task_id": task_id,
                         "kind": _manifest_label(manifest.get("kind")),
+                        "live": False, "review_warning": manifest.get("review_warning") is True,
+                        "elapsed_seconds": _manifest_int(manifest["elapsed_ms"]) / 1000 if "elapsed_ms" in manifest else None,
                         "state": _manifest_label(manifest.get("state")),
                         "stage": _manifest_label(manifest.get("stage")),
                         "created_at": _manifest_int(manifest.get("created_at")),

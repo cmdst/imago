@@ -57,18 +57,12 @@ class OpenAIChatAdapter(ProviderAdapter):
         if not isinstance(choices, list):
             raise UnsupportedResponse("Chat 上游 choices 格式无效")
         results: list[ImageResult] = []
-        finish_reason = ""
-        refusal = ""
         for choice in choices:
             if not isinstance(choice, dict):
                 continue
-            if not finish_reason:
-                finish_reason = str(choice.get("finish_reason") or "")
             message = choice.get("message", {})
             if not isinstance(message, dict):
                 continue
-            if not refusal and isinstance(message.get("refusal"), str):
-                refusal = message["refusal"].strip()
             images = message.get("images", []) or []
             if not isinstance(images, list):
                 images = []
@@ -94,23 +88,7 @@ class OpenAIChatAdapter(ProviderAdapter):
                 ):
                     results.append(ImageResult(url=value))
         if not results:
-            # HTTP 200 但内容被拒：必须抛出**结构化**信号，拒绝分类器才认（rev3 §4）。
-            if refusal:
-                raise NoOutputError(
-                    "Chat 上游拒绝了本次请求",
-                    code="refusal",
-                    finish_reason=finish_reason,
-                    block_reason=refusal[:200],
-                    status=200,
-                    source="body",
-                )
-            if finish_reason.lower() in {"content_filter", "safety", "blocked", "refusal"}:
-                raise NoOutputError(
-                    "Chat 上游因内容安全策略未返回图片",
-                    code=finish_reason.lower(),
-                    finish_reason=finish_reason,
-                    status=200,
-                    source="body",
-                )
-            raise NoOutputError("Chat 响应中没有图片", finish_reason=finish_reason)
+            # Preserve structured signals, never the model's free-form refusal.
+            raise NoOutputError("Chat 响应中没有图片", status=200, source="body",
+                                **self._body_fields(payload))
         return results

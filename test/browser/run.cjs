@@ -5,6 +5,7 @@ const { homedir } = require('node:os');
 const { dirname, join } = require('node:path');
 const { createInterface } = require('node:readline');
 const { personaRace } = require('./persona-race.cjs');
+const { studioV170 } = require('./studio-v170.cjs');
 
 const use = (name, fallback) => process.env[name] || (existsSync(fallback) ? fallback : undefined);
 const sdk = process.env.ASTRBOT_PAGE_SDK;
@@ -1218,7 +1219,11 @@ const android = width => ({
   userAgent: 'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36',
 });
 
+const v170 = (width, rollback) => studioV170({verify, openTab, has, studioLayout, desktop, android, configObservation, prefix: API_PATH}, width, rollback);
 const cases = {
+  'v170-desktop': v170(1280),
+  'v170-rollback': v170(1280, true),
+  ...Object.fromEntries([360,393].map(width=>[`v170-touch-${width}`, v170(width)])),
   'providers-get': ['normal', {}, providersGet],
   'providers-empty': ['empty', {}, providersEmpty],
   'providers-error': ['error', {}, providersError],

@@ -61,10 +61,15 @@ _TERMINAL_STATES = frozenset({
 class TaskStage(str, Enum):
     QUEUED = "queued"
     PREPARING_REFERENCES = "preparing_references"
+    DECIDING_REFERENCES = "deciding_references"
     BUILDING_PERSONA = "building_persona"
     OPTIMIZING_PROMPT = "optimizing_prompt"
     REQUESTING_PROVIDER = "requesting_provider"
+    RETRYING_TEXT = "retrying_text"
+    REWRITING = "rewriting"
     PROCESSING_RESULT = "processing_result"
+    REVIEWING = "reviewing"
+    REDRAWING = "redrawing"
     DECORATING = "decorating"
     SENDING = "sending"
     FINISHED = "finished"
@@ -377,6 +382,26 @@ class ReferenceDecisionConfig:
     skip_with_external: bool = True
 
 
+IMAGE_REVIEW_THRESHOLDS = {"lenient": 3, "standard": 2, "strict": 1}
+
+
+@dataclass(frozen=True, slots=True)
+class ImageReviewConfig:
+    """审查默认关闭；开启后仅对选中维度判级，安全拦截不可降为警告。"""
+
+    enable: bool = False
+    provider_id: str = ""
+    safety: bool = True
+    safety_level: str = "standard"
+    defects: bool = True
+    defects_level: str = "standard"
+    semantics: bool = True
+    semantics_level: str = "standard"
+    max_redraws: int = 1
+    final_policy: str = "block"
+    timeout_seconds: int = 15
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimeConfig:
     providers: tuple[ProviderConfig, ...]
@@ -424,6 +449,7 @@ class RuntimeConfig:
     max_companions: int = 2
     debug_mode: bool = False
     inject_identity_summary: bool = True
+    image_review: ImageReviewConfig = field(default_factory=ImageReviewConfig)
 
 
 @dataclass(slots=True)

@@ -1232,7 +1232,8 @@ class TestV140Contract:
         assert set(schema) == {
             "log_with_bot_id", "providers", "optimizer_config", "quota_config",
             "task_config", "persona_config", "storage_config", "reference_fallback_config",
-            "reference_compress_config", "reference_decision_config", "baidu_config", "proxy_url", "template_override",
+            "reference_compress_config", "reference_decision_config", "image_review_config",
+            "baidu_config", "proxy_url", "template_override",
         }
         for retired in ("enhance_config", "upscale_config"):
             assert retired not in schema, retired

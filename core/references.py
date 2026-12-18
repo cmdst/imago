@@ -291,15 +291,16 @@ class ReferencePlanner:
 # - HTTP 状态码本身**不是**判定依据：只有 400/413/415/422 才允许走文本正则；
 #   401/403/404/429/5xx/None 在无结构化证据时永不触发；
 # - HTTP 200 的内容拒绝必须由适配器抛结构化 ``NoOutputError``（status=None）；
-# - v1.4.0 起降级口径收窄：只有 ``safety``（且带证据）会触发**该节点内**的
-#   中性文字重述重试；``image_unsupported`` / ``image_invalid`` / ``text_rejected`` /
-#   ``unknown`` 一律不触发，节点按普通失败继续走向下一个节点。
+# - 只把可归因到图片输入的拒绝转文字；整次内容政策拒绝只能做安全净化。
 CAPTION_MAX_IMAGES = 4
 REJECTION_STATUSES = frozenset({400, 413, 415, 422})
 # rev3.1：这些状态永远不触发图片降级（鉴权/限流/不存在/服务端故障）。
 EXCLUDED_STATUSES = frozenset({401, 403, 404, 429})
 # 内部泛型 code 只表示"插件内部错误类型"，不构成上游业务证据（BF-04）。
 _GENERIC_CODES = frozenset({
+    # Proxies often repeat HTTP status or error *type* as the business code.
+    "400", "413", "415", "422", "invalid_request_error", "invalid_argument",
+    "invalid_request", "bad_request", "badrequest", "invalidparameter", "invalid_parameter",
     "provider_error",
     "unsupported_response",
     "no_output",
@@ -319,7 +320,8 @@ _STRUCTURED_SAFETY = frozenset({
     "safety_violation", "moderation", "moderation_blocked", "nsfw", "sensitive",
     "prohibited", "prohibited_content", "blocked", "blocklist", "content_filter",
     "data_inspection_failed", "datainspectionfailed", "image_safety",
-    "spii", "recitation", "unsafe",
+    "spii", "recitation", "unsafe", "refusal", "content_filter_error",
+    "inputdatainspectionfailed", "outputdatainspectionfailed", "image_prohibited_content",
 })
 _STRUCTURED_UNSUPPORTED = frozenset({
     "unsupported_image", "image_not_supported", "images_not_supported",
@@ -333,23 +335,30 @@ _STRUCTURED_TEXT_REJECTED = frozenset({
 _STRUCTURED_INVALID = frozenset({
     "invalid_image", "image_invalid", "image_too_large", "image_size_invalid",
     "invalid_image_size", "bad_image", "image_decode_failed",
-    "image_format_unsupported", "invalid_image_format",
+    "image_format_unsupported", "invalid_image_format", "invalid_image_url", "invalid_image_data",
+    "image_parse_error", "image_too_small", "invalid_base64_image", "image_file_too_large",
+    "invalidimagetype", "invalidimage", "image_input_error", "invalid_reference_image",
+    "invalid_attachment", "image_parse_failed", "image_url_invalid", "image_too_big",
 })
 # finish_reason / block_reason 的字段语义：只有这些取值才是有意义的业务证据。
 _SAFETY_REASONS = frozenset({
     "safety", "image_safety", "prohibited_content", "blocklist", "spii", "content_filter",
+    "refusal", "blocked", "image_prohibited_content", "recitation", "content_policy_violation",
 })
 _TEXT_REASON_VALUES = frozenset({"blocklist", "prompt_blocked", "text_rejected"})
 _TEXT_ONLY = re.compile(
     r"(does\s+not|doesn't|not)\s+support\s+(?:image|vision)|text[- ]only|"
-    r"not\s+a\s+vision|images?\s+(?:are|is)\s+not\s+supported",
+    r"not\s+a\s+(?:vision|vlm)|images?\s+(?:are|is)\s+not\s+supported",
     re.I,
 )
+# Do not pair the 'invalid' of code=invalid_request_error with the 'image'
+# of a separate message=Image generation failed (or the reverse with type=...).
 _UNSUPPORTED = re.compile(
     r"(?:invalid|unsupported|not\s+supported|not\s+allowed|cannot|can't|"
-    r"unable\s+to\s+process|rejected)[^\n]{0,40}images?|"
-    r"images?[^\n]{0,40}(?:invalid|unsupported|not\s+supported|not\s+allowed|"
-    r"too\s+large|exceed)",
+    r"unable\s+to\s+process|rejected)[^\n=]{0,40}images?|"
+    r"images?[^\n=]{0,40}(?:invalid|unsupported|not\s+supported|not\s+allowed|"
+    r"too\s+large|exceed|was rejected|is rejected|failed to decode)|"
+    r"(?:failed to|unable to|cannot) (?:decode|load|process|download) (?:the )?(?:input )?image",
     re.I,
 )
 # 参数级 400（quality/思考/分辨率/尺寸）不是图片被拒，必须排除（BF-04）。
@@ -372,11 +381,14 @@ _IMAGE_SIZE = re.compile(
     r"(?:exceed|limit|invalid|too)",
     re.I,
 )
-_ZH_IMAGE = re.compile(r"(?:图片|图像|参考图)[^\n]{0,20}(?:不支持|无效|过大|超限|无法处理)")
+_ZH_IMAGE = re.compile(
+    r"(?:图片|图像|参考图|附图)[^\n]{0,20}(?:不支持|无效|过大|超限|无法处理|被拒|拒绝|驳回|格式错误|解码失败)|"
+    r"(?:不支持|无法解析|无法处理|拒绝接收)[^\n]{0,12}(?:图片|图像|参考图|附图)"
+)
 _SAFETY_TEXT = re.compile(
     r"content[\s_-]?(?:polic|filter|moderation)|safety|moderation|nsfw|"
     r"prohibited|blocklist|sensitive|violat(?:e|es|ion)|"
-    r"不安全|敏感|违规|内容审核|涉黄|色情",
+    r"不安全|敏感|违规|内容审核|安全策略|安全过滤|涉黄|色情",
     re.I,
 )
 _TEXT_REJECTED = re.compile(
@@ -410,6 +422,11 @@ class RejectionVerdict:
     detail: str = ""
 
 
+def generic_rejection_code(code: str) -> bool:
+    """A generic wrapper must not hide a more specific nested business code."""
+    return not code or code.lower() in _GENERIC_CODES
+
+
 def _business_fields(exc: BaseException) -> tuple[str, str, str, str]:
     """取出**上游业务**字段：code / finish_reason / block_reason / source。
 
@@ -417,7 +434,7 @@ def _business_fields(exc: BaseException) -> tuple[str, str, str, str]:
     只有适配器显式写入实例的 code 才视为上游给出的业务码（BF-04）。
     """
     code = str(exc.__dict__.get("code", "") or "").strip()
-    if code.lower() in _GENERIC_CODES:
+    if generic_rejection_code(code):
         code = ""
     finish = str(getattr(exc, "finish_reason", "") or "").strip()
     block = str(getattr(exc, "block_reason", "") or "").strip()
@@ -427,7 +444,7 @@ def _business_fields(exc: BaseException) -> tuple[str, str, str, str]:
 
 def _field_kind(code: str, finish: str, block: str) -> str:
     """按字段语义给出判定；返回空串表示"有证据但无法归类"。"""
-    code_l = code.lower()
+    code_l = code.lower().replace("-", "_")
     finish_l = finish.lower().replace("-", "_")
     block_l = block.lower().replace("-", "_")
     if code_l in _STRUCTURED_TEXT_REJECTED or block_l in _TEXT_REASON_VALUES:

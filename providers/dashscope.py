@@ -115,9 +115,10 @@ class DashScopeMultimodalAdapter(ProviderAdapter):
                 raise NoOutputError(
                     f"DashScope{detail}",
                     status=200,
-                    code=str(payload.get("code", "")),
+                    **ProviderAdapter._body_fields(payload),
                     source="body",
                 )
         if not results:
-            raise NoOutputError("DashScope 响应中没有可识别的图片")
+            raise NoOutputError("DashScope 响应中没有可识别的图片", status=200, source="body",
+                                **ProviderAdapter._body_fields(payload))
         return results

@@ -57,6 +57,8 @@ from .core.images import caption_media, raster_mime
 from .core.network import fetch_reference, materialize_result
 from .core.enhance import BAIDU_MAX_OUTPUT_BYTES
 from .integrations.playground import MAX_REFERENCE_BYTES
+from .integrations.image_review import review_image
+from .integrations.review_repair import repair_plan, issues
 from .services.reference_selection import prepare_references
 from .core.prompt_snapshot import configured_secrets, redact_snapshot_text
 from .core.persona_lookup import companion_capacity, match_personas, split_photo_target, suggest_personas
@@ -93,7 +95,7 @@ from .core.prompting import (
     vision_user_prompt,
 )
 from .core.security import parse_extra_params, redact, redact_debug, safe_label
-from .integrations.active_send import ProactiveSender, SendOutcome
+from .integrations.active_send import MessageChain, ProactiveSender, SendOutcome
 from .integrations.web_api import PageAPI
 from .core.credential_binding import CredentialBindings
 from .services import persona_store
@@ -131,6 +133,11 @@ class ImagoFusion(Star):
         TaskStage.PROCESSING_RESULT: "正在处理图片结果",
         TaskStage.DECORATING: "正在执行发送前处理",
         TaskStage.SENDING: "正在发起图片发送",
+        TaskStage.DECIDING_REFERENCES: "决策选图",
+        TaskStage.RETRYING_TEXT: "参考图文字降级",
+        TaskStage.REWRITING: "副脑改写",
+        TaskStage.REVIEWING: "成图审查",
+        TaskStage.REDRAWING: "审查退回重画",
         TaskStage.FINISHED: "任务流程已结束",
     }
     _STATE_LABELS = {
@@ -1261,8 +1268,9 @@ class ImagoFusion(Star):
     async def _prepare(self, task: DrawTask):
         cfg = load_config(self.raw_config)
         # v1.3.0：生成阶段会多次覆盖 task.request.prompt（配文/副脑/人格组合），
-        # 这里在任何改写之前保存用户原文；参考图降级只从该值重建 final prompt。
+        # 原文留给首次优化和历史复填。降级与审查使用最终动态场景。
         task.runtime["original_user_prompt"] = task.request.prompt
+        task.runtime["current_scene"] = task.request.prompt.strip()
         dashboard = task.kind == "playground"
         dry_run = dashboard and task.runtime.get("playground_dry_run", False)
         if not dry_run:
@@ -1388,6 +1396,7 @@ class ImagoFusion(Star):
                         type(exc).__name__,
                     )
                     dynamic = base_dynamic
+            task.runtime["current_scene"] = dynamic.strip()
             fallback = cfg.fallback_style_injection and not optimizer_applied
             if identities:
                 task.request.prompt = compose_collage_prompt(
@@ -1400,6 +1409,7 @@ class ImagoFusion(Star):
                     style=resolved_style, fallback_suffix=fallback,
                 )
             task.runtime.setdefault("persona_source", attempt_diagnostics.PERSONA_SOURCE_UNKNOWN)
+            self.scheduler.set_stage(task, TaskStage.DECIDING_REFERENCES)
             await prepare_references(self, task, cfg, members, dry_run=dry_run, mime_for_name=_persona_image_mime)
         elif use_optimizer:
             # 普通绘图经副脑（generate_fusion_image 且「普通绘图也走副脑」开启，见
@@ -1407,6 +1417,7 @@ class ImagoFusion(Star):
             # 降级时保留原始描述。/f画 指令与开关关闭时不进这里，直接出图。
             try:
                 task.request.prompt = await self._optimize_scene(task, cfg, resolved_style)
+                task.runtime["current_scene"] = task.request.prompt.strip()
             except Exception as exc:
                 # 与 Persona 路径同策略：副脑失败不终止任务，降级原因只进日志与
                 # runtime，不算作“部分图片绘制失败”。
@@ -1428,6 +1439,7 @@ class ImagoFusion(Star):
             if suffix:
                 task.request.prompt = f"{task.request.prompt}\n\n{suffix}"
         if not task.persona_id and (cfg.reference_decision.enable or task.runtime.get("manual_scene")):
+            self.scheduler.set_stage(task, TaskStage.DECIDING_REFERENCES)
             await prepare_references(self, task, cfg, (), dry_run=dry_run, mime_for_name=_persona_image_mime)
         # ── v1.4.1 C-COMPRESS：全入口压缩的**唯一**决策点 ─────────────────────
         # 此时显式（含 deferred 已解析）与 Persona 参考图都已就绪，但还没有任何
@@ -1708,6 +1720,48 @@ class ImagoFusion(Star):
             self._debug("%s task=%s 预生成配文 caption=%s", self._log_prefix(task.runtime.get("source_event")), task.id[:8], redact_debug(caption))
         return caption
 
+    @staticmethod
+    def _terminal_text(task: DrawTask) -> str:
+        rt = task.runtime
+        if task.state == TaskState.TIMED_OUT:
+            return "绘制超时，请稍后再试。"
+        if rt.get("review_block"):
+            return rt["review_block"][1]
+        if rt.get("text_attempts"):
+            return "绘制失败：参考图改用文字重试后仍未出图。"
+        if rt.get("reference_rejection", {}).get("convertible"):
+            return "绘制失败：参考图未被接受，请更换图片后再试。"
+        if rt.get("reference_rejection", {}).get("kind") == "safety":
+            return "绘制失败：内容未通过安全检查，请调整画面。"
+        if rt.get("attempt_failure", (None,))[0] == "400":
+            return "绘制失败：请求被拒绝，请调整描述或参考图。"
+        if rt.get("attempt_failure", (None,))[0] in ("provider_timeout", "408", "504"):
+            return "绘制失败：图片节点响应超时，请稍后再试。"
+        return ""
+
+    async def _ensure_group_notice(self, task: DrawTask) -> None:
+        # A failed decorator/runner must not be the last word. Never retry an
+        # accepted send, a shutdown, a dashboard run or a mutable event route.
+        rt = task.runtime
+        identity = rt.get("route_identity")
+        if (task.kind == "playground" or not isinstance(identity, RouteIdentity)
+                or not identity.is_group or not identity.umo or not self.scheduler.accepting
+                or task.state not in (TaskState.FAILED, TaskState.NO_OUTPUT, TaskState.TIMED_OUT)
+                or rt.get("image_delivery_success") or rt.get("notification_delivery_success")
+                or rt.get("notification_rescue")):
+            return
+        rt["notification_rescue"] = True
+        message = self._terminal_text(task) or "绘制失败，请稍后再试。"
+        try:
+            async with asyncio.timeout(5):
+                ok = bool(await self.context.send_message(identity.umo, MessageChain(chain=[Plain(message)])))
+        except Exception:  # noqa: BLE001 - a platform error must not interrupt quota settlement.
+            ok = False
+        rt.update(notification_delivery_attempted=True, notification_delivery_success=ok,
+                  notification_delivery_error="" if ok else "GroupNoticeFailed")
+        if not ok:
+            task.errors.append("notification:GroupNoticeFailed")
+
     async def _group_failure_reply(self, task: DrawTask, cfg) -> str:
         """单次独立圆场，不带原请求、引用图、节点事实或历史。"""
         remaining = cfg.generation_timeout - (time.monotonic() - task.created_at)
@@ -1816,6 +1870,14 @@ class ImagoFusion(Star):
         )
         return caption
 
+    @staticmethod
+    def _review_block(report):
+        if report["status"] == "unavailable":
+            return "review_unavailable", "成图审查暂不可用，这次未发送图片。"
+        if any(item["dimension"] == "safety" for item in issues([report])):
+            return "review_safety", "图片未通过安全审查，已拦截。请调整画面描述。"
+        return "review_quality", "图片未通过成图审查，请调整描述后再试。"
+
     async def _finish_task(self, task: DrawTask, results: list[ImageResult]) -> SendOutcome:
         if task.state == TaskState.CANCELLED or not self.scheduler.accepting:
             return SendOutcome(
@@ -1844,48 +1906,108 @@ class ImagoFusion(Star):
         output_max = min(result_cfg.max_upload_bytes, MAX_REFERENCE_BYTES) if dashboard else result_cfg.max_upload_bytes
         if dashboard and task.runtime.get("playground_baidu"):
             task.runtime[BAIDU_MAX_OUTPUT_BYTES] = output_max
-        for result in results:
+        # Keep the original concurrency slot, quota charge, reference plan and deadline.
+        # Never publish an output or invoke sending hooks until the whole batch settles.
+        policy = result_cfg.image_review
+        review_enabled = policy.enable and (policy.safety or policy.defects or policy.semantics)
+        pending = results
+        for retry in range(policy.max_redraws + 1):
+            rejected = []
+            if pending and review_enabled:
+                _, plan = task.runtime["review_plan"]
+                row = task.runtime["timeline"][-1]
+            for index, result in enumerate(pending, 1):
+                try:
+                    if (dashboard or review_enabled) and (result.local_path or (
+                        result.data is None and not result.url.startswith(("http://", "https://", "data:", "base64://"))
+                    )):
+                        # materialize_result 也供消息入口使用，非 URL 的字符串可能进入其本地路径分支。
+                        raise ValueError("面板不接受节点返回的本地文件路径")
+                    value = await materialize_result(self.session, result, output_dir, max_bytes=output_max, block_private=result_cfg.block_private_networks)
+                    # ── v1.4.1 C-ECHO：回吐闸在"已落盘、尚未花钱"的位置 ──────────────
+                    # 被拦的 provider 原件保留在 outputs/，但不进 chain/output_paths，
+                    # 也**不**再走增强/放大（一次都不调用，契约 §4.5 / §4.8）。
+                    if self._echo_gate(task, value):
+                        continue
+                    # 唯一插入点：把已落盘的成品图增强后**替换** value（失败时原样返回）。
+                    # 增强失败绝不写 task.errors —— 否则下面会给用户发「部分图片绘制失败。」
+                    # 且调度器会把状态降级成 PARTIAL_SUCCESS。
+                    if self.enhancer is not None and (not dashboard or task.runtime["playground_baidu"]):
+                        value = await self.enhancer.apply(task, value, output_dir, enhance_cfg, enhance_state)
+                    # 第 2 级：放大拿的是**上一级产物**（增强成功时是增强图，否则是原图）。
+                    # 顺序不可交换（放大 2× 后再去噪 = 4 倍像素量且会顶爆增强的 5000px 上限）；
+                    # 放大失败/跳过一律返回入参 ⇒ 保留上一级结果，绝不回退原图（v3.5.3）。
+                    if self.upscaler is not None and (not dashboard or task.runtime["playground_baidu"]):
+                        value = await self.upscaler.apply(task, value, output_dir, upscale_cfg, upscale_state)
+                    if review_enabled:
+                        if not isinstance(value, Path) or value.parent != output_dir:
+                            raise ValueError("审查只接收本任务的物化结果")
+                        self.scheduler.set_stage(task, TaskStage.REVIEWING)
+                        report = await review_image(self.context, result_cfg, value, plan.scene,
+                                                    index=index, timeout=self._remaining_seconds(task, result_cfg) - 1)
+                        row["reviews"].append(report)
+                        self.scheduler.set_stage(task, TaskStage.PROCESSING_RESULT)
+                        if report["status"] == "rejected" and retry < policy.max_redraws:
+                            report["action"] = "redraw"
+                            rejected.append(report)
+                            continue
+                        if report["action"] == "block":
+                            task.runtime["review_block"] = self._review_block(report)
+                            break
+                        if report["action"] == "warn":
+                            task.runtime["review_warning"] = True
+                    if dashboard:
+                        if not isinstance(value, Path) or value.parent != output_dir:
+                            raise ValueError("面板成品不在当前任务目录内")
+                        binary = await asyncio.to_thread(self.store.read_staged_task_output, task.id, value.name, max_bytes=output_max)
+                        mime = await asyncio.to_thread(raster_mime, binary)
+                        task.runtime.setdefault("playground_output", (value.name, mime))
+                    else:
+                        chain.append(Image.fromFileSystem(str(value)) if isinstance(value, Path) else Image.fromURL(value))
+                    if isinstance(value, Path): output_paths.append(value)
+                    self._debug("%s task=%s 生成结果已落盘 index=%d bytes=%d", self._log_prefix(task.runtime.get("source_event")), task.id[:8], len(chain), value.stat().st_size if isinstance(value, Path) else 0)
+                except Exception as exc:
+                    task.errors.append(type(exc).__name__)
+                    self._debug(
+                        "%s task=%s 生成结果落盘失败 index=%d type=%s",
+                        self._log_prefix(task.runtime.get("source_event")),
+                        task.id[:8],
+                        len(chain),
+                        type(exc).__name__,
+                    )
+            if not pending or not review_enabled:
+                break
+            if task.runtime.get("review_block"):
+                code, message = task.runtime["review_block"]
+                row.update(status="rejected", error_code=code, error=message)
+                task.errors.append(code)
+                break
+            if not rejected:
+                break
+            row.update(status="rejected", error_code="review_redraw", error="成图审查退回重画。")
+            self.scheduler.set_stage(task, TaskStage.REWRITING)
             try:
-                if dashboard and (result.local_path or (
-                    result.data is None and not result.url.startswith(("http://", "https://", "data:", "base64://"))
-                )):
-                    # materialize_result 也供消息入口使用，非 URL 的字符串可能进入其本地路径分支。
-                    raise ValueError("面板不接受节点返回的本地文件路径")
-                value = await materialize_result(self.session, result, output_dir, max_bytes=output_max, block_private=result_cfg.block_private_networks)
-                # ── v1.4.1 C-ECHO：回吐闸在"已落盘、尚未花钱"的位置 ──────────────
-                # 被拦的 provider 原件保留在 outputs/，但不进 chain/output_paths，
-                # 也**不**再走增强/放大（一次都不调用，契约 §4.5 / §4.8）。
-                if self._echo_gate(task, value):
-                    continue
-                # 唯一插入点：把已落盘的成品图增强后**替换** value（失败时原样返回）。
-                # 增强失败绝不写 task.errors —— 否则下面会给用户发「部分图片绘制失败。」
-                # 且调度器会把状态降级成 PARTIAL_SUCCESS。
-                if self.enhancer is not None and (not dashboard or task.runtime["playground_baidu"]):
-                    value = await self.enhancer.apply(task, value, output_dir, enhance_cfg, enhance_state)
-                # 第 2 级：放大拿的是**上一级产物**（增强成功时是增强图，否则是原图）。
-                # 顺序不可交换（放大 2× 后再去噪 = 4 倍像素量且会顶爆增强的 5000px 上限）；
-                # 放大失败/跳过一律返回入参 ⇒ 保留上一级结果，绝不回退原图（v3.5.3）。
-                if self.upscaler is not None and (not dashboard or task.runtime["playground_baidu"]):
-                    value = await self.upscaler.apply(task, value, output_dir, upscale_cfg, upscale_state)
-                if dashboard:
-                    if not isinstance(value, Path) or value.parent != output_dir:
-                        raise ValueError("面板成品不在当前任务目录内")
-                    binary = await asyncio.to_thread(self.store.read_staged_task_output, task.id, value.name, max_bytes=output_max)
-                    mime = await asyncio.to_thread(raster_mime, binary)
-                    task.runtime.setdefault("playground_output", (value.name, mime))
-                else:
-                    chain.append(Image.fromFileSystem(str(value)) if isinstance(value, Path) else Image.fromURL(value))
-                if isinstance(value, Path): output_paths.append(value)
-                self._debug("%s task=%s 生成结果已落盘 index=%d bytes=%d", self._log_prefix(task.runtime.get("source_event")), task.id[:8], len(chain), value.stat().st_size if isinstance(value, Path) else 0)
-            except Exception as exc:
-                task.errors.append(type(exc).__name__)
-                self._debug(
-                    "%s task=%s 生成结果落盘失败 index=%d type=%s",
-                    self._log_prefix(task.runtime.get("source_event")),
-                    task.id[:8],
-                    len(chain),
-                    type(exc).__name__,
+                revised, feedback = await repair_plan(
+                    self.context, task, result_cfg, plan, rejected, retry + 1,
+                    self._remaining_seconds(task, result_cfg),
                 )
+                pending = await self.scheduler.redraw(task, revised, feedback)
+            except Exception as exc:  # noqa: BLE001 - fail closed for third-party adapter errors.
+                if self._remaining_seconds(task, result_cfg) <= 0:
+                    raise TimeoutError from None
+                task.errors.append(f"review_redraw:{type(exc).__name__}")
+                task.runtime["review_block"] = ("review_redraw_failed", "绘制失败：成图审查退回后重画未成功。")
+                break
+            if len(pending) < len(rejected):
+                task.errors.append(f"missing_redraws:{len(rejected) - len(pending)}")
+            self.scheduler.set_stage(task, TaskStage.PROCESSING_RESULT)
+        # Commit the batch only after all review rounds have settled. A failed
+        # redraw also invalidates earlier siblings and the Studio output cache.
+        if task.runtime.get("review_block"):
+            chain.clear()
+            output_paths.clear()
+            task.runtime.pop("playground_output", None)
+            task.runtime.pop("review_warning", None)
         if output_paths:
             stored_outputs = self.store.record_task_outputs(task.id, output_paths)
             if dashboard and task.runtime["playground_output"][0] not in {item["file"] for item in stored_outputs}:
@@ -1976,7 +2098,10 @@ class ImagoFusion(Star):
             if pregen_task is not None and not pregen_task.done():
                 pregen_task.cancel()
         if not generation_success:
-            if cfg.debug_mode:
+            fixed = self._terminal_text(task)
+            if task.runtime.get("review_block") or (identity.is_group and fixed and not cfg.debug_mode):
+                notice = fixed
+            elif cfg.debug_mode:
                 notice = self._debug_failure_reply(task, echo_all_blocked=echo_all_blocked)
             elif identity.is_group:
                 notice = await self._group_failure_reply(task, cfg)
@@ -2299,6 +2424,7 @@ class ImagoFusion(Star):
         )
 
     async def _finalize_task(self, task: DrawTask) -> None:
+        await self._ensure_group_notice(task)
         # 兜底清理：任务未走到配文等待分支（超时/取消等）时取消仍可能运行的预生成
         # 任务并回收，避免取消状态残留到 session 关闭之后。
         pregen_task = task.runtime.get("caption_pregen_task")
@@ -2393,7 +2519,12 @@ class ImagoFusion(Star):
         refund_attempted = bool(task.runtime.get("quota_refund_attempted", False))
         # v1.4.1：把"压缩/回吐/尝试"三类诊断持久化进 task.json（脱敏、有界；只有
         # 计数、字节数、相对文件名与阶段名，不含图片内容、URL 或凭据）。
-        manifest_extra: dict = {}
+        manifest_extra = {
+            "elapsed_ms": max(0, int((time.monotonic() - task.created_at) * 1000)),
+            "review_warning": bool(task.runtime.get("review_warning")),
+            "fallback_reason": task.runtime.get("fallback_reason", ""),
+            "notification_rescue": bool(task.runtime.get("notification_rescue")),
+        }
         compress_stats = task.runtime.get("reference_compress")
         if isinstance(compress_stats, dict) and compress_stats:
             manifest_extra["reference_compress"] = {

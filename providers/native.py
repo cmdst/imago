@@ -31,6 +31,11 @@ from typing import Any
 from ..core import runtime
 from ..core.errors import NoOutputError, ProviderError
 from ..core.models import GenerationRequest, ImageResult, ProviderConfig
+from ..core.references import (
+    REJECTION_STATUSES,
+    classify_rejection,
+    generic_rejection_code,
+)
 from .base import ProviderAdapter
 
 # Same Markdown image semantics as the original bridge (big-banana
@@ -160,11 +165,16 @@ class NativeAdapter(ProviderAdapter):
             except ProviderError as exc:
                 last_error = exc
                 self._log_attempt_error(provider_id, index + 1, attempts, exc)
-                if "不存在" in str(exc):
-                    # A wrong provider id will not become correct on a retry: stop
-                    # immediately so the scheduler can fall back to the next node.
+                if "不存在" in str(exc) or classify_rejection(exc).kind != "unknown":
+                    # Never spend the batch re-sending a rejected request, or let
+                    # a later transport error conceal the actionable rejection.
                     break
                 continue
+            if not found and self._last_reason:
+                refusal = NoOutputError(source="native", **self._last_reason)
+                if classify_rejection(refusal).kind != "unknown":
+                    last_error = refusal
+                    break
             if text:
                 texts.append(text)
             for item in found:
@@ -295,6 +305,18 @@ class NativeAdapter(ProviderAdapter):
         if source is None:
             return fields
         raw = getattr(source, "raw_completion", None)
+        # 4.30.x exposes SDK objects as well as dictionaries. Read only reason
+        # fields; never serialize a completion (which may contain image data).
+        if raw is not None and not isinstance(raw, dict):
+            choices = getattr(raw, "choices", None) or getattr(raw, "candidates", None)
+            feedback = getattr(raw, "prompt_feedback", None)
+            raw = {
+                "block_reason": getattr(feedback, "block_reason", None),
+                "choices": [choice if isinstance(choice, dict) else {
+                    "finish_reason": getattr(choice, "finish_reason", None),
+                    "message": {"refusal": getattr(getattr(choice, "message", None), "refusal", None)},
+                } for choice in choices] if isinstance(choices, (list, tuple)) else [],
+            }
         candidates: list[Any] = [source]
         if isinstance(raw, dict):
             candidates.append(raw)
@@ -320,6 +342,12 @@ class NativeAdapter(ProviderAdapter):
                     if value not in (None, ""):
                         fields["code"] = str(value)
                         break
+        for payload in (raw, getattr(source, "body", None)):
+            if isinstance(payload, dict):
+                for key, value in ProviderAdapter._body_fields(payload).items():
+                    if value and (not fields[key] or (key == "code" and generic_rejection_code(fields[key]))
+                                  or (key == "finish_reason" and fields[key].lower() in {"stop", "other"})):
+                        fields[key] = value
         return fields
 
     @staticmethod
@@ -359,16 +387,35 @@ class NativeAdapter(ProviderAdapter):
         经类型校验），并让超时/连接异常以 ``source=transport`` 保留排除证据；
         未知状态保持 None，绝不从业务字符串伪造 HTTP 状态。
         """
-        if cls._is_transport_error(exc):
-            return {"source": "transport"}
-        fields = cls._reason_fields(exc)
-        payload: dict[str, Any] = {key: value for key, value in fields.items() if value}
-        status = cls._status_of(exc)
-        if status is not None:
-            payload["status"] = status
-        if payload:
-            payload["source"] = "native"
-        return payload
+        # Only an explicit causal chain is evidence. Ignore incidental __context__,
+        # stop at the outermost trusted status and bound malformed chains.
+        for _ in range(5):
+            if cls._is_transport_error(exc):
+                return {"source": "transport"}
+            status = cls._status_of(exc)
+            fields = cls._reason_fields(exc)
+            payload: dict[str, Any] = {key: value for key, value in fields.items() if value}
+            if status is not None:
+                payload["status"] = status
+                if status in REJECTION_STATUSES:
+                    body = getattr(exc, "body", None)
+                    detail = ProviderAdapter._error_detail(body) or getattr(exc, "message", "")
+                    if not detail and isinstance(body, str):
+                        detail = body
+                    # Classify locally. Only a closed verdict, not SDK text, leaves this method.
+                    verdict = classify_rejection(ProviderError(str(detail or exc)[:512], **payload))
+                    if verdict.kind != "unknown" and not verdict.evidence.startswith(("code:", "finish:", "block:")):
+                        payload["code"] = verdict.kind
+            # Both supported OpenAI sources replace content_filter with this
+            # exact exception before returning an LLMResponse. Do not infer HTTP 400.
+            if not payload and exc.args == ("API 返回的 completion 由于内容安全过滤被拒绝(非 AstrBot)。",):
+                payload["finish_reason"] = "content_filter"
+            if payload:
+                return {**payload, "source": "native"}
+            if exc.__cause__ is None:
+                break
+            exc = exc.__cause__
+        return {}
 
     def _extract(self, response: Any) -> tuple[list[ImageResult], str]:
         """Extract image references from one ``LLMResponse``.
@@ -390,7 +437,10 @@ class NativeAdapter(ProviderAdapter):
             returned when the response carried no image reference at all, so a
             fully failed node can show the model's own reason.
         """
-        self._last_reason = self._reason_fields(response)
+        reason = self._reason_fields(response)
+        # An empty or STOP trailer must not erase a structured stream refusal.
+        if (not self._last_reason or classify_rejection(NoOutputError(**self._last_reason)).kind == "unknown"):
+            self._last_reason = reason
         images: list[ImageResult] = []
         chain = getattr(response, "result_chain", None)
         components = getattr(chain, "chain", None) if chain is not None else None

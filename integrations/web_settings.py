@@ -9,6 +9,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..core.config import STYLE_OPTIONS
+from ..core.models import IMAGE_REVIEW_THRESHOLDS
+from ..core.prompt_snapshot import redact_snapshot_text
 
 MASKED_SECRET = "********"
 BAIDU_EXTENSION_SWITCHES = frozenset({"enable_color_enhance", "enable_contrast_enhance", "enable_dehaze"})
@@ -27,6 +29,11 @@ _GROUPS: dict[str, dict[str, Any]] = {
     },
     "reference_decision_config": {
         "enable": False, "provider_id": "", "mode": "tags", "max_dynamic": 2, "skip_with_external": True,
+    },
+    "image_review_config": {
+        "enable": False, "provider_id": "", "safety": True, "safety_level": "standard",
+        "defects": True, "defects_level": "standard", "semantics": True, "semantics_level": "standard",
+        "max_redraws": 1, "final_policy": "block", "timeout_seconds": 15,
     },
     "task_config": {
         "generation_timeout": 300, "llm_retry": 1, "max_concurrent_tasks": 2, "debug_mode": False,
@@ -56,6 +63,8 @@ _GROUPS: dict[str, dict[str, Any]] = {
 }
 _RANGES = {
     "reference_decision_config.max_dynamic": (1, 8),
+    "image_review_config.max_redraws": (0, 2),
+    "image_review_config.timeout_seconds": (3, 60),
     "task_config.generation_timeout": (30, None),
     "task_config.llm_retry": (1, 5),
     "task_config.max_concurrent_tasks": (1, None),
@@ -179,9 +188,18 @@ def _value(field: str, value: Any, default: Any, *, from_storage: bool = False) 
         if field == "reference_decision_config.mode":
             if value in ("tags", "vision"):
                 return value
-        elif field == "reference_decision_config.provider_id":
-            if len(value) <= 256 and (not value or value.isprintable()) and value.strip() != MASKED_SECRET:
+        elif field in ("reference_decision_config.provider_id", "image_review_config.provider_id"):
+            if (len(value) <= 256 and (not value or value.isprintable()) and value.strip() != MASKED_SECRET
+                    and (field == "reference_decision_config.provider_id"
+                         or redact_snapshot_text(value, (), identifier=True) == value)):
                 return value.strip()
+        elif field in ("image_review_config.safety_level", "image_review_config.defects_level",
+                       "image_review_config.semantics_level"):
+            if value in IMAGE_REVIEW_THRESHOLDS:
+                return value
+        elif field == "image_review_config.final_policy":
+            if value in ("block", "warn"):
+                return value
         elif field == "optimizer_config.optimizer_style":
             option = value.strip()
             if option in STYLE_OPTIONS:

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>IMAGO·FUSION Studio — v1.6.2</title>
+<title>IMAGO·FUSION Studio — v1.7.0</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -14,7 +14,7 @@
       <svg class="brand-mark" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M6 14V6h8m8 0h8v8m0 8v8h-8m-8 0H6v-8"/><path d="M13 12v12m5 0V12h7m-7 6h5"/></svg>
       <div>
         <div class="brand-title">IMAGO·FUSION</div>
-        <div class="brand-sub">Studio <span class="v-tag">v1.6.2</span></div>
+        <div class="brand-sub">Studio <span class="v-tag">v1.7.0</span></div>
       </div>
     </div>
 
@@ -32,7 +32,7 @@
       <button type="button" class="nav-item" data-view="tasks" data-tab="tasks">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
         <span>任务画廊</span>
-        <span class="nav-badge" id="badge-tasks">0</span>
+        <span class="nav-badge" id="badge-tasks">—</span>
       </button>
 
       <div class="nav-group-label" style="margin-top:8px">运行设置</div>
@@ -40,6 +40,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><circle cx="7" cy="6.5" r="1"/><circle cx="7" cy="17.5" r="1"/></svg>
         <span>绘图节点</span>
         <span class="nav-badge" id="badge-providers">0</span>
+      </button>
+      <button type="button" class="nav-item" data-view="review" data-tab="review">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22s8-4 8-12V5l-8-3-8 3v5c0 8 8 12 8 12Z"/><path d="m8 11 3 3 5-6"/></svg>
+        <span>成图审查</span>
       </button>
       <button type="button" class="nav-item" data-view="quotas" data-tab="quotas">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
@@ -456,7 +460,11 @@
         </div>
       </section>
 
-      <!-- VIEW 6: FULL SETTINGS -->
+      <section class="view" id="view-review">
+        <div class="stack" id="review-panel"><p class="card-sub" role="status">正在读取审查设置…</p></div>
+      </section>
+
+      <!-- VIEW 7: FULL SETTINGS -->
       <section class="view" id="view-settings">
         <div class="card" style="margin-bottom:16px;padding:12px 16px">
           <div class="segmented" id="settings-sub-seg" style="width:100%;display:flex">

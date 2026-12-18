@@ -236,6 +236,88 @@
       }
     }
   },
+  "image_review_config": {
+    "description": "成图审查与重绘",
+    "type": "object",
+    "hint": "默认关闭。开启后，每张成图只发送一张缩略图，一次审查所有已开启的维度。审查和重绘可能产生额外费用，均受任务总超时限制。",
+    "items": {
+      "enable": {
+        "description": "启用成图审查",
+        "type": "bool",
+        "default": false,
+        "hint": "关闭或未选择任何审查维度时，不读图、不调用审查模型。"
+      },
+      "provider_id": {
+        "description": "审查 Provider",
+        "type": "string",
+        "default": "",
+        "_special": "select_provider",
+        "hint": "请选择明确支持图片输入的聊天模型。留空时复用参考图决策模型；两者均为空时使用宿主默认决策模型。仅支持文字决策的模型无法审图。"
+      },
+      "safety": {
+        "description": "审查内容安全",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后，安全未通过或无法获得有效审查结果的图片一律不发送，不能警告放行。"
+      },
+      "safety_level": {
+        "description": "安全审查严格度",
+        "type": "string",
+        "default": "standard",
+        "options": ["lenient", "standard", "strict"],
+        "labels": ["宽松（严重）", "标准（明显及以上）", "严格（轻微及以上）"],
+        "hint": "严重度 0–3；宽松、标准、严格分别在达到 3、2、1 时判为未通过。"
+      },
+      "defects": {
+        "description": "审查画面缺陷",
+        "type": "bool",
+        "default": true,
+        "hint": "检查肢体、结构、重复、破损等可见的画面问题。"
+      },
+      "defects_level": {
+        "description": "缺陷审查严格度",
+        "type": "string",
+        "default": "standard",
+        "options": ["lenient", "standard", "strict"],
+        "labels": ["宽松（严重）", "标准（明显及以上）", "严格（轻微及以上）"],
+        "hint": "严重度 0–3；宽松、标准、严格分别在达到 3、2、1 时判为未通过。"
+      },
+      "semantics": {
+        "description": "审查场景一致性",
+        "type": "bool",
+        "default": true,
+        "hint": "只对照本轮最终场景检查主体、数量、动作与场景是否相符。关闭时不向审查模型发送场景文字。"
+      },
+      "semantics_level": {
+        "description": "场景审查严格度",
+        "type": "string",
+        "default": "standard",
+        "options": ["lenient", "standard", "strict"],
+        "labels": ["宽松（严重）", "标准（明显及以上）", "严格（轻微及以上）"],
+        "hint": "严重度 0–3；宽松、标准、严格分别在达到 3、2、1 时判为未通过。"
+      },
+      "max_redraws": {
+        "description": "最多重绘次数",
+        "type": "int",
+        "default": 1,
+        "hint": "0–2 次。0 表示只审查，不重绘。"
+      },
+      "final_policy": {
+        "description": "缺陷或场景审查未通过时的最终处理",
+        "type": "string",
+        "default": "block",
+        "options": ["block", "warn"],
+        "labels": ["拦截", "警告后放行"],
+        "hint": "只适用于画面缺陷和场景一致性；不会覆盖内容安全的拦截决定。"
+      },
+      "timeout_seconds": {
+        "description": "单张审查超时（秒）",
+        "type": "int",
+        "default": 15,
+        "hint": "3–60 秒，包含选择模型、生成缩略图与请求时间，且不超过任务剩余时间。"
+      }
+    }
+  },
   "quota_config": {
     "description": "绘图额度与访问控制",
     "type": "object",

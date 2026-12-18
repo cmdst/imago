@@ -5,7 +5,9 @@ from typing import Any
 
 from .models import (
     DEFAULT_FALLBACK_CAPTION_PROMPT,
+    IMAGE_REVIEW_THRESHOLDS,
     BaiduConfig,
+    ImageReviewConfig,
     ProviderConfig,
     QuotaConfig,
     ReferenceCompressConfig,
@@ -197,6 +199,32 @@ def _group(raw: Mapping[str, Any], key: str) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
+def _image_review(group: Mapping[str, Any]) -> ImageReviewConfig:
+    def level(key: str) -> str:
+        value = group.get(key)
+        return value if isinstance(value, str) and value in IMAGE_REVIEW_THRESHOLDS else "standard"
+
+    def number(key: str, default: int, low: int, high: int) -> int:
+        value = group.get(key)
+        if type(value) not in (int, str):
+            return default
+        return min(high, max(low, _int_or_default(value, default)))
+
+    return ImageReviewConfig(
+        enable=_bool_or_default(group.get("enable"), False),
+        provider_id=str(group.get("provider_id") or "").strip(),
+        safety=_bool_or_default(group.get("safety"), True),
+        safety_level=level("safety_level"),
+        defects=_bool_or_default(group.get("defects"), True),
+        defects_level=level("defects_level"),
+        semantics=_bool_or_default(group.get("semantics"), True),
+        semantics_level=level("semantics_level"),
+        max_redraws=number("max_redraws", 1, 0, 2),
+        final_policy="warn" if group.get("final_policy") == "warn" else "block",
+        timeout_seconds=number("timeout_seconds", 15, 3, 60),
+    )
+
+
 def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
     providers: list[ProviderConfig] = []
     seen: set[str] = set()
@@ -283,6 +311,7 @@ def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
             checkin_quota_min=checkin_min,
             checkin_quota_max=checkin_max,
         ),
+        image_review=_image_review(_group(raw, "image_review_config")),
         reference_decision=ReferenceDecisionConfig(
             enable=_bool_or_default(decision.get("enable"), False),
             provider_id=str(decision.get("provider_id") or "").strip(),

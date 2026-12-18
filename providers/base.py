@@ -13,6 +13,7 @@ from ..core.params import (
     request_params,
     resolve_thinking,
 )
+from ..core.references import generic_rejection_code
 
 
 class ProviderAdapter(ABC):
@@ -127,14 +128,32 @@ class ProviderAdapter(ABC):
         if isinstance(error, dict):
             merged.update(error)
         code = str(merged.get("code", "") or "").strip()
-        if not code:
-            candidate = str(merged.get("type", "") or "").strip()
-            if candidate and candidate.lower() not in ProviderAdapter._GENERIC_BODY_CODES:
-                code = candidate
+        if generic_rejection_code(code):
+            for field in ("error_code", "type"):
+                candidate = str(merged.get(field) or "").strip()
+                if not generic_rejection_code(candidate) and candidate.lower() not in ProviderAdapter._GENERIC_BODY_CODES:
+                    code = candidate
+                    break
+        feedback = merged.get("promptFeedback") or merged.get("prompt_feedback")
+        if isinstance(feedback, dict):
+            merged.update(feedback)
+        # Some SDKs wrap the original choices/candidates one level deeper.
+        output = merged.get("output")
+        rows = (output.get("choices") if isinstance(output, dict) else None) or merged.get("choices") or merged.get("candidates")
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                message = row.get("message")
+                if isinstance(message, dict) and message.get("refusal"):
+                    merged["block_reason"] = "refusal"
+                reason = row.get("finish_reason") or row.get("finishReason")
+                if reason and str(reason).lower() not in ("stop", "length", "other"):
+                    merged["finish_reason"] = reason
         return {
             "code": code,
-            "finish_reason": str(merged.get("finish_reason", "") or "").strip(),
-            "block_reason": str(merged.get("block_reason", "") or "").strip(),
+            "finish_reason": str(merged.get("finish_reason") or merged.get("finishReason") or "").strip(),
+            "block_reason": str(merged.get("block_reason") or merged.get("blockReason") or "").strip(),
         }
 
     @staticmethod
@@ -204,6 +223,7 @@ class ProviderAdapter(ABC):
             ("code", "code"),
             ("message", "message"),
             ("msg", "message"),
+            ("detail", "message"),
             ("type", "type"),
             ("err", "message"),
         ):
@@ -245,8 +265,15 @@ class ProviderAdapter(ABC):
                 source="body" if any(fields.values()) else "",
             )
         try:
-            return await response.json(content_type=None)
+            payload = await response.json(content_type=None)
         except TimeoutError:
             raise
         except Exception as exc:
             raise UnsupportedResponse("上游返回的不是有效 JSON") from exc
+        if isinstance(payload, dict) and payload.get("error") and not any(
+            payload.get(name) for name in ("data", "output", "choices", "candidates", "images")
+        ):
+            # HTTP 200 error envelopes are completed requests, not transport errors.
+            raise NoOutputError("上游返回业务拒绝", status=200, source="body",
+                                **ProviderAdapter._body_fields(payload))
+        return payload

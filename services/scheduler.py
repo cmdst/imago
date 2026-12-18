@@ -16,7 +16,7 @@ except ImportError:  # 允许在不含 AstrBot 运行依赖的源码环境运行
     class _AiohttpClientError(Exception):
         pass
 
-from ..core import credential_binding, diagnostics
+from ..core import credential_binding, diagnostics, task_progress
 from ..core.config import available_providers, matches_template
 from ..core.errors import ConfigurationError, NoOutputError, ProviderError, ProviderTimeout, credential_failure_text, failure_notice, is_permanent_failure
 from ..core.models import (
@@ -167,6 +167,8 @@ class ReferencePlan:
     decision: dict | None = None
     buckets: tuple[prompting.ReferenceBucket, ...] = ()
     external_uses: tuple[str, ...] = ()
+    scene: str = ""  # final dynamic layer, never reconstructed from user history
+    scene_parts: tuple[str, str] = ("", "")
 
     def assignment(self, secrets) -> dict:
         rows = []
@@ -345,6 +347,7 @@ class TaskScheduler:
         task.id = task.id or uuid.uuid4().hex
         now = time.monotonic()
         task.created_at = task.created_at or now
+        task.runtime["queued_at"] = int(time.time() - max(0, now - task.created_at))
         task.updated_at = now
         task.state = TaskState.QUEUED
         task.stage = TaskStage.QUEUED
@@ -502,7 +505,13 @@ class TaskScheduler:
             references.append(scene)
         groups = persona_groups or (("", len(selected_persona)),)
         buckets = prompting.reference_buckets(len(explicit_references), groups, outfits, bool(scene))
-        prompt = task.request.prompt
+        # After a safety rewrite never re-introduce the discarded text on a
+        # subsequent model. Rebuild only this model's reference assignment.
+        prompt = task.runtime.get("safe_scene") or task.request.prompt
+        dynamic = task.runtime.get("safe_scene") or task.runtime.get("current_scene") or prompt
+        pos = prompt.rfind(dynamic)
+        if pos < 0:
+            dynamic, pos = prompt, 0
         hint = task.runtime.get("scene_hint") if apply_scene else ""
         if hint:
             prompt += "\n\n" + prompting.SCENE_HINT_PREFIX + hint
@@ -537,6 +546,7 @@ class TaskScheduler:
             raw_reference_bytes=raw_reference_bytes,
             relation=relation,
             decision=decision, buckets=buckets, external_uses=uses,
+            scene=dynamic, scene_parts=(prompt[:pos], prompt[pos + len(dynamic):]),
         )
 
     @staticmethod
@@ -630,6 +640,7 @@ class TaskScheduler:
                 await self._send_terminal_notice(task)
         finally:
             task.runtime.pop("_deadline_attempt", None)
+            task.runtime.pop("review_plan", None)
             self.set_stage(task, TaskStage.FINISHED)
             finalize = task.runtime.get("finalize")
             if finalize:
@@ -744,7 +755,8 @@ class TaskScheduler:
             return
         task.runtime["runner_started"] = True
         try:
-            outcome = await self.runner(task, [])
+            async with asyncio.timeout(15):
+                outcome = await self.runner(task, [])
             self._record_outcome(task, outcome, [])
             if not bool(getattr(outcome, "success", outcome)):
                 error = str(getattr(outcome, "error", "") or "")
@@ -774,6 +786,9 @@ class TaskScheduler:
     def _record_task_timeout(self, task: DrawTask, config) -> None:
         """TIMED_OUT 的统一结算：状态 + 非空 errors + 可诊断的余量事实（§5.4）。"""
         task.state = TaskState.TIMED_OUT
+        rows = task.runtime.get("timeline")
+        if rows and rows[-1]["status"] == "cancelled":
+            rows[-1].update(status="timed_out", error_code="task_budget", error="任务总时限已到。")
         task.runtime.setdefault("generation_success", False)
         task.runtime.setdefault("usable_output_count", 0)
         # 总超时压过此前任何节点错误，供任务诊断读取。
@@ -876,6 +891,12 @@ class TaskScheduler:
                             pass
                 task.runtime["diagnostic_secrets"] = secrets
                 task.runtime["outbound_prompt"] = redact_snapshot_text(prompt, secrets)[:64000]
+                if task.runtime.get("timeline"):
+                    task.runtime["timeline"][-1].update(
+                        prompt=task.runtime["outbound_prompt"],
+                        node=redact_snapshot_text(attempt.id, secrets, identifier=True)[:128],
+                        model=redact_snapshot_text(str(model), secrets, identifier=True)[:256],
+                    )
                 task.runtime["outbound_original"] = redact_snapshot_text(
                     task.runtime.get("original_user_prompt", ""), secrets,
                 )[:16000]
@@ -902,7 +923,37 @@ class TaskScheduler:
 
         return observe, ensure_observed
 
-    async def _call_attempt(
+    async def _call_attempt(self, task, attempt, adapter, plan, key, config, trace, *,
+                            deadline, budget, budget_kind="node_budget", trigger="", feedback=""):
+        """One row per adapter invocation. A failure before POST has no wire prompt."""
+        row = task_progress.begin(task, attempt, plan, config, trigger, feedback)
+        try:
+            results = await self._dispatch(task, attempt, adapter, plan, key, config, trace,
+                                           deadline=deadline, budget=budget, budget_kind=budget_kind)
+            if not deliverable_image_count(results):
+                raise NoOutputError("适配器未返回可用的图片")
+        except asyncio.CancelledError:
+            task_progress.end(task, row, "cancelled", "cancelled", "已取消")
+            raise
+        except Exception as exc:
+            if isinstance(exc, ProviderError):
+                verdict = classify_rejection(exc, api_type=attempt.api_type, model=attempt.model)
+                code, reason = self._public_attempt_failure(exc, verdict)
+            elif isinstance(exc, TimeoutError):
+                code, reason = "task_budget", "任务总时限已到。"
+            elif isinstance(exc, _AiohttpClientError):
+                code, reason = "network_error", "连接绘图节点失败。"
+            else:
+                code, reason = "provider_error", "节点请求失败。"
+            task.runtime["attempt_failure"] = (code, reason)
+            timed_out = isinstance(exc, (ProviderTimeout, TimeoutError))
+            task_progress.end(task, row, "timed_out" if timed_out else "failed", code, reason)
+            raise
+        task_progress.end(task, row, "succeeded")
+        task.runtime["review_plan"] = (attempt, plan)
+        return results
+
+    async def _dispatch(
         self, task, attempt, adapter, plan: ReferencePlan, key, config, trace, *,
         deadline: float, budget: float, budget_kind: str = "node_budget",
     ):
@@ -965,9 +1016,11 @@ class TaskScheduler:
     def _public_attempt_failure(exc, verdict) -> tuple[str, str]:
         # Never serialize the remote body, arbitrary code, headers or exception string.
         status = getattr(exc, "status", None)
-        if verdict.kind == "safety":
-            return (str(status) if type(status) is int else "content_policy", "上游内容安全策略拒绝了本次请求。")
         code = str(status) if type(status) is int and 400 <= status <= 599 else ""
+        if verdict.kind == "safety":
+            return (code or "content_policy", "上游内容安全策略拒绝了本次请求。")
+        if not code and verdict.convertible:
+            return verdict.kind, "上游拒绝了参考图。"
         if not code:
             code = ("provider_timeout" if isinstance(exc, ProviderTimeout) else
                     "no_output" if isinstance(exc, NoOutputError) else
@@ -980,15 +1033,28 @@ class TaskScheduler:
         return code, summary
 
     async def _attempt_with_softening(self, task, attempt, adapter, plan, key, config, trace, *,
-                                      deadline, budget, budget_kind="node_budget"):
+                                      deadline, budget, budget_kind="node_budget", trigger="", feedback=""):
+        start = time.monotonic()
         try:
             return await self._call_attempt(task, attempt, adapter, plan, key, config, trace,
-                                            deadline=deadline, budget=budget, budget_kind=budget_kind)
+                                            deadline=deadline, budget=budget, budget_kind=budget_kind,
+                                            trigger=trigger, feedback=feedback)
         except ProviderError as exc:
             verdict = classify_rejection(exc, api_type=attempt.api_type, model=attempt.model)
             code, reason = self._public_attempt_failure(exc, verdict)
             task.runtime["attempt_failure"] = (code, reason)
             status = getattr(exc, "status", None)
+            # A same-image rewrite used to replace an actionable attachment rejection
+            # with its *second* exception (e.g. 503), preventing text conversion.
+            fb = config.reference_fallback
+            if plan.total and self._conversion_verdict(verdict):
+                if fb.enable and fb.max_retries_per_node > 0:
+                    raise
+                task_progress.explain_fallback(task, "未启用参考图文字降级或次数为零")
+            elif verdict.kind == "safety":
+                task_progress.explain_fallback(task, "内容安全拒绝，仅允许移除风险内容后重写")
+            elif plan.total and status == 400:
+                task_progress.explain_fallback(task, "未能归因到参考图，不转文字")
             # A transport/timeout/429/5xx must never enter the optimizer, even if its
             # response contains policy-looking strings. Keep the task-wide budget and cap.
             if (self.safety_rewriter is None or not config.optimizer_enabled
@@ -999,9 +1065,16 @@ class TaskScheduler:
                     or status in (408, 429) or (type(status) is int and status >= 500)
                     or (status != 400 and verdict.kind != "safety")):
                 raise
-            remaining = deadline - time.monotonic()
+            rewrite_deadline = deadline
+            if trigger == "text_fallback":
+                if task.runtime["text_slots_left"] < 1:
+                    task_progress.explain_fallback(task, "本节点文字重试次数已用完")
+                    raise
+                rewrite_deadline = min(deadline, start + budget)
+            remaining = rewrite_deadline - time.monotonic()
             if remaining <= 0 or task.state == TaskState.CANCELLED:
                 raise
+            self.set_stage(task, TaskStage.REWRITING)
             task.runtime["safety_rewrite_attempted"] = True
             number = task.runtime.get("reference_plan_seq", 1)
             clean = task.runtime.get("outbound_prompt") or redact_snapshot_text(plan.request.prompt, configured_secrets(config))
@@ -1015,21 +1088,34 @@ class TaskScheduler:
             except Exception:
                 revised = ""
             if not isinstance(revised, str) or not revised.strip() or revised.strip() == clean.strip():
+                task_progress.explain_fallback(task, "副脑未返回可用的新场景，未重发")
                 raise
+            if trigger == "text_fallback":
+                if rewrite_deadline - time.monotonic() <= _TEXT_GUARD_SECONDS:
+                    task_progress.explain_fallback(task, "budget")
+                    raise
+                info = self._fallback_info(task)
+                info["text_attempts"] += 1
+                info["extra_attempts"] = task.runtime["text_attempts"] = info["text_attempts"]
+                task.runtime["text_slots_left"] -= 1
             if time.monotonic() >= deadline:
                 raise TimeoutError() from None
             prompt = revised.strip()[:16000]
+            task.runtime["safe_scene"] = prompt
+            self.set_stage(task, TaskStage.RETRYING_TEXT if trigger == "text_fallback" else TaskStage.REQUESTING_PROVIDER)
             if plan.relation:
                 prompt += "\n\n" + plan.relation
-            retry = replace(plan, request=replace(plan.request, prompt=prompt))
+            retry = replace(plan, request=replace(plan.request, prompt=prompt), scene=revised.strip()[:16000],
+                            scene_parts=("", "\n\n" + plan.relation if plan.relation else ""))
             self._record_reference_plan(task, retry, node=attempt.id, model=attempt.model, kind="safety_rewrite")
             retry_trace = diagnostics.AttemptTrace().begin()
             token = diagnostics.push(retry_trace)
             try:
                 return await self._call_attempt(task, attempt, ADAPTERS[attempt.api_type](attempt), retry, key,
                                                 config, retry_trace, deadline=deadline,
-                                                budget=min(budget, max(0, deadline - time.monotonic())),
-                                                budget_kind=budget_kind)
+                                                budget=min(budget, max(0, rewrite_deadline - time.monotonic())),
+                                                budget_kind=budget_kind, trigger="safety_rewrite",
+                                                feedback=f"{reason} 副脑已改写场景。")
             except ProviderError as retry_error:
                 retry_verdict = classify_rejection(retry_error, api_type=attempt.api_type, model=attempt.model)
                 task.runtime["attempt_failure"] = self._public_attempt_failure(retry_error, retry_verdict)
@@ -1193,6 +1279,7 @@ class TaskScheduler:
         """
         info = self._fallback_info(task)
         info["reason"] = reason
+        task_progress.explain_fallback(task, reason)
         info["nodes"].append(
             {
                 "node": provider_id,
@@ -1353,10 +1440,11 @@ class TaskScheduler:
         if task.state == TaskState.CANCELLED:
             # 取消必须停止整个任务：异常向外传播，由 ``_execute`` 落 CANCELLED。
             raise asyncio.CancelledError()
-        base_prompt = str(task.runtime.get("original_user_prompt") or "")
-        # 来源证明：``original_user_prompt`` 只由 ``main._prepare`` 在任何改写之前写入
-        # （前置识图/副脑/人格组合都排在它后面），因此非空即可证明它是**用户原文**。
-        # 空则无法在"不带旧 caption / 不带关系声明"的前提下重建请求——先判定再花钱。
+        self.set_stage(task, TaskStage.RETRYING_TEXT)
+        # Use the isolated dynamic layer, never a composed persona prompt. Old
+        # direct callers that predate _prepare only have original_user_prompt.
+        base_prompt = str(task.runtime.get("safe_scene") or task.runtime.get("current_scene")
+                          or task.runtime.get("original_user_prompt") or "")
         if not base_prompt.strip():
             self._fallback_skip(task, provider_id, model, "prompt_unrebuildable", kind=kind)
             return _TextStageOutcome()
@@ -1497,7 +1585,9 @@ class TaskScheduler:
         last_error: BaseException | None = None
         # 只有"额度撞满"才是 exhausted；不可重试的文字失败是 text_failed（§4.2 X4）。
         stop_reason = "exhausted"
-        for number in range(1, per_node + 1):
+        task.runtime["text_slots_left"] = per_node
+        while task.runtime["text_slots_left"]:
+            number = per_node - task.runtime["text_slots_left"] + 1
             if task.state == TaskState.CANCELLED:
                 raise asyncio.CancelledError()
             remaining = clock - time.monotonic()
@@ -1516,7 +1606,8 @@ class TaskScheduler:
                 self._fallback_skip(task, provider_id, model, "budget", kind=kind)
                 return _TextStageOutcome()
             # 额度在**发起前**占用：该次调用即使失败/超时也不再赠送（X3）。
-            text_attempts += 1
+            text_attempts = number
+            task.runtime["text_slots_left"] -= 1
             info["text_attempts"] = int(info.get("text_attempts", 0) or 0) + 1
             info["extra_attempts"] = int(info["text_attempts"])
             # 顶层同口径计数：manifest 的 attempts.text_attempts 直接读这个键。
@@ -1526,6 +1617,7 @@ class TaskScheduler:
             # 的 ``current_persona_reference_count``（历史 DEBUG 会把人格图报成实发）。
             text_plan = ReferencePlan(
                 request=text_request,
+                scene=base_prompt.strip(), scene_parts=("", text_prompt[len(base_prompt.strip()):]),
                 explicit_count=0,
                 persona_count=0,
                 persona_pool=int(task.runtime.get("persona_reference_pool", 0) or 0),
@@ -1560,25 +1652,16 @@ class TaskScheduler:
                 )
                 # 纯文字腿同样只在真正进入 generate 前记账；该腿 references 恒为空，
                 # 实发计数严格 0/0，不沿用带图腿的旧值。
-                text_plan_record = self._record_reference_plan(
+                self._record_reference_plan(
                     task, text_plan, node=attempt.id, model=model,
                     kind="text_fallback", route=route,
                 )
                 results = await self._attempt_with_softening(
                     task, attempt, adapter, text_plan, key, config, text_trace,
                     deadline=deadline, budget=min(float(attempt.timeout), remaining),
-                    budget_kind="text_stage_budget",
+                    budget_kind="text_stage_budget", trigger="text_fallback",
+                    feedback="不再附图，改用" + "、".join(k for k, v in (("识图说明", caption), ("角色摘要", identity)) if v),
                 )
-                if not results:
-                    # 文字腿同样可能"调用成功但没有图"（适配器返回 ``[]``）：按无输出
-                    # 结束本阶段，交给下一个节点带原图重试。若把 ``[]`` 当成果返回，
-                    # 上层会以为"文字降级拿到了图"，从而吃掉既有回退。
-                    raise NoOutputError("适配器未返回任何图片")
-                if not deliverable_image_count(results):
-                    # 非空容器不等于有图：``[ImageResult(data=b"")]`` 在物化阶段必然
-                    # 被拒；若在这里按成功返回，既会写下伪赢家，也会吃掉"文字阶段失败
-                    # → 下一个节点带图重试"的既有策略。
-                    raise NoOutputError("适配器未返回可用的图片")
                 self.debug(
                     task,
                     "task=%s 绘图模型成功 node=%s model=%s results=%d references=%d persona_refs=%d explicit=%d forms=%s bytes=%d",
@@ -1603,13 +1686,13 @@ class TaskScheduler:
                 # 和普通成功区分开（同源同一份记录）。
                 self._record_success(
                     task, attempt, model, mode="text_fallback", route=route,
-                    plan_seq=text_plan_record.get("seq"),
+                    plan_seq=task.runtime["reference_plan_seq"],
                 )
                 self._fallback_node(
                     task, provider_id, model,
                     outcome="succeeded", reason="succeeded",
                     vision_calls=int(info.get("vision_calls", 0) or 0),
-                    text_attempts=text_attempts, caption_chars=caption_chars, kind=kind,
+                    text_attempts=per_node - task.runtime["text_slots_left"], caption_chars=caption_chars, kind=kind,
                 )
                 return _TextStageOutcome(results=results)
             except ProviderError as exc:
@@ -1633,10 +1716,14 @@ class TaskScheduler:
                     type(exc).__name__,
                 )
                 self.logger(attempt, exc, task)
+                text_attempts = per_node - task.runtime["text_slots_left"]
+                if text_attempts > number:
+                    # A 5xx after successful sanitization must retry the *new* text.
+                    base_prompt = text_prompt = task.runtime["safe_scene"]
                 if self._text_failure_retryable(exc):
                     # 只有"没走完"的故障继续花额度；不改 prompt、不重新识图、不回本
                     # 节点其它模型。
-                    if number < per_node:
+                    if text_attempts < per_node:
                         continue
                     # 可重试故障把整份额度用完：这是"额度耗尽"，不是"文字被拒"。
                     stop_reason = "exhausted"
@@ -1881,28 +1968,13 @@ class TaskScheduler:
                     )
                     # 真实调用边界：只有走到这里（适配器已构造、密钥已选好）才把这条腿
                     # 记进逐腿清单，构造/门禁失败不会留下"已实发"的假记录。
-                    plan_record = self._record_reference_plan(
+                    self._record_reference_plan(
                         task, plan, node=attempt.id, model=model, route=route
                     )
                     results = await self._attempt_with_softening(
                         task, attempt, adapter, plan, key, config, trace,
                         deadline=deadline, budget=attempt.timeout,
                     )
-                    if not results:
-                        # 适配器返回 ``[]`` 而不抛错：请求确实完成了，但没有任何图。
-                        # 这是**无输出**，必须与适配器自己抛 ``NoOutputError`` 完全
-                        # 同口径结算（不是成功、不写 ``succeeded``、也不吃掉既有
-                        # 的"本节点下一个模型 / 下一个节点"回退策略）。
-                        raise NoOutputError("适配器未返回任何图片")
-                    if not deliverable_image_count(results):
-                        # R1-10：与文字腿共用同一条载荷形状判据。``[ImageResult(data=b"")]``
-                        # 这类"非空容器 + 空载荷"以前只按 ``len(results)`` 就被当成成功，
-                        # 结果是：``succeeded`` 记了赢家、``provider_output_count=1``，
-                        # 随后物化拒绝、终态 no_output，清单/INFO 却仍显示正常成功者。
-                        # 现在按"有没有声称带图的条目"判：没有就走既有 no_output 回退
-                        # （同节点下一个模型 → 下一个节点），不记赢家；判据不预取 URL、
-                        # 不读本地路径，合法图引用之后的物化/回吐/投递失败照样分列。
-                        raise NoOutputError("适配器未返回可用的图片")
                     self.debug(
                         task,
                         "task=%s 绘图模型成功 node=%s model=%s results=%d references=%d persona_refs=%d explicit=%d forms=%s bytes=%d",
@@ -1929,7 +2001,7 @@ class TaskScheduler:
                     # 直接回答"这次是谁、以什么模式出的图"（普通 / 文字降级）。
                     self._record_success(
                         task, attempt, model, mode="normal", route=route,
-                        plan_seq=plan_record.get("seq"),
+                        plan_seq=task.runtime["reference_plan_seq"],
                     )
                     return results
                 except ProviderError as exc:
@@ -2070,6 +2142,40 @@ class TaskScheduler:
         task.runtime["failure_node_id"] = no_output_node if no_output_error else last_error_node
         # v1.4.0：这里**不再**有任何节点外救援/末次降级调用——降级只发生在节点内。
         raise no_output_error or last_error or ProviderError("所有节点都失败")
+
+    async def redraw(self, task, plan: ReferencePlan, feedback: str) -> list[ImageResult]:
+        """One paid retry, same node/model and actual attachment set, no nested retry tree."""
+        attempt, _ = task.runtime["review_plan"]
+        config = self.config_getter()
+        deadline = task.created_at + config.generation_timeout
+        if not self.accepting or task.state == TaskState.CANCELLED:
+            raise asyncio.CancelledError
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        # A mid-task endpoint/key change invalidates the old plan, never reuse a
+        # credential on a different origin or switch the image destination.
+        current = next((p for p in available_providers(config) if p.id == attempt.id), None)
+        if (not current or replace(current, model=attempt.model) != attempt
+                or (self.bindings is not None and not self.bindings.check(attempt)[0])
+                or (self.bindings is None and task.kind == "playground")):
+            raise ConfigurationError("重画节点已变更或不可用")
+        self.set_stage(task, TaskStage.REDRAWING)
+        adapter = ADAPTERS[attempt.api_type](attempt)
+        index = self._key_indices.get(attempt.id, 0)
+        key = attempt.api_keys[index % len(attempt.api_keys)] if attempt.api_keys else ""
+        self._key_indices[attempt.id] = index + 1
+        record = self._record_reference_plan(task, plan, node=attempt.id, model=attempt.model, kind="review_redraw")
+        trace = diagnostics.AttemptTrace().begin()
+        token = diagnostics.push(trace)
+        try:
+            results = await self._call_attempt(task, attempt, adapter, plan, key, config, trace,
+                                               deadline=deadline, budget=attempt.timeout,
+                                               trigger="review_redraw", feedback=feedback)
+        finally:
+            diagnostics.pop(token)
+        task.runtime["succeeded_reference_plan_seq"] = record["seq"]
+        task.runtime["provider_output_count"] += len(results)
+        return results[:plan.request.count]
 
     async def invoke(
         self,
