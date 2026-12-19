@@ -420,6 +420,65 @@ class RejectionVerdict:
     convertible: bool = False
     evidence: str = ""
     detail: str = ""
+    parameter: str = ""  # 仅调度层补充的已知参数名；绝不存上游原文。
+
+
+# 只识别改写场景无法修复的选项。不从上游摘要复制自由文本、值或任意键名。
+_REQUEST_OPTIONS = frozenset({
+    "size", "aspect_ratio", "image_size", "resolution", "quality", "model", "n",
+    "complexity", "thinking", "thinking_level", "reasoning_effort", "output_format",
+    "output_compression", "response_format", "background", "input_fidelity", "moderation",
+    "watermark", "prompt_extend", "style",
+})
+# 固定枚举才可以进任务详情；不回显任意 code、message、键值或请求体。
+_PUBLIC_BAD_REQUEST_CODES = frozenset({
+    "invalid_request_error", "invalid_argument", "invalid_parameter", "invalid_value",
+    "unknown_parameter", "unsupported_parameter", "unsupported_value", "missing_required_parameter",
+    "invalid_size", "invalid_image_size", "invalid_image", "unsupported_image", "prompt_too_long",
+    "content_policy_violation", "model_not_found",
+})
+
+
+def bad_request_label(exc: BaseException) -> str:
+    code = str(getattr(exc, "code", "")).strip().lower()
+    return f"HTTP 400 · {code}" if code in _PUBLIC_BAD_REQUEST_CODES else "HTTP 400"
+
+
+_OPTION_NAME = r"\b(?:" + "|".join(sorted(_REQUEST_OPTIONS)) + r")\b"
+_BAD_OPTION = re.compile(
+    r"(?:\b(?:invalid|unsupported|unknown|unrecognized|unexpected|missing)\b"
+    r"(?:\s+(?:request|parameter|argument|field|value|for|of|the|named|supplied|to)){0,5}"
+    r"[\s:=`'\"]{1,8}|(?:不支持|无效|未知)(?:的)?(?:参数)?[\s:：`'\"]*)"
+    rf"(?P<after>{_OPTION_NAME})|"
+    rf"(?P<before>{_OPTION_NAME})[`'\"]?\s*(?:parameter\s+)?(?:is\s+)?"
+    r"(?:invalid|unsupported|not (?:allowed|supported|valid)|must be|should be|无效|不支持|不合法|必须为)",
+    re.I | re.ASCII,
+)
+
+
+def parameter_verdict(exc: BaseException, verdict: RejectionVerdict) -> RejectionVerdict:
+    """细分参数类 400，不改变原附件判定器；安全/提示词拒绝不靠关键词改判。"""
+    if (getattr(exc, "status", None) != 400 or getattr(exc, "source", "") == "transport"
+            or verdict.kind in {"safety", "text_rejected"}):
+        return verdict
+    param = str(getattr(exc, "param", "") or "").strip().lower()
+    if not param and (verdict.kind == "unknown" or verdict.evidence in {"text", "source:body"}):
+        code = str(getattr(exc, "code", "")).strip().lower()
+        prefix, _, field = code.partition("_")
+        if prefix in {"invalid", "unsupported", "unknown", "missing"} and field in _REQUEST_OPTIONS:
+            param = field
+        elif match := _BAD_OPTION.search(verdict.detail):
+            # “Invalid size for image generation” 也会命中旧的 invalid...image 规则。
+            # 不能把 “input image size is invalid” 等附件问题改判为出图选项错误。
+            if verdict.convertible and re.search(
+                r"(?:input|reference|uploaded|source) images?|image (?:size|resolution)|参考图|输入图",
+                verdict.detail, re.I,
+            ):
+                return verdict
+            param = (match["before"] or match["after"]).lower()
+    if param in _REQUEST_OPTIONS:
+        return RejectionVerdict(evidence="param", parameter=param)
+    return verdict
 
 
 def generic_rejection_code(code: str) -> bool:

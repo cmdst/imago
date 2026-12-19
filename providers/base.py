@@ -256,9 +256,14 @@ class ProviderAdapter(ABC):
                 if raw and str(raw).strip():
                     detail = "body=" + redact_debug(str(raw).strip())[:160]
             fields = ProviderAdapter._body_fields(payload)
+            # 只在 HTTP 失败路径读 param；不改变共享的 HTTP 200 / Native 业务字段契约。
+            obj = payload if isinstance(payload, dict) else {}
+            error = obj.get("error")
+            param = (error.get("param") if isinstance(error, dict) else None) or obj.get("param")
             raise ProviderError(
                 f"HTTP {response.status}{' ' + detail if detail else ''}",
                 status=response.status,
+                param=param if isinstance(param, str) and len(param) <= 64 else "",
                 code=fields.get("code", ""),
                 finish_reason=fields.get("finish_reason", ""),
                 block_reason=fields.get("block_reason", ""),

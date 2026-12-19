@@ -8,6 +8,7 @@ from collections.abc import Mapping
 
 from ..core.config import load_config
 from ..core.prompt_snapshot import configured_secrets, native_secrets, redact_snapshot_text
+from ..core.security import unique_object
 from ..services.persona_store import PersonaReferenceError, PersonaStore, reference_patch
 
 _MAX_BYTES = 32 * 1024 * 1024
@@ -70,13 +71,6 @@ async def update_asset(plugin, storage_id: str, filename: str, patch: dict) -> d
     except (OSError, ValueError, OverflowError, RecursionError):
         raise AssetError("无法安全保存参考图标注，请检查素材库", 500, "reference_write_failed") from None
     return {"reference": item}
-
-
-def unique_object(pairs: list[tuple]) -> dict:
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError
-    return obj
 
 
 def _suggestion(reply, secrets: set[str]) -> dict:

@@ -19,7 +19,7 @@ function galleryResponses(prefix) {
     const task = { ...item, timeline: [first], fallback_reason: '首选节点不可用，已改用备用节点。', outbound_prompt: first.prompt };
     if (item.stage === 'reviewing') return task;
     first.status = 'rejected';
-    first.reviews = [{ index: 1, status: 'rejected', reason: '请修正尾巴的位置', action: 'redraw', dimensions: {
+    first.reviews = [{ index: 1, status: 'rejected', reason: '请修正尾巴的位置', action: 'redraw', network_retries:['请求超时','审查服务限流'], dimensions: {
       safety: {severity: 0, threshold: 1, reason: ''}, defects: {severity: 2, threshold: 2, reason: '尾巴重复'},
       semantics: {severity: 0, threshold: 3, reason: ''},
     }}];
@@ -79,7 +79,9 @@ function studioV170({verify, openTab, has, studioLayout, desktop, android, prefi
     const choice = (key, value) => el(`[data-review-choice="${key}"][data-val="${value}"]`);
     const provider = el('#set-review-provider .cselect-trigger');
     const enable = input('bool', 'enable'), timeout = input('num', 'timeout_seconds'), redraws = input('num', 'max_redraws');
+    const retries = input('num', 'network_retries');
     await has(provider, '复用参考图决策模型');
+    verify(await retries.inputValue() === '1', 'v171-network-default');
     verify(!await enable.isChecked() && await timeout.inputValue() === '15' && await redraws.inputValue() === '1', 'v170-defaults');
     for (const key of ['safety','defects','semantics']) {
       verify(await input('bool', key).isChecked() && await choice(key+'_level','standard').getAttribute('aria-pressed') === 'true', 'v170-default-'+key);
@@ -98,12 +100,14 @@ function studioV170({verify, openTab, has, studioLayout, desktop, android, prefi
     await activate(choice('semantics_level','lenient'));
     await activate(choice('final_policy','warn'));
     await redraws.fill('0');
+    await retries.fill('2');
     await activate(enable.locator('..'));
     await waitCount('POST', 'settings/save', rollback ? 500 : 200);
     await enable.and(el('[aria-busy="false"]')).waitFor({state:'attached'});
     verify(await enable.isChecked() === !rollback && JSON.stringify(saves) === JSON.stringify([{settings:{image_review_config:{enable:true}}}]), 'v170-enable-only');
     verify(await timeout.inputValue() === '30' && await redraws.inputValue() === '0' && await choice('final_policy','warn').getAttribute('aria-pressed') === 'true', 'v170-keeps-draft');
     await has(provider, 'fixture-aux');
+    verify(await retries.inputValue() === '2', 'v171-network-draft');
     await el('#save-bar.show').waitFor();
     if (rollback) {
       await configObservation(ui, [], 2, 'v170-rollback');
@@ -118,6 +122,11 @@ function studioV170({verify, openTab, has, studioLayout, desktop, android, prefi
     await waitCount('POST','settings/save',200,2);
     await defects.and(el('[aria-busy="false"]')).waitFor({state:'attached'});
     verify(JSON.stringify(saves[1]) === JSON.stringify({settings:{image_review_config:{defects:false}}}), 'v170-second-switch-isolated');
+    await retries.fill('3');
+    await activate(el('#btn-save-all'));
+    await has(el('#toast-wrap'), '0 到 2');
+    verify(saves.length === 2, 'v171-retry-range-no-write');
+    await retries.fill('2');
     await timeout.fill('61');
     await activate(el('#btn-save-all'));
     await has(el('#toast-wrap'), '3 到 60');
@@ -127,10 +136,11 @@ function studioV170({verify, openTab, has, studioLayout, desktop, android, prefi
     await waitCount('POST','settings/save',200,3);
     await el('#save-bar.show').waitFor({state:'hidden'});
     verify(JSON.stringify(saves[2]) === JSON.stringify({settings:{image_review_config:{provider_id:'fixture-aux',timeout_seconds:30,
-      safety_level:'strict',semantics_level:'lenient',final_policy:'warn',max_redraws:0}}}), 'v170-save-only-drafts');
+      safety_level:'strict',semantics_level:'lenient',final_policy:'warn',max_redraws:0,network_retries:2}}}), 'v170-save-only-drafts');
     await page.reload({waitUntil:'domcontentloaded'});
     await go('review');
     await has(provider,'fixture-aux');
+    verify(await retries.inputValue() === '2', 'v171-network-reload');
     verify(await enable.isChecked() && !await defects.isChecked() && await timeout.inputValue() === '30' && await redraws.inputValue() === '0'
       && await choice('safety_level','strict').getAttribute('aria-pressed') === 'true' && await choice('semantics_level','lenient').getAttribute('aria-pressed') === 'true'
       && await choice('final_policy','warn').getAttribute('aria-pressed') === 'true', 'v170-reload');
@@ -153,6 +163,7 @@ function studioV170({verify, openTab, has, studioLayout, desktop, android, prefi
     runs.phase = 'redrawing';
     await has(el('[data-detail-state]'), '重新绘制');
     await has(el('.task-timeline'), '审查重绘');
+    await has(el('.round-review').first(), '审查网络重试 2 次：请求超时、审查服务限流');
     await has(el('.round-review').first(), '严重度 2 · 阈值 2 · 未通过');
     verify(await el('.task-timeline details[open]').count() === 1 && await card.evaluate(node => node === window.originalCard), 'v170-preserves-card-and-prompt');
     await activate(el('.task-timeline summary').first());

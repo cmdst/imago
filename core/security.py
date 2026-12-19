@@ -7,8 +7,8 @@ from pathlib import Path
 # 解析值的跨度而不是用贪心文本 regex：JSON 可能套层、含空格/转义，URL 则必须
 # 在 &/# 处停下，避免把同一个 URL 中的非凭据查询参数抹掉。
 _CREDENTIAL_KEY = (
-    r"(?:x[_-](?:goog[_-])?)?api[_-]?keys?|(?:access[_-]|auth[_-]|refresh[_-]|id[_-])?token"
-    r"|(?:client[_-])?secret(?:[_-]key)?|(?:proxy[_-])?authorization|password|key"
+    r"(?:x[_-](?:goog[_-])?)?api[_-]?keys?|(?:(?:access|auth|refresh|id)[_-]?)?token"
+    r"|(?:client[_-]?)?secret(?:[_-]?key)?|(?:proxy[_-])?authorization|password|key"
 )
 SENSITIVE = re.compile(
     rf"(?P<quoted>(?P<quote>[\"'])(?:{_CREDENTIAL_KEY})(?P=quote)\s*[:=]\s*)"
@@ -34,6 +34,13 @@ BLOCKED_EXTRA = {
     "image", "images", "image_url", "image_urls", "mask", "references",
     "input_image", "input_images",
 }
+
+
+def unique_object(pairs: list[tuple]) -> dict:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError
+    return obj
 
 
 def _sensitive_value(text: str, start: int, *, query: bool) -> tuple[int, str]:

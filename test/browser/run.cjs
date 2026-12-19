@@ -647,8 +647,11 @@ async function responsive(ui, touch) {
   await changeFocused(row.locator('[data-field="astrbot_provider_id"]'), 'fixture-aux', touch);
   await changeCustomSelect(row, 'api_type', 'openai_image', touch);
   await row.locator('[data-field="base_url"]').waitFor();
+  const sizeHelp = row.locator('[id$="-default_size-help"]');
+  verify((await sizeHelp.textContent()).includes('换算为预设像素'), 'openai-size-help');
   await changeCustomSelect(row, 'api_type', 'astrbot_native', touch);
   await row.locator('[data-field="astrbot_provider_id"]').waitFor();
+  verify(!(await sizeHelp.textContent()).includes('换算为预设像素'), 'native-size-help');
   await openTab(ui, 'settings', touch);
   await activate(el('[data-sub=reference]'));
   verify(await el('[data-cfg-range="reference_compress_config.max_edge"]').isVisible(), 'compression-sliders');
@@ -1036,6 +1039,62 @@ async function uploadSolid(el, selector, color) {
   }, color);
 }
 
+async function studioV171(ui, width) {
+  const {el, page, waitCount} = ui;
+  const touch = width !== 1280;
+  const activate = locator => touch ? locator.tap() : locator.click();
+  const room = studioLayout(ui, width);
+  await openTab(ui, 'settings', touch);
+  await activate(el('[data-sub=task]'));
+  const limit = setting(ui, 'num', 'persona_config.max_companions');
+  await equalInput(limit, '3', 'v171-default-limit');
+  await limit.fill('6');
+  await activate(el('#btn-save-all'));
+  await has(el('#toast-wrap'), '1 到 5');
+  verify(!(await ui.observations()).changedConfigPaths.length, 'v171-invalid-limit');
+  await limit.fill('5');
+  await activate(el('#btn-save-all'));
+  await waitCount('POST', 'settings/save');
+  await el('#save-bar.show').waitFor({state:'hidden'});
+  const saved = await ui.observations();
+  verify(saved.diskMatchesMemory && saved.changedConfigPaths.join() === 'persona_config/max_companions', 'v171-limit-only');
+  await page.reload({waitUntil:'domcontentloaded'});
+  await openTab(ui, 'playground', touch);
+  await activate(el('[data-mode=persona]'));
+  await activate(el('[data-main-p="persona-a"]'));
+  for (const letter of 'bcdef') await activate(el(`[data-comp-p="persona-${letter}"]`));
+  await has(el('#pg-companion-limit'), '已选 5 / 上限 5 名');
+  await el('#pg-prompt').fill('六人海边合照，persona-b 穿蓝裙撑伞');
+  await room('v171-cast');
+  await activate(el('#pg-dry-run'));
+  await waitCount('POST','playground/preview-prompt');
+  await has(el('#pg-status-pill'), '提示词已预览');
+  const receipt = async selector => {
+    const cast = el(`${selector} [data-collage]`);
+    await has(cast, '副脑已按角色拆解');
+    const rows = await cast.locator('li').allTextContents();
+    verify(rows.length === 6 && rows.every((text, i) => text.includes('参考图 1 张') &&
+      text.includes(i === 1 ? '指定换装' : '保留常服')), 'v171-roles');
+    verify(await el(`${selector} [data-bucket=identity]`).count() === 6, 'v171-all-six-buckets');
+    await cast.scrollIntoViewIfNeeded();
+    await room('v171-receipt');
+  };
+  await receipt('#pg-reference-decision');
+  const prompt = await el('#pg-final-prompt').textContent();
+  verify(prompt.includes('"persona-b": holds the umbrella; outfit: blue dress') &&
+    prompt.split('Ignore default clothing').length === 2, 'v171-only-b-changes');
+  verify((await ui.observations()).generationRequests === 0, 'v171-dry-run');
+  if (process.env.IMAGO_SCREENSHOTS) await page.screenshot({scale:'css', animations:'disabled',
+    path:join(process.env.IMAGO_SCREENSHOTS, `${width}-collage.png`)});
+  await activate(el('#pg-run-btn'));
+  await waitCount('POST','playground/generate');
+  await loadedImage(el('#pg-result-img'), 480);
+  await openTab(ui, 'tasks', touch);
+  await activate(el('[data-task-detail]').first());
+  await receipt('#modal-content');
+  verify(await el('#task-outbound-prompt').textContent() === prompt, 'v171-outbound');
+}
+
 async function studioV162(ui, width, touch, fail = false) {
   const {el, page, waitCount} = ui;
   const activate = locator => touch ? locator.tap() : locator.click();
@@ -1221,6 +1280,8 @@ const android = width => ({
 
 const v170 = (width, rollback) => studioV170({verify, openTab, has, studioLayout, desktop, android, configObservation, prefix: API_PATH}, width, rollback);
 const cases = {
+  'v171-desktop': ['v171', desktop, ui => studioV171(ui, 1280)],
+  ...Object.fromEntries([360,393].map(width=>[`v171-touch-${width}`, ['v171',android(width),ui=>studioV171(ui,width)]])),
   'v170-desktop': v170(1280),
   'v170-rollback': v170(1280, true),
   ...Object.fromEntries([360,393].map(width=>[`v170-touch-${width}`, v170(width)])),

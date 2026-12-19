@@ -300,7 +300,7 @@ class OpenAIImageEditsFieldTests(unittest.TestCase):
         self.assertEqual(image_field[3], "image/png")
 
 class ImageSizePassthroughTests(unittest.TestCase):
-    """size 只透传：留空时不发送该字段，其它写法原样带上（含比例串与 * 写法）。"""
+    """OpenAI Images：空值省略，兼容旧版比例与 * 写法。"""
 
     class _Response:
         status = 200
@@ -347,16 +347,18 @@ class ImageSizePassthroughTests(unittest.TestCase):
         self.assertTrue(json_case["url"].endswith("/images/generations"))
         self.assertNotIn("size", json_case["json"])
 
-    def test_values_pass_through_untouched(self):
-        # x 写法、* 写法、比例串、auto、越界值都原样发送，不做任何换算
-        for value in ("auto", "1024x1024", "1024*1024", "1:1", "3:4", "2048x2048"):
+    def test_images_adapts_ratios_but_preserves_auto_and_explicit_pixels(self):
+        for value, expected in (
+            ("auto", "auto"), ("1024x1024", "1024x1024"), ("1024*1024", "1024x1024"),
+            ("1:1", "1024x1024"), ("3:4", "1024x1536"), ("2048x2048", "2048x2048"),
+        ):
             with self.subTest(value=value):
                 captured = self._capture(request_size=value, default_size="auto")
-                self.assertEqual(dict(captured["form"].fields)["size"], value)
+                self.assertEqual(dict(captured["form"].fields)["size"], expected)
 
     def test_default_size_used_when_request_has_none(self):
         captured = self._capture(request_size="", default_size="3:4")
-        self.assertEqual(dict(captured["form"].fields)["size"], "3:4")
+        self.assertEqual(dict(captured["form"].fields)["size"], "1024x1536")
 
 
 class CustomAdapterSizeTests(unittest.TestCase):

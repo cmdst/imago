@@ -18,7 +18,10 @@ except ImportError:  # 允许在不含 AstrBot 运行依赖的源码环境运行
 
 from ..core import credential_binding, diagnostics, task_progress
 from ..core.config import available_providers, matches_template
-from ..core.errors import ConfigurationError, NoOutputError, ProviderError, ProviderTimeout, credential_failure_text, failure_notice, is_permanent_failure
+from ..core.errors import (
+    ConfigurationError, InvalidImageSize, NoOutputError, ProviderError, ProviderTimeout,
+    credential_failure_text, failure_notice, is_permanent_failure,
+)
 from ..core.models import (
     DEFAULT_FALLBACK_CAPTION_PROMPT,
     DrawTask,
@@ -37,7 +40,7 @@ from ..core.prompting import (
     reference_caption_user_prompt,
 )
 from ..core.prompt_snapshot import configured_secrets, format_snapshot, native_secrets, redact_snapshot_text
-from ..core.references import CAPTION_MAX_IMAGES, classify_rejection
+from ..core.references import CAPTION_MAX_IMAGES, bad_request_label, classify_rejection, parameter_verdict
 from ..core.security import safe_label
 from ..providers import ADAPTERS, NativeAdapter
 from . import persona_store
@@ -170,17 +173,32 @@ class ReferencePlan:
     scene: str = ""  # final dynamic layer, never reconstructed from user history
     scene_parts: tuple[str, str] = ("", "")
 
-    def assignment(self, secrets) -> dict:
+    def assignment(self, secrets, runtime=None) -> dict:
         rows = []
         for kind, name, first, last in self.buckets:
             row = {"kind": kind, "character": redact_snapshot_text(name, secrets)[:256], "first": first, "last": last}
             if kind == "external" and self.external_uses:
                 row["uses"] = [redact_snapshot_text(note, secrets) for note in self.external_uses]
             rows.append(row)
-        return {
+        result = {
             "reference_buckets": rows,
             "reference_relation": redact_snapshot_text(self.relation, secrets),
         }
+        if runtime and runtime.get("companion_members"):
+            changed = runtime.get("collage_outfits")
+            status = "disabled"
+            if runtime.get("optimizer_in_use"):
+                status = "fallback" if runtime.get("optimizer_fallback") else "plain" if changed is None else "structured"
+            sent = dict(self.persona_groups)
+            result["collage"] = {
+                "optimizer": status,
+                "roles": [
+                    {"name": redact_snapshot_text(name, secrets)[:256], "count": sent.get(name, 0),
+                     "outfit_changed": name in changed if changed is not None else None}
+                    for name, _ in runtime.get("persona_reference_groups", ())
+                ],
+            }
+        return result
 
     @property
     def total(self) -> int:
@@ -398,14 +416,6 @@ class TaskScheduler:
         api_type = getattr(provider, "api_type", "")
         if api_type == "gemini_official":
             return ratio  # Gemini's existing size path accepts aspect strings directly.
-        if api_type == "openai_image":
-            width, height = map(int, ratio.split(":"))
-            if width == height:
-                return "1024x1024"
-            if provider.model == "dall-e-3":
-                return "1792x1024" if width > height else "1024x1792"
-            if provider.model != "dall-e-2":
-                return "1536x1024" if width > height else "1024x1536"
         if api_type == "dashscope_multimodal":
             pixels = {
                 "1:1": (1024, 1024), "3:4": (768, 1024), "4:3": (1024, 768),
@@ -414,12 +424,13 @@ class TaskScheduler:
             if pixels:
                 separator = "x" if "x" in provider.default_size.lower() else "*"
                 return f"{pixels[0]}{separator}{pixels[1]}"
+        # OpenAI Images resolves size in its adapter for every entry point.
         # xAI/Custom use request.aspect_ratio directly. Chat/Native have no aspect slot.
         return ""
 
     @staticmethod
     def _plan_attempt_request(task: DrawTask, provider, cfg) -> ReferencePlan:
-        """Reserve anchors first, then external images and candidates. Keep wire roles contiguous."""
+        """Reserve first pins, uploads, remaining identities, then candidates; send in role blocks."""
         # v1.4.1 C-COMPRESS：主流程在 ``_prepare`` 末尾把"发往 provider 的副本"算好并
         # 放进 runtime（``send_references`` / ``send_persona_references``）。这里优先取
         # 副本；缺失时退回原图（例如压缩关闭、单元测试直接调本方法）。**不得**在这里
@@ -440,9 +451,10 @@ class TaskScheduler:
         limit = max(0, int(getattr(provider, "reference_image_limit", 0) or 0))
         collage = "persona_reference_groups" in task.runtime
         selection = task.runtime.get("reference_selection")
-        reserved = selection.anchor_count if selection else 0
+        reserved = len(selection.identity_order) if selection else 0
         if limit:
-            explicit_references = explicit_references[:max(0, limit - reserved)]
+            first = selection.before_uploads if selection else 0
+            explicit_references = explicit_references[:max(0, limit - first)]
         persona_budget = limit - len(explicit_references) if limit else len(persona_references)
         # Reserve capacity in priority order; the actual scene attachment is always last.
         free = max(0, persona_budget - reserved) if limit else None
@@ -517,7 +529,9 @@ class TaskScheduler:
             prompt += "\n\n" + prompting.SCENE_HINT_PREFIX + hint
         # External attachments retain upload order and may be shortened to a prefix per node.
         uses = task.runtime.get("external_uses", ())[:len(explicit_references)]
-        relation = prompting.assignment_suffix(buckets, uses) if cfg.inject_reference_note else ""
+        relation = prompting.assignment_suffix(
+            buckets, uses, collage_outfits=task.runtime.get("collage_outfits"),
+        ) if cfg.inject_reference_note else ""
         if relation and not prompt.endswith("\n\n" + relation):
             prompt = f"{prompt}\n\n{relation}"
         task.runtime["current_explicit_reference_count"] = len(explicit_references)
@@ -901,7 +915,7 @@ class TaskScheduler:
                     task.runtime.get("original_user_prompt", ""), secrets,
                 )[:16000]
                 task.runtime["outbound_references"] = (plan.request.references, plan.explicit_count)
-                task.runtime["outbound_assignment"] = plan.assignment(secrets)
+                task.runtime["outbound_assignment"] = plan.assignment(secrets, task.runtime)
                 task.runtime["outbound_decision"] = public_decision(plan.decision, secrets)
                 if capture:
                     capture(prompt, attempt, model, secrets, plan)
@@ -937,7 +951,7 @@ class TaskScheduler:
             raise
         except Exception as exc:
             if isinstance(exc, ProviderError):
-                verdict = classify_rejection(exc, api_type=attempt.api_type, model=attempt.model)
+                verdict = self._attempt_verdict(exc, attempt)
                 code, reason = self._public_attempt_failure(exc, verdict)
             elif isinstance(exc, TimeoutError):
                 code, reason = "task_budget", "任务总时限已到。"
@@ -1013,10 +1027,28 @@ class TaskScheduler:
             self._record_adapter_subcalls(task, adapter)
 
     @staticmethod
+    def _attempt_verdict(exc, attempt):
+        verdict = classify_rejection(exc, api_type=attempt.api_type, model=attempt.model)
+        return parameter_verdict(exc, verdict)
+
+    @staticmethod
     def _public_attempt_failure(exc, verdict) -> tuple[str, str]:
         # Never serialize the remote body, arbitrary code, headers or exception string.
+        if isinstance(exc, InvalidImageSize):
+            return exc.code, exc.notice
         status = getattr(exc, "status", None)
         code = str(status) if type(status) is int and 400 <= status <= 599 else ""
+        if status == 400:
+            label = bad_request_label(exc)
+            if verdict.parameter:
+                return code, f"上游拒绝了参数 {verdict.parameter}（{label}），请检查取值及模型支持范围。"
+            summary = {
+                "image_invalid": "上游拒绝了参考图参数",
+                "image_unsupported": "该节点不接受附件图片",
+                "safety": "上游内容安全策略拒绝了本次请求",
+                "text_rejected": "上游拒绝了提示词",
+            }.get(verdict.kind, "上游拒绝了请求参数")
+            return code, f"{summary}（{label}）。"
         if verdict.kind == "safety":
             return (code or "content_policy", "上游内容安全策略拒绝了本次请求。")
         if not code and verdict.convertible:
@@ -1025,12 +1057,7 @@ class TaskScheduler:
             code = ("provider_timeout" if isinstance(exc, ProviderTimeout) else
                     "no_output" if isinstance(exc, NoOutputError) else
                     "network_error" if getattr(exc, "source", "") == "transport" else "provider_error")
-        if status == 400:
-            summary = {"image_invalid": "上游拒绝了参考图参数。", "image_unsupported": "该节点不接受附件图片。"}.get(
-                verdict.kind, "上游拒绝了请求参数（HTTP 400）。")
-        else:
-            summary = failure_notice(exc, debug=True)
-        return code, summary
+        return code, failure_notice(exc, debug=True)
 
     async def _attempt_with_softening(self, task, attempt, adapter, plan, key, config, trace, *,
                                       deadline, budget, budget_kind="node_budget", trigger="", feedback=""):
@@ -1040,10 +1067,13 @@ class TaskScheduler:
                                             deadline=deadline, budget=budget, budget_kind=budget_kind,
                                             trigger=trigger, feedback=feedback)
         except ProviderError as exc:
-            verdict = classify_rejection(exc, api_type=attempt.api_type, model=attempt.model)
+            verdict = self._attempt_verdict(exc, attempt)
             code, reason = self._public_attempt_failure(exc, verdict)
             task.runtime["attempt_failure"] = (code, reason)
             status = getattr(exc, "status", None)
+            if verdict.parameter:
+                task_progress.explain_fallback(task, "参数错误，改写提示词无效，未重发")
+                raise
             # A same-image rewrite used to replace an actionable attachment rejection
             # with its *second* exception (e.g. 503), preventing text conversion.
             fb = config.reference_fallback
@@ -1117,7 +1147,7 @@ class TaskScheduler:
                                                 budget_kind=budget_kind, trigger="safety_rewrite",
                                                 feedback=f"{reason} 副脑已改写场景。")
             except ProviderError as retry_error:
-                retry_verdict = classify_rejection(retry_error, api_type=attempt.api_type, model=attempt.model)
+                retry_verdict = self._attempt_verdict(retry_error, attempt)
                 task.runtime["attempt_failure"] = self._public_attempt_failure(retry_error, retry_verdict)
                 raise
             finally:
@@ -1912,7 +1942,7 @@ class TaskScheduler:
                 # load_config（逐图重复解析的教训就在那儿）。
                 plan = self._plan_attempt_request(task, attempt, config)
                 if plan.decision and plan.decision["truncated"] and model_index == 1:
-                    self.warn(task, "核心必传图超过节点上限 %d，已按顺序省略 %d 张。",
+                    self.warn(task, "节点参考图上限 %d，本次分配省略了 %d 张核心必传图。",
                               plan.reference_limit, plan.decision["truncated"])
                 attempt_request = plan.request
                 task.runtime["current_provider_id"] = attempt.id
@@ -2021,7 +2051,7 @@ class TaskScheduler:
                         plan.persona_count, plan.explicit_count, plan.reason,
                         type(exc).__name__,
                     )
-                    verdict = classify_rejection(exc, api_type=attempt.api_type, model=model)
+                    verdict = self._attempt_verdict(exc, attempt)
                     self._record_rejection(
                         task, verdict, attempt, status=getattr(exc, "status", None),
                     )

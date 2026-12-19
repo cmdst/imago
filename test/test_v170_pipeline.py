@@ -285,13 +285,16 @@ def test_review_exhaustion_never_sends_blocked_output(make_plugin, problem, poli
     reviews, repairs = review_setup(plugin, *([problem] * 3), final_policy=policy, max_redraws=redraws)
     calls = backend(plugin)
     task = asyncio.run(run(plugin, persona=False))
-    assert (
-        len(reviews) == len(calls) == (1 if expected == "pass" or isinstance(problem, Exception) else 1 + redraws)
-    )
+    timed_out = isinstance(problem, TimeoutError)
+    assert len(calls) == (1 if expected == "pass" or timed_out else 1 + redraws)
+    assert len(reviews) == (2 if timed_out else len(calls))
     assert not repairs
     detail = plugin.store.task_detail(task.id)
     assert "private error" not in repr(detail)
-    assert detail["timeline"][-1]["reviews"][0]["action"] == expected
+    report = detail["timeline"][-1]["reviews"][0]
+    assert report["action"] == expected
+    if timed_out:
+        assert report["status"] == "unavailable" and report["network_retries"] == ["请求超时"]
     [(umo, chain)] = plugin.context.outbound
     assert umo == UMO
     if expected == "block":
@@ -303,6 +306,22 @@ def test_review_exhaustion_never_sends_blocked_output(make_plugin, problem, poli
         assert any(isinstance(part, Image) for part in chain)
         assert task.state.value == "succeeded"
         assert plugin.store.list_tasks()[0]["review_warning"] == (expected == "warn")
+
+
+def test_network_retries_stay_on_the_review_and_do_not_consume_redraws(make_plugin):
+    plugin, _ = make_plugin()
+    reviews, repairs = review_setup(plugin, ConnectionError("private"), {"defects": 2}, TimeoutError(), {})
+    calls = backend(plugin)
+    task = asyncio.run(run(plugin, persona=False))
+    assert task.state.value == "succeeded" and not repairs
+    assert len(calls) == 2 and len(reviews) == 4
+    assert reviews[0] == reviews[1] and reviews[2] == reviews[3]
+    first, last = plugin.store.task_detail(task.id)["timeline"]
+    assert [first["trigger"], last["trigger"]] == ["initial", "review_redraw"]
+    [rejected], [passed] = first["reviews"], last["reviews"]
+    assert rejected["action"] == "redraw" and rejected["network_retries"] == ["网络连接异常"]
+    assert passed["action"] == "pass" and passed["network_retries"] == ["请求超时"]
+    assert len(plugin.context.outbound) == 1
 
 
 def test_attachment_rejection_uses_optimized_scene_before_review(make_plugin):
@@ -453,7 +472,7 @@ def test_batch_candidates_only_published_after_redraw_settles(make_plugin, dashb
     plugin, _ = make_plugin()
     bind_nodes(plugin)
     final = {"safety": 3} if outcome == "safety" else TimeoutError() if outcome == "unavailable" else {}
-    reviews, _ = review_setup(plugin, {}, {"safety": 3}, final, final_policy="warn")
+    reviews, _ = review_setup(plugin, {}, {"safety": 3}, final, final_policy="warn", network_retries=0)
     payload = _mock_response("openai_chat", _image_bytes("red"))
     payload["choices"].extend(_mock_response("openai_chat", _image_bytes("blue"))["choices"])
     responses = [(200, payload)]

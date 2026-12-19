@@ -400,6 +400,7 @@ class ImageReviewConfig:
     max_redraws: int = 1
     final_policy: str = "block"
     timeout_seconds: int = 15
+    network_retries: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -446,7 +447,7 @@ class RuntimeConfig:
     # 原素材与 ``inputs/`` 逐字节不变；关闭时六条零开销成立（见 compress 模块）。
     reference_compress: ReferenceCompressConfig = field(default_factory=ReferenceCompressConfig)
     reference_decision: ReferenceDecisionConfig = field(default_factory=ReferenceDecisionConfig)
-    max_companions: int = 2
+    max_companions: int = 3
     debug_mode: bool = False
     inject_identity_summary: bool = True
     image_review: ImageReviewConfig = field(default_factory=ImageReviewConfig)

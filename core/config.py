@@ -220,6 +220,7 @@ def _image_review(group: Mapping[str, Any]) -> ImageReviewConfig:
         semantics=_bool_or_default(group.get("semantics"), True),
         semantics_level=level("semantics_level"),
         max_redraws=number("max_redraws", 1, 0, 2),
+        network_retries=number("network_retries", 1, 0, 2),
         final_policy="warn" if group.get("final_policy") == "warn" else "block",
         timeout_seconds=number("timeout_seconds", 15, 3, 60),
     )
@@ -275,7 +276,9 @@ def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
     optimizer = _group(raw, "optimizer_config")
     quota_raw = _group(raw, "quota_config")
     tasks = _group(raw, "task_config")
-    persona = _group(raw, "persona_config")
+    limit = _group(raw, "persona_config").get("max_companions")
+    # Preserve an explicit legacy opt-out, never infer one from malformed data.
+    companions = _int_or_default(limit, 3) if type(limit) in (int, str) else 3
     storage = _group(raw, "storage_config")
     baidu_raw = _group(raw, "baidu_config")
     reference_fallback_raw = _group(raw, "reference_fallback_config")
@@ -300,7 +303,7 @@ def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
     )
     return RuntimeConfig(
         providers=tuple(providers),
-        max_companions=max(0, min(5, _int_or_default(persona.get("max_companions"), 2))),
+        max_companions=0 if companions == 0 else min(5, max(1, companions)),
         quota=QuotaConfig(
             enabled=bool(quota_raw.get("enable_quota", False)),
             blacklist_ids=_ids(quota_raw.get("blacklist_ids", [])),

@@ -12,7 +12,7 @@ const copy = value => JSON.parse(JSON.stringify(value));
 const deferred = () => { let send; const promise = new Promise(resolve => { send = resolve; }); return { promise, send }; };
 const review = {
   enable: false, provider_id: '', safety: true, safety_level: 'standard', defects: true, defects_level: 'standard',
-  semantics: true, semantics_level: 'standard', max_redraws: 1, final_policy: 'block', timeout_seconds: 15,
+  semantics: true, semantics_level: 'standard', max_redraws: 1, network_retries: 1, final_policy: 'block', timeout_seconds: 15,
 };
 const snapshot = patch => ({success: true, chat_providers: [], settings: {
   optimizer_config: {}, task_config: {}, persona_config: {}, storage_config: {}, quota_config: {},
@@ -38,7 +38,7 @@ function boot(...responses) {
   });
   runInContext(source, ctx, {filename});
   const ui = window.__imagoWebui;
-  const internals = runInContext('({editSetting,stopTaskPolling,stageName,timelineHtml,taskElapsed})', ctx);
+  const internals = runInContext('({editSetting,stopTaskPolling,stageName,timelineHtml,taskElapsed,assignmentHtml,playgroundCompanionLimit})', ctx);
   ui.state.view = 'tasks';
   const toggle = (key, checked) => {
     const path = `image_review_config.${key}`;
@@ -62,20 +62,20 @@ test('审查：接受边界与旧版缺组；读过新配置后拒绝回退或�
   delete old.settings.image_review_config;
   ui.applySettings(old);
   assert.equal(ui.state.config.image_review_config, undefined);
-  ui.applySettings(snapshot({max_redraws: 0, timeout_seconds: 3, safety_level: 'strict'}));
-  const maximum = snapshot({max_redraws: 2, timeout_seconds: 60, defects_level: 'lenient', final_policy: 'warn'});
+  ui.applySettings(snapshot({max_redraws: 0, network_retries: 2, timeout_seconds: 3, safety_level: 'strict'}));
+  const maximum = snapshot({max_redraws: 2, network_retries: 0, timeout_seconds: 60, defects_level: 'lenient', final_policy: 'warn'});
   ui.applySettings(maximum);
   assert.throws(() => ui.applySettings(old), /成图审查/);
   for (const [key, value] of Object.entries({enable: 0, provider_id: null, safety: 'false', defects: 1, semantics: [],
     safety_level: 'low', defects_level: 'constructor', semantics_level: 'toString', final_policy: 'pass',
-    max_redraws: 3, timeout_seconds: '15'})) {
+    max_redraws: 3, network_retries: false, timeout_seconds: '15'})) {
     assert.throws(() => ui.applySettings(snapshot({[key]: value})), /审查|重绘/, key);
     assert.deepEqual(copy(ui.state.settingsBaseline), maximum.settings);
   }
 });
 
 test('审查：超界、小数、空字段不发请求；错误或前后不一致的保存回执保留草稿', async () => {
-  for (const [key, values] of Object.entries({max_redraws: [-1, 3, 1.1, null], timeout_seconds: [2, 61, 3.5, null]})) {
+  for (const [key, values] of Object.entries({max_redraws: [-1, 3, 1.1, null], network_retries: [-1, 3, 1.1, null], timeout_seconds: [2, 61, 3.5, null]})) {
     const ui = boot();
     ui.applySettings(snapshot());
     for (const value of values) {
@@ -191,13 +191,35 @@ test('时间线：触发原因、终态、动作、实际阈值与文本转义�
     prompt:'<script>', model:'<image>', feedback:'<tag>', error:'<b>', error_code:'err & 1', elapsed_seconds:1,
   }));
   timeline[3].reviews = [
-    {status:'unavailable',action:'block',reason:'<blocked>'}, {status:'disabled',action:'pass'},
+    {status:'unavailable',action:'block',reason:'<blocked>',network_retries:['请求超时','<retry>']}, {status:'disabled',action:'pass'},
     {status:'rejected',action:'redraw',dimensions:{safety:{severity:1,threshold:1,reason:'<why>'},defects:{severity:2,threshold:3}}},
     {status:'passed',action:'pass'}, {status:'rejected',action:'warn'},
   ];
   const html = timelineHtml({timeline});
   for (const label of ['首次绘制','节点回退','安全改写','转为文生图','审查重绘','失败','超时','已取消','未通过','成功',
-    '不可用','未启用','重绘','放行','拦截','警告后发送','严重度 1 · 阈值 1 · 未通过','严重度 2 · 阈值 3',
+    '不可用','审查网络重试 2 次：请求超时、&lt;retry&gt;','未启用','重绘','放行','拦截','警告后发送','严重度 1 · 阈值 1 · 未通过','严重度 2 · 阈值 3',
     '&lt;script&gt;','&lt;image&gt;','&lt;tag&gt;','&lt;b&gt;','err &amp; 1','&lt;blocked&gt;','&lt;why&gt;']) assert.ok(html.includes(label),label);
   assert.doesNotMatch(html,/严重度 2 · 阈值 3 · 未通过|<script>|<blocked>/);
+});
+
+test('合照：限制取已保存人数与节点上限的交集，旧历史不补造换装', async () => {
+  const ui = boot();
+  const data = snapshot();
+  data.settings.persona_config.max_companions = 3;
+  ui.applySettings(data);
+  ui.state.pg.nodeId = 'demo';
+  ui.state.providerBaselines.set('demo', {reference_image_limit:2});
+  assert.equal(ui.playgroundCompanionLimit(), 1);
+  for (const n of [0, -1, 6, 2.2, null]) {
+    ui.editSetting('persona_config.max_companions', n);
+    assert.equal(await ui.saveSettings(), false);
+  }
+  assert.equal(ui.calls.length, 0);
+  ui.state.providerBaselines.get('demo').reference_image_limit = 0;
+  assert.equal(ui.playgroundCompanionLimit(), 3);
+  assert.equal(ui.assignmentHtml({}), '');
+  const html = ui.assignmentHtml({collage:{optimizer:'fallback',roles:[{name:'<guest>',count:0,outfit_changed:null}]}});
+  assert.match(html,/副脑不可用/);
+  assert.match(html,/&lt;guest&gt;.*未分配参考图/);
+  assert.doesNotMatch(html,/指定换装|保留常服/);
 });

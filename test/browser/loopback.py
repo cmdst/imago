@@ -186,7 +186,7 @@ class FixturePlugin:
         providers = [
             {"id": "fixture-node", "api_type": "astrbot_native", "astrbot_provider_id": "fixture-provider"}
         ] if scenario != "empty" else []
-        if scenario in {"writes", "probe", "probe-rejected", "toggle", "toggle-fail", "v155", "v160", "v161"}:
+        if scenario in {"writes", "probe", "probe-rejected", "toggle", "toggle-fail", "v155", "v160", "v161", "v171"}:
             host = "https://fixture.invalid/v1"
             keys = ["synthetic-fixture-only"]
             providers.append({"id": "fixture-http", "api_type": "openai_image", "base_url": host, "api_keys": keys})
@@ -212,8 +212,8 @@ class FixturePlugin:
                 error_code="fixture_failed", error_message="fixture failure reason",
                 final_prompt="fixture legacy prompt", reference_count=2,
             )
-        if scenario in {"persona-race", "v155", "v160", "v161"}:
-            for persona_id in ("persona-a", "persona-b"):
+        if scenario in {"persona-race", "v155", "v160", "v161", "v171"}:
+            for persona_id in self._fixture_names():
                 directory = self.store.persona_dir(persona_id)
                 directory.mkdir(parents=True)
                 (directory / "shared.png").write_bytes(make_image())
@@ -221,11 +221,27 @@ class FixturePlugin:
             if scenario == "persona-race":
                 (self.store.persona_dir("persona-a") / "a-only.png").write_bytes(make_image())
         config = {"providers": providers}
-        if scenario in {"v160", "v161"}:
+        if scenario in {"v160", "v161", "v171"}:
             setup_decision(self.context)
             providers[1]["reference_image_limit"] = 1
             config["optimizer_config"] = {"vision_provider_id": "fixture-aux"}
             self.store.add_reference("persona-a", make_image((50, 73, 135)), "image/png")
+            if scenario == "v171":
+                config["persona_config"] = {}  # Compare the saved leaf against a missing max_companions.
+                providers[1]["reference_image_limit"] = 6
+                config["optimizer_config"]["optimizer_provider_id"] = "fixture-aux"
+                for name in self._fixture_names():
+                    for row in self.store.list_references(name):
+                        self.store.update_reference(name, row["name"], {"pinned": True})
+
+                def collage(**request):
+                    names = self._fixture_names()
+                    assert not request["image_urls"] and all(name in request["prompt"] for name in names)
+                    cast = [{"name": name, "action": "holds the umbrella" if i == 1 else "",
+                             "outfit": "blue dress" if i == 1 else ""} for i, name in enumerate(names)]
+                    return SimpleNamespace(completion_text=json.dumps({"scene": "By the sea", "characters": cast}))
+
+                self.context.llm_generate.side_effect = collage
             if scenario == "v161":
                 providers[1]["reference_image_limit"] = 4
                 config["reference_decision_config"] = {"enable": True, "provider_id": "fixture-decision"}
@@ -260,7 +276,7 @@ class FixturePlugin:
         )
         self.initial_config = json.loads(self.raw_config.path.read_bytes())
         self.initial_bindings = self._binding_bytes()
-        if scenario in {"v155", "v160", "v161"}:
+        if scenario in {"v155", "v160", "v161", "v171"}:
             self.scheduler = TaskScheduler(lambda: load_config(self.raw_config), self, self.finish, lambda *args: None,
                                            bindings=self.bindings)
 
@@ -272,7 +288,7 @@ class FixturePlugin:
         return ImagoFusion._companion_capacity(self, cfg)
 
     async def _prepare(self, task):
-        if self.scenario in {"v160", "v161"}:
+        if self.scenario in {"v160", "v161", "v171"}:
             from imago_fusion.main import ImagoFusion
             instance = object.__new__(ImagoFusion)
             instance.__dict__.update(self.__dict__)
@@ -333,9 +349,12 @@ class FixturePlugin:
             raise RuntimeError("fixture provider discovery unavailable")
         return [ProviderFixture(), ProviderFixtureSecondary()]
 
+    def _fixture_names(self):
+        return ["persona-" + name for name in ("abcdef" if self.scenario == "v171" else "ab")]
+
     async def list_persona_ids(self):
-        if self.scenario in {"persona-race", "v155", "v160", "v161"}:
-            return ["persona-a", "persona-b"]
+        if self.scenario in {"persona-race", "v155", "v160", "v161", "v171"}:
+            return self._fixture_names()
         return ["fixture-astrbot"] if self.scenario == "media" else []
 
     async def get_persona_prompt(self, persona_id):
@@ -385,7 +404,7 @@ class FixturePlayground:
 
 def create_app(plugin, sdk, dashboard):
     api = PageAPI(plugin, probe_session_factory=plugin.upstream.session, probe_resolver=plugin.upstream.resolve)
-    if plugin.scenario not in {"v155", "v160", "v161"}:
+    if plugin.scenario not in {"v155", "v160", "v161", "v171"}:
         for operation in ("preview_prompt", "generate"):
             setattr(api._playground, operation, getattr(FixturePlayground(plugin), operation))
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)

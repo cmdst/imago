@@ -85,6 +85,7 @@ from .core.prompting import (
     fallback_caption_system,
     merge_camera_request,
     optimizer_system,
+    parse_collage_reply,
     parse_optimizer_reply,
     persona_optimizer_input,
     resolve_style,
@@ -501,7 +502,8 @@ class ImagoFusion(Star):
             request_max_retries=cfg.llm_retry,
         )
         text = getattr(result, "completion_text", None) or getattr(result, "text", None) or (result if isinstance(result, str) else "")
-        text = " ".join(text.split())
+        # JSON keys and cast names can contain repeated whitespace.
+        text = text.strip() if purpose == "collage_optimizer" else " ".join(text.split())
         if log_content:
             self._debug("[ImagoFusion] LLM响应 purpose=%s provider=%s output=%s", purpose, redact_debug(provider_id), redact_debug(text))
         return text
@@ -1255,10 +1257,16 @@ class ImagoFusion(Star):
             system = optimizer_system(cfg.optimizer_prompt, style, persona=bool(task.persona_id), external_count=count)
             prompt = scene_optimizer_input(original) if summary is None else persona_optimizer_input(summary, original)
         reply = await self._chat(
-            task.umo, system, prompt, purpose="persona_scene_optimizer" if task.persona_id else "scene_optimizer",
+            task.umo, system, prompt,
+            purpose="collage_optimizer" if identities else "persona_scene_optimizer" if task.persona_id else "scene_optimizer",
             log_content=task.kind != "playground" and not count,
         )
-        scene, uses = parse_optimizer_reply(reply, count)
+        if identities:
+            scene, uses, outfits = parse_collage_reply(reply, count, [name for name, _ in identities])
+            if outfits is not None:
+                task.runtime["collage_outfits"] = outfits
+        else:
+            scene, uses = parse_optimizer_reply(reply, count)
         if not scene:
             raise ValueError("副脑未返回可用画面描述")
         if uses:
@@ -1355,8 +1363,9 @@ class ImagoFusion(Star):
             members = task.runtime.get("companion_members", ())
             identities = []
             if members:
-                identities.append((task.persona_id, summary))
-                verified = [(task.persona_id, summary)] if cached_fresh or generated else []
+                main_name = task.runtime.get("playground_main") or task.persona_id
+                identities.append((main_name, summary))
+                verified = [(main_name, summary)] if cached_fresh or generated else []
                 for member_id, member_prompt, name in members:
                     member_cache = summary_get(member_id, member_prompt) if cfg.inject_identity_summary else None
                     if member_cache and member_cache.get("source_hash") == self.store.prompt_hash(member_prompt):
@@ -1634,6 +1643,8 @@ class ImagoFusion(Star):
                 runner_persona_id=self._runner_persona_id(config),
             )
             resolved_id, persona = resolution.persona_id, resolution.persona
+            if task.runtime.get("specified_persona"):
+                task.runtime["caption_is_subject"] = resolved_id == task.persona_id
             if persona is None:
                 self._debug(
                     "%s task=%s 配文人设解析为空 resolved_id=%s",
@@ -1679,7 +1690,10 @@ class ImagoFusion(Star):
             has_images,
         )
         media = task.runtime.get("caption_media") if has_images else ""
-        return caption_system_text(persona_prompt, has_images, media) if media else caption_system_text(persona_prompt, has_images)
+        system = caption_system_text(persona_prompt, has_images, media) if media else caption_system_text(persona_prompt, has_images)
+        if task.runtime.get("specified_persona") and not task.runtime.get("caption_is_subject"):
+            system += "\n\n本次指定出镜的是其他角色，画面中不是说话人本人。保持当前会话人设的口吻，不要自称是图中角色或把照片说成自拍。"
+        return system
 
     async def _caption_provider_id(self, task: DrawTask) -> str:
         try:
@@ -3010,8 +3024,8 @@ class ImagoFusion(Star):
         Args:
             prompt(string): 完整、可直接交给图片模型的画面提示词，用户明确要求的风格、媒介、画面文字都照原样写进来。
             count(int): 生成数量，范围 1-4。
-            aspect_ratio(string): 可选宽高比，如 1:1、16:9。
-            size(string): 可选尺寸；用户明确要求时才填，可填像素尺寸（1024x1024）或比例（1:1、3:4、16:9），插件原样透传、不做换算，拿不准就留空（不发送 size 字段，交图片模型自选）。
+            aspect_ratio(string): 用户指定比例时填，如 3:4。与 size 二选一。
+            size(string): 仅填明确的像素尺寸，如 1024x1536；否则留空。OpenAI 图片接口优先用 size。
             extra_params(string): 只能填写用户明确提供的 --key value 参数；用户没有指定时留空。
             style(string): 仅在能明显判断成图由什么材质构成时填写：realistic(真人实拍)、real3d(照片级三维渲染：产品商品/静物/手办潮玩/模型/数字人等)、cg3d(风格化三维渲染：三维动画、游戏 CG)、illustration(手绘插画)、pixel(像素阵列)、logo(LOGO 设计：扁平矢量标志/标识)；无法明显判断时传 auto 或留空，不要猜。学派（日系/美漫/厚涂/水墨）、题材（赛博朋克/国风等）、效果（朦胧/胶片/黑白等）、形态（商品展示/分镜/贴纸，以及聊天记录/报纸/海报这类载体画面）不要塞进本参数，直接写进 prompt。
         """
@@ -3037,11 +3051,12 @@ class ImagoFusion(Star):
     async def generate_fusion_persona_image(self, event: AstrMessageEvent, action: str, count: int = 1, aspect_ratio: str = "", size: str = "", extra_params: str = "", camera: str = "", style: str = "", companions: str = ""):
         """
         当用户当前消息明确提出让当前会话 Persona 自拍、拍照、发一张本人照片、以图片展示动作或场景、合影，或以其他方式本人出镜时，必须调用本工具。
-        不要只用文字扮演拍照、假装已经拍好，或在未成功创建任务时声称稍后会发照片。历史中已经创建过、正在处理的画面绝对不要重复调用本工具：同一条用户消息里重复调用会被忽略，用户另发消息重复提交仍会再次扣费并生成重复图片，工具只负责创建任务，图片会由插件后台完成后另行发送。
+        不要假装已拍好或在任务未创建时承诺发图。不要重复创建历史或在途任务，重复提交可能再次扣费。图片由插件后台另行发送。
 
         适用于自拍、他拍、第三人称场景照、全身照、特写、合影或其他需要当前 Persona 出镜的画面。
         当前会话 Persona 本人不需要出镜的普通绘图应改用 generate_fusion_image。
         用户只是讨论、评价或询问已有照片时不要调用。
+        将上下文中已知的时间、天气、季节与日程状态自然融入画面，以用户本轮要求为准，不臆测。
         不要在 action 中重复 Persona 的稳定外貌；插件按设置添加外观摘要和角色参考图。
         用户当前消息、引用消息及消息正文中可访问的 HTTP/HTTPS 图片也会自动加入本轮参考图；
         插件会等待这些图片完成本地化后再请求图片节点。本轮存在参考图时，action 必须明确
@@ -3052,8 +3067,8 @@ class ImagoFusion(Star):
         Args:
             action(string): 本轮动态画面需求：动作、场景、临时服饰、视角、构图、镜头和光线。
             count(int): 生成数量，范围 1-4。
-            aspect_ratio(string): 可选宽高比，如 1:1、16:9。
-            size(string): 可选尺寸；用户明确要求时才填，可填像素尺寸（1024x1024）或比例（1:1、3:4、16:9），插件原样透传、不做换算，拿不准就留空（不发送 size 字段，交图片模型自选）。
+            aspect_ratio(string): 用户指定比例时填，如 3:4。与 size 二选一。
+            size(string): 仅填明确的像素尺寸，如 1024x1536；否则留空。OpenAI 图片接口优先用 size。
             extra_params(string): 只能填写用户明确提供的 --key value 参数；用户没有指定时留空。
             camera(string): 可选。仅当用户本轮明确要求自拍、特写或指定机位/视角时填写（如“自拍”“怼脸”“俯拍 45 度”）；留空表示用户未指定视角，插件默认采用自然第三方视角（他拍观感）。非空时会以 Camera request 明确标记并入 action。
             style(string): 仅在能明显判断成图由什么材质构成时填写：realistic(真人实拍)、real3d(照片级三维渲染：产品商品/静物/手办潮玩/模型/数字人等)、cg3d(风格化三维渲染：三维动画、游戏 CG)、illustration(手绘插画)、pixel(像素阵列)、logo(LOGO 设计：扁平矢量标志/标识)；无法明显判断时传 auto 或留空，不要猜。学派（日系/美漫/厚涂/水墨）、题材（赛博朋克/国风等）、效果（朦胧/胶片/黑白等）、形态（商品展示/分镜/贴纸，以及聊天记录/报纸/海报这类载体画面）不要塞进本参数，直接写进 prompt。

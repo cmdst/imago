@@ -33,6 +33,7 @@ DEFAULTS = {
     "semantics": True,
     "semantics_level": "standard",
     "max_redraws": 1,
+    "network_retries": 1,
     "final_policy": "block",
     "timeout_seconds": 15,
 }
@@ -75,6 +76,10 @@ def test_configuration_patch_is_atomic_and_preserves_other_keys():
         ("max_redraws", -1),
         ("max_redraws", 3),
         ("max_redraws", False),
+        ("network_retries", -1),
+        ("network_retries", 3),
+        ("network_retries", True),
+        ("network_retries", 1.5),
         ("timeout_seconds", 2),
         ("timeout_seconds", 61),
         ("timeout_seconds", 5.5),
@@ -96,6 +101,7 @@ def test_configuration_patch_is_atomic_and_preserves_other_keys():
             "semantics_level": "strict",
             "final_policy": "warn" if flag else "block",
             "max_redraws": 0 if flag else 2,
+            "network_retries": 2 if flag else 0,
             "timeout_seconds": 3 if flag else 60,
         }
         assert (
@@ -116,9 +122,10 @@ def test_configuration_patch_is_atomic_and_preserves_other_keys():
         "semantics_level": "wrong",
         "final_policy": "invalid",
         "max_redraws": "-2",
+        "network_retries": "9",
         "timeout_seconds": 70,
     }
-    expected = {**DEFAULTS, "defects": False, "max_redraws": 0, "timeout_seconds": 60}
+    expected = {**DEFAULTS, "defects": False, "max_redraws": 0, "network_retries": 2, "timeout_seconds": 60}
     assert settings_snapshot(raw, [])["settings"][GROUP] == asdict(load_config(raw).image_review) == expected
 
 

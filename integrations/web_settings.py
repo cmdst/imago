@@ -33,14 +33,14 @@ _GROUPS: dict[str, dict[str, Any]] = {
     "image_review_config": {
         "enable": False, "provider_id": "", "safety": True, "safety_level": "standard",
         "defects": True, "defects_level": "standard", "semantics": True, "semantics_level": "standard",
-        "max_redraws": 1, "final_policy": "block", "timeout_seconds": 15,
+        "max_redraws": 1, "network_retries": 1, "final_policy": "block", "timeout_seconds": 15,
     },
     "task_config": {
         "generation_timeout": 300, "llm_retry": 1, "max_concurrent_tasks": 2, "debug_mode": False,
         "llm_caption": False, "llm_caption_pregen": False, "at_trigger_user": True,
         "inject_reference_note": True, "inject_identity_summary": True,
     },
-    "persona_config": {"max_companions": 2},
+    "persona_config": {"max_companions": 3},
     "storage_config": {"max_upload_mb": 20, "temp_cache_mb": 512, "block_private_networks": True},
     "reference_compress_config": {
         "enable": True, "max_edge": 1536, "jpeg_quality": 85, "keep_alpha": False,
@@ -64,11 +64,12 @@ _GROUPS: dict[str, dict[str, Any]] = {
 _RANGES = {
     "reference_decision_config.max_dynamic": (1, 8),
     "image_review_config.max_redraws": (0, 2),
+    "image_review_config.network_retries": (0, 2),
     "image_review_config.timeout_seconds": (3, 60),
     "task_config.generation_timeout": (30, None),
     "task_config.llm_retry": (1, 5),
     "task_config.max_concurrent_tasks": (1, None),
-    "persona_config.max_companions": (0, 5),
+    "persona_config.max_companions": (1, 5),
     "storage_config.max_upload_mb": (1, None),
     "storage_config.temp_cache_mb": (16, None),
     "reference_compress_config.max_edge": (0, 4096),
@@ -170,6 +171,8 @@ def _value(field: str, value: Any, default: Any, *, from_storage: bool = False) 
                 converted = float(value)
                 if not math.isfinite(converted):
                     raise ValueError
+            if from_storage and field == "persona_config.max_companions" and converted == 0:
+                return 0  # v1.7.0 及更早版本可显式关闭合照。
             low, high = _RANGES[field]
             if converted >= low and (high is None or converted <= high):
                 return converted

@@ -707,6 +707,11 @@ function renderNativeFields(item,index){
   return `<label class="field">原生 Provider<select class="input" data-field="astrbot_provider_id"><option value="">未选择</option>${options}</select><span class="hint">由 AstrBot 托管鉴权与地址，Base URL / API Key 可留空。</span></label>
    <div class="toggle-row"><span>流式输出（仅原生）</span><label class="switch"><input type="checkbox" aria-label="流式输出" data-field="stream" ${nodeToggleAttrs(item,'stream')} ${canPersist?'':'disabled title="请先保存接口类型"'}><span class="switch-track"></span><span class="switch-thumb"></span></label></div>`;
 }
+function defaultSizeHint(apiType){
+  return apiType==='openai_image'
+    ?'优先用请求尺寸，其次用请求比例，最后用此默认值。比例按横竖方向换算为预设像素。'
+    :'按接口协议填写，如 1024x1024、16:9 或 auto。';
+}
 function thinkingHint(item){
   const carrier=String(protocolOf(item.api_type).thinking||'none');
   return carrier==='none'
@@ -923,6 +928,8 @@ function syncProviderField(target){
     if(fields)fields.innerHTML=renderProtocolFields(item,index);
     const thinking=node.querySelector('[data-thinking-hint]');
     if(thinking)thinking.innerHTML=thinkingHint(item);
+    const sizeHint=node.querySelector(`#provider-param-${index}-default_size-help`);
+    if(sizeHint)sizeHint.textContent=defaultSizeHint(item.api_type);
   }
   const reentry=node.querySelector('[data-key-reentry]');
   if(reentry){
@@ -1302,7 +1309,9 @@ async function saveQuotas(){
             <div class="field"><span class="field-label">单任务总超时（秒）</span><input type="number" class="input" data-cfg-num="task_config.generation_timeout" value="${esc(t.generation_timeout)}"></div>
             <div class="field"><span class="field-label">最大并发任务数</span><input type="number" class="input" data-cfg-num="task_config.max_concurrent_tasks" value="${esc(t.max_concurrent_tasks)}"></div>
             <div class="field"><span class="field-label">LLM 调用重试次数</span><input type="number" class="input" data-cfg-num="task_config.llm_retry" value="${esc(t.llm_retry)}"></div>
-            <div class="field"><span class="field-label">合照最多客串角色数</span><input type="number" class="input" data-cfg-num="persona_config.max_companions" value="${esc(c.persona_config.max_companions)}"></div>
+            <label class="field"><span class="field-label">合照同行上限（1–5 人）</span>
+              <input type="number" class="input" min="1" max="5" step="1" required data-cfg-num="persona_config.max_companions" value="${esc(c.persona_config.max_companions)}">
+              <span class="card-sub">${c.persona_config.max_companions===0?'旧设置已关闭合照，填写人数可启用。':'不含主角，还受节点参考图上限约束。'}</span></label>
           </div>
           <div class="grid-2">
             ${toggleHtml("task_config.debug_mode","调试模式 (debug_mode)","开启后群内展示脱敏报错并记录完整出站提示词；关闭则优雅圆场",t.debug_mode,'<span class="pill warn">排障</span>')}
@@ -1482,7 +1491,7 @@ function renderProvider(item,index){
         ${input('fallback_order','回退顺序（小者先试）','number','step="1"')}
         ${parameter('timeout','单次超时（秒）','至少 10 秒，须为整数。')}
         ${parameter('reference_image_limit','参考图上限（0 = 不限）')}
-        ${parameter('default_size','默认尺寸（留空则不发送）','按接口协议填写，如 1024x1024、16:9 或 auto。')}
+        ${parameter('default_size','默认尺寸（可留空）',defaultSizeHint(item.api_type))}
       </div></details>
       <div class="row" style="justify-content:space-between;padding-top:6px;border-top:1px solid var(--border)">
         ${item.isNew?'<span class="hint">新节点需保存后才参与调用</span>':`<button type="button" class="btn btn-sm" data-provider-rename="${index}">重命名节点</button>`}
@@ -1556,7 +1565,7 @@ const REVIEW_DIMENSIONS={
 };
 const REVIEW_LEVELS={lenient:'宽松 ≥ 3',standard:'标准 ≥ 2',strict:'严格 ≥ 1'};
 const REVIEW_POLICIES={block:'不发送',warn:'警告后发送'};
-const REVIEW_LIMITS={max_redraws:['最多重绘',0,2],timeout_seconds:['审查超时',3,60]};
+const REVIEW_LIMITS={max_redraws:['最多重绘',0,2],timeout_seconds:['单次审查超时',3,60],network_retries:['审查网络重试次数',0,2]};
 function reviewConfigError(c){
   if(!record(c)||typeof c.enable!=='boolean'||typeof c.provider_id!=='string'||typeof c.final_policy!=='string'||!Object.hasOwn(REVIEW_POLICIES,c.final_policy)||
     !Object.keys(REVIEW_DIMENSIONS).every(key=>typeof c[key]==='boolean'&&typeof c[key+'_level']==='string'&&Object.hasOwn(REVIEW_LEVELS,c[key+'_level'])))return '成图审查设置无效，请刷新核对。';
@@ -1576,11 +1585,13 @@ function renderReview(){
   };
   panel.innerHTML=`<div class="card stack review-settings">
       ${toggleHtml('image_review_config.enable','启用成图审查','发送前将成图交给审查模型。审查与重绘可能产生额外费用。',c.enable)}
-      <div class="review-fields">
-        <div class="field"><span class="field-label">审查模型</span><div id="set-review-provider"></div>
-          <span class="card-sub">选择支持识图的模型。留空时复用参考图决策模型。</span></div>
+      <div class="field"><span class="field-label">审查模型</span><div id="set-review-provider"></div>
+        <span class="card-sub">选择支持识图的模型。留空时复用参考图决策模型。</span></div>
+      <div class="grid-2">
         ${number('timeout_seconds','秒')}
+        ${number('network_retries','次')}
       </div>
+      <p class="card-sub">超时、断连或限流时重试审查同一张图，不重绘。设为 0 可关闭网络重试。</p>
       <p class="card-sub">开关即时保存。其他更改请点击「保存全部配置」。</p>
     </div>
     <div class="card review-settings">
@@ -1740,6 +1751,10 @@ async function saveSettings(){
   }
   const clearing=[];
   for(const [key,value] of state.settingsEdits){
+    if(key==='persona_config.max_companions'&&(!Number.isInteger(value)||value<1||value>5)){
+      notify('合照同行上限请填写 1 到 5 之间的整数。',true);
+      $(`[data-cfg-num="${key}"]`)?.focus();return false;
+    }
     if(key==='reference_decision_config.max_dynamic'&&!validDynamicLimit(value)){
       notify('请将参考图决策的动态补选上限设为 1 到 8 之间的整数。',true);
       $(`[data-cfg-num="${key}"]`)?.focus();return false;
@@ -1751,7 +1766,9 @@ async function saveSettings(){
   if(clearing.length&&!await confirmAction(`确认清空已保存的百度 ${clearing.join('、')}？清空后不可恢复。`,'确认清空'))return false;
   const result=await apiPost('settings/save',{settings:payload});
   if(!result.success)throw new Error(result.message||'保存系统设置失败。');
-  const saved=(result.data??result).settings?.image_review_config;
+  const settings=(result.data??result).settings;
+  if(payload.persona_config&&settings?.persona_config?.max_companions!==payload.persona_config.max_companions)throw new Error('合照上限未按预期保存，请核对后重试。');
+  const saved=settings?.image_review_config;
   if(Object.entries(payload.image_review_config||{}).some(([k,v])=>saved?.[k]!==v))throw new Error('审查设置未按预期保存，请核对后重试。');
   applySettings(result);
   state.settingsEdits.clear();invalidatePlayground();refreshSettingsViews();updateSaveBar();
@@ -1835,6 +1852,17 @@ function committedPrimary(){
   const eligible=committedNodes().filter(item=>item.enabled&&item.complete);
   return eligible.find(item=>item.id===state.storedPrimaryNode)?.id||eligible.sort((a,b)=>Number(a.fallback_order)-Number(b.fallback_order))[0]?.id||'';
 }
+function playgroundCompanionLimit(){
+  const max=state.settingsBaseline.persona_config?.max_companions;
+  if(!Number.isInteger(max))return;
+  const id=state.pg.nodeId==='auto'?committedPrimary():state.pg.nodeId;
+  const slots=Number(state.providerBaselines.get(id)?.reference_image_limit);
+  return slots>0?Math.min(max,slots-1):max;
+}
+function updateCompanionLimit(){
+  const max=playgroundCompanionLimit();
+  $('#pg-companion-limit').textContent=Number.isInteger(max)?`已选 ${state.pg.companions.length} / 上限 ${max} 名`:'读取角色上限…';
+}
 function renderPlayground(){
   const pg=state.pg;
   $('#pg-prompt').value=pg.prompt;
@@ -1852,14 +1880,13 @@ function renderPlayground(){
   const candidates=committedNodes().filter(item=>item.enabled&&item.complete&&item.id!=='auto');
   let nodeOpts=[{value:'auto',label:`自动${committedPrimary()?`（主节点：${committedPrimary()}）`:''}`}].concat(candidates.map(item=>({value:item.id,label:`${item.id} · ${item.model||catalogLabel(item.api_type)}`})));
   if(!nodeOpts.some(item=>item.value===pg.nodeId))nodeOpts.push({value:pg.nodeId,label:`${pg.nodeId}（当前不可用）`});
-  renderCustomSelect($('#pg-node-select'),nodeOpts,pg.nodeId,value=>{pg.nodeId=value;invalidatePlayground()});
+  renderCustomSelect($('#pg-node-select'),nodeOpts,pg.nodeId,value=>{pg.nodeId=value;updateCompanionLimit();invalidatePlayground()});
   const style=state.settingsBaseline.optimizer_config?.optimizer_style;
   renderCustomSelect($('#pg-style-select'),sceneStyleOptions(style),pg.styleOverride,value=>{pg.styleOverride=value;invalidatePlayground()});
   $('#pg-persona-block').style.display=pg.mode==='persona'?'flex':'none';
   $('#pg-i2i-block').style.display=pg.mode!=='t2i'?'flex':'none';
   $('#pg-reference-label').textContent=pg.mode==='persona'?'外部参考图（可选，与角色素材一并提交）':'输入参考图（至少一张）';
-  const max=state.settingsBaseline.persona_config?.max_companions;
-  $('#pg-companion-limit').textContent=Number.isInteger(max)?`上限 ${max} 名`:'读取角色上限…';
+  updateCompanionLimit();
   $('#pg-main-persona-chips').innerHTML=state.personas.map(id=>{
     const avatar=safeImageUrl(state.personaReferences.get(id)?.avatar);
     return `<button type="button" class="pick-chip ${pg.mainPersona===id?'active':''}" aria-pressed="${pg.mainPersona===id}" data-main-p="${esc(id)}">${avatar?`<img src="${esc(avatar)}" alt="">`:''}${esc(id)}</button>`;
@@ -1870,9 +1897,19 @@ function renderPlayground(){
 }
 // 测试台和任务历史都只展示本次回执，不从当前设置或角色库推断旧任务的选图结果。
 const roleTitles={external:'外部参考',identity:'角色素材 · 身份',outfit:'服装参考',scene:'场景参考',persona:'角色素材'};
+function collageHtml(collage){
+  const modes={structured:'副脑已按角色拆解',plain:'副脑仅优化整体场景',disabled:'未启用副脑',fallback:'副脑不可用，沿用原始描述'};
+  if(!Array.isArray(collage?.roles)||!Object.hasOwn(modes,collage.optimizer))return '';
+  const roles=collage.roles.slice(0,6).filter(role=>typeof role?.name==='string'&&Number.isSafeInteger(role.count)&&role.count>=0);
+  if(!roles.length)return '';
+  return `<section class="assignment" data-collage><h3>人设合照 · ${modes[collage.optimizer]}</h3>
+    <ol>${roles.map(role=>`<li><b>${esc(role.name)}</b><span>${role.count?`参考图 ${role.count} 张`:'未分配参考图'}</span>
+      ${typeof role.outfit_changed==='boolean'?`<span>${role.outfit_changed?'指定换装':'保留常服'}</span>`:''}</li>`).join('')}</ol></section>`;
+}
 function assignmentHtml(receipt,detail=false){
+  const collage=collageHtml(receipt?.collage);
   const rows=receipt?.reference_buckets;
-  if(!Array.isArray(rows)||!rows.length)return '';
+  if(!Array.isArray(rows)||!rows.length)return collage;
   const labels=rows.filter(row=>row&&Object.hasOwn(roleTitles,row.kind)&&Number.isSafeInteger(row.first)&&
     Number.isSafeInteger(row.last)&&row.first>0&&row.last>=row.first).map(row=>{
     const span=row.first===row.last?row.first:`${row.first}–${row.last}`;
@@ -1881,8 +1918,8 @@ function assignmentHtml(receipt,detail=false){
     if(uses.length)return uses.map((note,i)=>`<li data-bucket="external"><b>图 ${row.first+i}</b><span>外部参考 · 副脑用途</span><div class="external-use">${esc(note)}</div></li>`).join('');
     return `<li data-bucket="${row.kind}"><b>图 ${span}</b><span>${roleTitles[row.kind]}</span>${row.character?`<span>${esc(row.character)}</span>`:''}</li>`;
   });
-  if(!labels.length)return '';
-  return `<section class="assignment"><h3>参考图分工</h3><ol>${labels.join('')}</ol>
+  if(!labels.length)return collage;
+  return collage+`<section class="assignment"><h3>参考图分工</h3><ol>${labels.join('')}</ol>
     ${receipt.reference_relation?detail?`<h3>参考图声明</h3><pre class="pi-final">${esc(receipt.reference_relation)}</pre>`:''
       :'<p class="hint">本次未注入关系声明。</p>'}</section>`;
 }
@@ -1966,6 +2003,11 @@ function playgroundPayload(generate){
   if(!pg.prompt.trim())throw new Error('请先填写画面需求。');
   if(pg.mode==='i2i'&&!pg.i2iFiles.length)throw new Error('图生图至少需要一张参考图。');
   if(pg.mode==='persona'&&!state.personas.includes(pg.mainPersona))throw new Error('请选择主角色。');
+  if(pg.mode==='persona'&&pg.companions.length){
+    const max=playgroundCompanionLimit();
+    if(!Number.isInteger(max))throw new Error('还未读取客串角色上限。');
+    if(pg.companions.length>max)throw new Error(`当前最多可选 ${max} 名客串角色，请减少人数或更换节点。`);
+  }
   if(pg.mode==='persona'&&pg.companions.some(id=>!state.personas.includes(id)))throw new Error('部分客串角色已不可用，请重新选择。');
   if(pg.nodeId!=='auto'&&!committedNodes().some(item=>item.enabled&&item.complete&&item.id===pg.nodeId))throw new Error('所选绘图节点不可用，请选择其他节点或自动回退。');
   const payload={mode:pg.mode,prompt:pg.prompt,node_id:pg.nodeId,style_override:pg.styleOverride,ratio:pg.ratio,
@@ -1981,7 +2023,7 @@ function playgroundReply(result,generate){
   const stats=result.reference_stats;
   if((!generate||stats!==undefined)&&(!record(stats)||!['count','raw_kb','estimated_kb'].every(key=>typeof stats[key]==='number'&&Number.isFinite(stats[key])&&stats[key]>=0)||typeof stats.compress_enabled!=='boolean'))throw new Error('服务端未返回有效的参考图统计。');
   if(!generate)return {final_prompt:result.final_prompt,layers:result.layers,reference_stats:stats,reference_decision:result.reference_decision,
-    reference_buckets:result.reference_buckets,reference_relation:result.reference_relation};
+    collage:result.collage,reference_buckets:result.reference_buckets,reference_relation:result.reference_relation};
   const image=safeImageUrl(result.image?.data_url);
   if(!image)throw new Error('测试任务返回的结果不是安全可显示的图片，请查看任务画廊。');
   if(typeof result.task_id!=='string'||!result.task_id||typeof result.node_id!=='string'||typeof result.model!=='string'||!Number.isFinite(result.elapsed_ms))throw new Error('测试任务回执缺少有效元数据，请查看任务画廊。');
@@ -2482,6 +2524,7 @@ const REVIEW_STATES={passed:'通过',rejected:'未通过',unavailable:'不可用
 const REVIEW_ACTIONS={pass:'放行',block:'拦截',redraw:'重绘',warn:'警告后发送'};
 function knownLabel(labels,key){return Object.hasOwn(labels,key)?labels[key]:'未记录'}
 function renderReviewResult(review,i){
+  const retries=Array.isArray(review.network_retries)?review.network_retries.slice(0,2).filter(reason=>typeof reason==='string'):[];
   const lines=Object.entries(REVIEW_DIMENSIONS).map(([key,[label]])=>{
     const entry=review.dimensions?.[key];if(!record(entry))return '';
     const {severity,threshold}=entry;
@@ -2493,6 +2536,7 @@ function renderReviewResult(review,i){
   }).join('');
   return `<div class="round-review"><strong>审查 ${Number.isSafeInteger(review.index)?review.index:i+1} · ${knownLabel(REVIEW_STATES,review.status)}</strong>
     <span class="${review.action==='block'?'summary-error':review.action==='pass'?'summary-ok':'summary-warn'}">${knownLabel(REVIEW_ACTIONS,review.action)}</span>
+    ${retries.length?`<p>审查网络重试 ${retries.length} 次：${retries.map(esc).join('、')}</p>`:''}
     ${review.reason?`<p>${esc(review.reason)}</p>`:''}${lines?`<ul>${lines}</ul>`:''}</div>`;
 }
 function timelineHtml(task){
@@ -2923,7 +2967,7 @@ function bindControls(){
   delegate('#pg-main-persona-chips','click','[data-main-p]',button=>activatePlaygroundPersona(button.dataset.mainP));
   delegate('#pg-companion-chips','click','[data-comp-p]',button=>{
     const id=button.dataset.compP;
-    const max=state.settingsBaseline.persona_config?.max_companions;
+    const max=playgroundCompanionLimit();
     if(pg.companions.includes(id))pg.companions=pg.companions.filter(value=>value!==id);
     else if(!Number.isInteger(max)||pg.companions.length>=max){notify(Number.isInteger(max)?`最多可选择 ${max} 名客串角色。`:'还未读取客串角色上限。',true);return}
     else pg.companions.push(id);
@@ -3035,6 +3079,7 @@ function bindControls(){
   delegate('#settings-panel','input','[data-cfg-str],[data-cfg-num],[data-cfg-range],[data-cfg-top]',input=>{
     const d=input.dataset, path=d.cfgStr||d.cfgNum||d.cfgRange||d.cfgTop;
     const numeric=Boolean(d.cfgRange||d.cfgNum);
+    if(path==='persona_config.max_companions')input.setAttribute('aria-invalid',String(!input.validity.valid));
     editSetting(path,numeric?input.value===''?null:Number(input.value):input.value);
     if(SECRET_SETTING.has(path)&&input.value){
       const clearPath=path.replace('.', '.clear_');

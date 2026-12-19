@@ -5,6 +5,7 @@ import asyncio
 import random
 from dataclasses import dataclass
 from functools import partial
+from itertools import zip_longest
 from typing import Any
 
 from ..core.config import available_providers
@@ -24,6 +25,10 @@ class Selection:
     mode: str
     status: str
     fallback: bool
+    # A collage reserves one marked pin per role before uploads. Untagged legacy
+    # portraits then precede extra pins, but are never reported as user pins.
+    before_uploads: int
+    identity_order: tuple[int, ...]
     scene: dict | None = None
     # Number of higher-ranked outfits before the chosen scene image. Manual scenes go first.
     scene_rank: int = 0
@@ -33,16 +38,17 @@ class Selection:
 
     def allocate(self, size: int, budget: int, groups):
         """Reserve by rank, then restore consecutive role blocks for the relationship prompt."""
-        sent = list(self.pinned)[:budget]
+        sent = list(self.identity_order[:budget])
         free = budget - len(sent)
         if self.mode != "off":
             sent.extend(list(self.selected)[:free])
         elif free:
             # With the switch off, rotate across roles after reserving their anchors.
             options = []
+            reserved = set(sent)
             offset = 0
             for _, length in groups or [("", size)]:
-                pool = [i for i in range(offset, offset + length) if i not in self.pinned]
+                pool = [i for i in range(offset, offset + length) if i not in reserved]
                 if pool:
                     options.append(pool)
                 offset += length
@@ -121,7 +127,8 @@ async def prepare_references(plugin, task, cfg, members, *, dry_run: bool, mime_
         runtime["persona_alias"] = plugin._persona_alias(task.persona_id)
     skipped = 0
     images = []
-    roles = [(task.persona_id, task.persona_id), *((key, name) for key, _, name in members)] if task.persona_id else []
+    main_name = runtime.get("playground_main") or task.persona_id
+    roles = [(task.persona_id, main_name), *((key, name) for key, _, name in members)] if task.persona_id else []
     assets = []
     scans = []
     for group, (storage_id, _) in enumerate(roles):
@@ -144,18 +151,34 @@ async def prepare_references(plugin, task, cfg, members, *, dry_run: bool, mime_
         return ImageInput(data, mime_for_name(name), name)
 
     policy = cfg.reference_decision
-    anchors = [i for i, (_, entry) in enumerate(assets) if entry.get("pinned")]
+    # Rank before limiting reads: a narrow route must not discard later roles' first pins.
+    pins = [[] for _ in roles]
+    plain = {}
+    for i, (group, entry) in enumerate(assets):
+        if entry.get("pinned"):
+            pins[group].append(i)
+        elif members and not entry.get("tags") and not entry.get("note"):
+            plain.setdefault(group, i)
+    anchors = [i for turn in zip_longest(*pins) for i in turn if i is not None]
+    before_uploads = sum(bool(row) for row in pins) if members else len(anchors)
+    # With no pins and no decision the existing sampler already rotates by role.
+    # Otherwise, only an untagged, unannotated asset can stand in for a missing pin.
+    legacy = [i for group, i in plain.items() if not pins[group]] if anchors or policy.enable else []
+    identities = anchors[:before_uploads] + legacy + anchors[before_uploads:]
     count = len(assets) - len(anchors)
     # Never pre-trim against just the primary: a fallback node may accept more.
     nodes = available_providers(cfg)
     requested = runtime.get("playground_node_id")
     limits = [p.reference_image_limit for p in nodes if not requested or p.id == requested]
     ceiling = max(limits) if limits and all(limits) else 0
-    retained = set(anchors[:ceiling or None])
+    if ceiling:
+        uploads = min(len(task.request.references), max(0, ceiling - before_uploads))
+        identities = identities[:ceiling - uploads]
+    retained = set(identities)
     manual = runtime.get("manual_scene")
     scene = manual
     scene_rank = 0
-    free = max(0, ceiling - len(anchors) - len(task.request.references)) if ceiling else None
+    free = max(0, ceiling - len(identities) - len(task.request.references)) if ceiling else None
     full = free == 0
     outcome = {"mode": policy.mode if policy.enable else "off", "fallback": False,
                "status": "no_candidates" if policy.enable else "disabled", "selected": []}
@@ -178,12 +201,24 @@ async def prepare_references(plugin, task, cfg, members, *, dry_run: bool, mime_
             return redact_snapshot_text(text, secrets)
 
         outfit_room = free is None or free > int(bool(manual and manual["image"]))
-        candidates = [
-            {"index": i, "name": entry["name"], "tags": [clean(t) for t in entry.get("tags", ())],
-             "note": clean(entry.get("note", "")),
-             "image": partial(load, group, entry["name"], budget=cfg.max_upload_bytes)}
-            for i, (group, entry) in enumerate(assets) if not entry.get("pinned") and outfit_room
-        ]
+        outfit_roles = runtime.get("collage_outfits")
+        candidates = []
+        has_outfits = False
+        for i, (group, entry) in enumerate(assets):
+            if entry.get("pinned") or i in legacy:
+                continue
+            target = outfit_roles.get(roles[group][1]) if outfit_roles is not None else None
+            if outfit_roles is not None and not target:
+                continue
+            has_outfits = True
+            if not outfit_room:
+                break
+            candidates.append({
+                "index": i, "name": entry["name"], "tags": [clean(t) for t in entry.get("tags", ())],
+                "note": clean(entry.get("note", "")),
+                **({"target_outfit": clean(target)} if target else {}),
+                "image": partial(load, group, entry["name"], budget=cfg.max_upload_bytes),
+            })
         for i, row in scenes.items():
             if full and row["image"]:
                 continue
@@ -194,7 +229,7 @@ async def prepare_references(plugin, task, cfg, members, *, dry_run: bool, mime_
             })
         if candidates:
             outcome = await select_references(plugin.context, policy, clean(runtime["original_user_prompt"]), candidates)
-        else:
+        elif has_outfits or scenes:
             outcome["status"] = "capacity"
     ranked = {}
     for item in outcome["selected"]:
@@ -234,8 +269,9 @@ async def prepare_references(plugin, task, cfg, members, *, dry_run: bool, mime_
         if remaining < 0 or len(task.request.references) + bool(scene_bytes) > MAX_REFERENCE_IMAGES:
             from ..integrations.playground import PlaygroundError
             raise PlaygroundError("场景图与上传图合计超过测试台上限", 413, "scene_budget")
+    sample_extras = not policy.enable and not (anchors and full)
     for i, (group, entry) in enumerate(assets):
-        if i not in retained and (entry.get("pinned") or (policy.enable and i not in ranked) or (anchors and full)):
+        if i not in retained and i not in ranked and (entry.get("pinned") or not sample_extras):
             continue
         name = entry["name"]
         try:
@@ -252,15 +288,17 @@ async def prepare_references(plugin, task, cfg, members, *, dry_run: bool, mime_
         if dashboard:
             remaining -= len(image.data)
         positions[i] = len(images)
-        if i in retained:
+        if entry.get("pinned"):
             pinned[len(images)] = {"name": name, "tags": entry.get("tags", []), "reason": "核心必传"}
         sizes[group] += 1
         images.append(image)
     chosen = {positions[i]: {"name": assets[i][1]["name"], "tags": item["tags"], "reason": item["reason"]}
               for i, item in ranked.items()}
+    # The flat image pool stays grouped by role, but each node allocates in round order.
     runtime["reference_selection"] = Selection(
         pinned, chosen, count + len(scenes), len(anchors), outcome["mode"], outcome["status"], outcome["fallback"],
-        scene_info, scene_rank,
+        before_uploads=before_uploads, identity_order=tuple(positions[i] for i in identities),
+        scene=scene_info, scene_rank=scene_rank,
     )
     runtime["persona_references"] = images
     if members:

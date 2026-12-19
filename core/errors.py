@@ -39,12 +39,14 @@ class ProviderError(ImagoFusionFusionError):
         *,
         status: int | None = None,
         code: str = "",
+        param: str = "",
         finish_reason: str = "",
         block_reason: str = "",
         source: str = "",
     ):
         super().__init__(message)
         self.status = status
+        self.param = param  # 不可信的上游字段名，仅用于本地判定，禁止直接展示。
         # v1.3.0 rev3：拒绝分类优先读结构化字段，其次才看文本正则。这里的 ``code``
         # 是**上游**给出的错误码/原因码（与类属性 ``code`` 同名但实例覆盖），
         # ``finish_reason``/``block_reason`` 交由各适配器从响应体填充。
@@ -55,6 +57,16 @@ class ProviderError(ImagoFusionFusionError):
         # rev3.1：HTTP 200 的拒绝没有状态码，用 ``source`` 说明结构化证据来自响应体
         # 还是 AstrBot 运行态（native），分类器据此区分「无证据的 None」。
         self.source = source
+
+
+class InvalidImageSize(ProviderError):
+    """OpenAI Images 本地参数错误，未发出请求。"""
+
+    code = "invalid_size"
+    notice = "OpenAI 图片尺寸无效：请检查 size、aspect_ratio 或节点默认尺寸，使用正整数宽x高、正数比例或 auto。"
+
+    def __init__(self):
+        super().__init__(self.notice)
 
 
 class ProviderTimeout(ProviderError):
@@ -191,7 +203,7 @@ def credential_failure_text(rejected: list[tuple[str, str]]) -> str:
 
 
 def is_permanent_failure(exc: BaseException) -> bool:
-    if isinstance(exc, ConfigurationError):
+    if isinstance(exc, (ConfigurationError, InvalidImageSize)):
         return True
     status = getattr(exc, "status", None)
     return isinstance(exc, ProviderError) and isinstance(status, int) and 400 <= status < 500 and status not in (408, 429)
@@ -199,6 +211,8 @@ def is_permanent_failure(exc: BaseException) -> bool:
 
 def failure_notice(exc: BaseException, node: str = "", *, debug: bool = False) -> str:
     """只使用异常类型及结构化状态码生成公开文案，绝不拼接上游正文。"""
+    if isinstance(exc, InvalidImageSize):
+        return exc.notice
     label = f"节点 {public_node_id(node)}" if node else "绘图节点"
     status = getattr(exc, "status", None)
     if debug:

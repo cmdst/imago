@@ -453,6 +453,7 @@ async def test_named_photo_freezes_route_but_captions_in_session_voice(make_plug
     plugin.context.llm_generate.assert_awaited_once()
     system = plugin.context.llm_generate.call_args.kwargs["system_prompt"]
     assert HOST_PROMPT in system and OTHER_PROMPT not in system and f"本地角色：{GUEST}" not in system
+    assert "不是说话人本人" in system
     expected = "本次有动图" if animated else "本次发送的是静态图片"
     opposite = "本次发送的是静态图片" if animated else "本次有动图"
     assert expected in system and opposite not in system
@@ -562,23 +563,24 @@ async def test_pregen_caption_has_no_media_claim_before_result(make_plugin):
     await _finish_one(plugin)
     plugin.context.llm_generate.assert_awaited_once()
     system = plugin.context.llm_generate.call_args.kwargs["system_prompt"]
-    assert HOST_PROMPT in system
+    assert HOST_PROMPT in system and "不是说话人本人" in system
     assert "本次有动图" not in system and "本次发送的是静态图片" not in system
 
 
 @_async_test
-async def test_photo_matches_longest_exact_name_even_with_whitespace(make_plugin):
+async def test_photo_matches_only_first_word_even_with_longer_names(make_plugin):
     plugin, _ = make_plugin()
     _add_refs(plugin, HOST, "red")
-    _add_refs(plugin, GUEST, "green")
+    guest = _add_refs(plugin, GUEST, "green")
     long_name = f"{GUEST} 二号"
     plugin.store.create_local_persona(long_name)
     only_long_match = _image_bytes("blue")
     plugin.store.add_reference(plugin.store.local_persona_id(long_name), only_long_match, "image/png")
     reply = await _command(plugin.photo_command(Event(), f"{long_name} 在码头回头"))
-    assert f"为「{long_name}」" in reply, reply
+    assert f"为「{GUEST}」" in reply, reply
     await _finish_one(plugin)
-    assert _chat_request(plugin)[1] == [only_long_match]
+    prompt, refs = _chat_request(plugin)
+    assert refs == guest and "二号 在码头回头" in prompt
 
 
 @_async_test

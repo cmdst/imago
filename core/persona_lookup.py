@@ -44,16 +44,10 @@ def match_personas(query: str, candidates, *, limit: int = 8) -> list[str]:
 
 
 def split_photo_target(text: str, known) -> tuple[str, str] | None:
-    """拆 `/imago photo [角色名] 描述`，返回 `(角色名, 描述)`；不成立时返回 None。
-
-    只匹配后接空白及非空描述的完整名称，最长者优先（支持名称自身带空格）；
-    如「角色甲在看书」仍作为普通描述，不做模糊替换。
-    """
-    value = str(text or "").strip()
-    for name in sorted(known or (), key=lambda item: (-len(item), item)):
-        rest = value[len(name):]
-        if name and value.startswith(name) and rest and rest[0].isspace() and rest.strip():
-            return name, rest.strip()
+    """只拆分精确匹配的首词；没有余下画面要求时整句仍是普通描述。"""
+    parts = str(text or "").split(maxsplit=1)
+    if len(parts) == 2 and parts[0] in (known or ()):
+        return parts[0], parts[1].strip()
     return None
 
 

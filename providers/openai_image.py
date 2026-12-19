@@ -1,10 +1,37 @@
 from __future__ import annotations
 
+import re
+from decimal import Decimal
 from urllib.parse import urljoin
 
 from .base import ProviderAdapter
-from ..core.models import GenerationRequest, ImageInput
+from ..core.errors import InvalidImageSize
+from ..core.models import GenerationRequest, ImageInput, ProviderConfig
 from ..core.params import format_param
+
+
+def openai_image_size(request: GenerationRequest, config: ProviderConfig) -> str:
+    """按本次模型选择唯一的 size；不改原请求，后备节点仍按自身协议解释。"""
+    value = (str(request.size or "").strip() or str(request.aspect_ratio or "").strip()
+             or str(config.default_size or "").strip()).lower()
+    if value in ("", "auto"):
+        return value
+    if len(value) > 64:
+        raise InvalidImageSize()
+    pixels = re.fullmatch(r"([1-9][0-9]{0,5})\s*[x*×]\s*([1-9][0-9]{0,5})", value)
+    if pixels:
+        return f"{pixels[1]}x{pixels[2]}"
+    ratio = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)", value)
+    if not ratio:
+        raise InvalidImageSize()
+    width, height = map(Decimal, ratio.groups())
+    if not width or not height:
+        raise InvalidImageSize()
+    model = config.model.strip().lower()
+    if width == height or model == "dall-e-2":
+        return "1024x1024"
+    long_edge = 1792 if model == "dall-e-3" else 1536
+    return f"{long_edge}x1024" if width > height else f"1024x{long_edge}"
 
 
 class OpenAIImageAdapter(ProviderAdapter):
@@ -16,8 +43,8 @@ class OpenAIImageAdapter(ProviderAdapter):
     同名/近义键，以 ``thinking`` 为准并 WARN。
     """
 
-    # 有专用槽位的键：``size`` 由请求或 default_size 决定，不从通用参数里取。
-    _dedicated = frozenset({"size"})
+    # 两个调用级入口只生成一个 size；不让通用参数重新注入冲突的画幅。
+    _dedicated = frozenset({"size", "aspect_ratio", "aspectRatio", "aspect-ratio"})
     _thinking_conflicts = ("complexity", "reasoning_effort", "thinking_level")
 
     def _body_params(self, request: GenerationRequest) -> dict[str, object]:
@@ -38,7 +65,7 @@ class OpenAIImageAdapter(ProviderAdapter):
     async def generate(self, session, request: GenerationRequest, api_key: str) -> list:
         headers = {"Authorization": f"Bearer {api_key}"}
         model = self.config.model
-        size = self.effective_size(request)
+        size = openai_image_size(request, self.config)
         params = self._body_params(request)
         if not request.references:
             url = urljoin(self.config.base_url.rstrip("/") + "/", "images/generations")

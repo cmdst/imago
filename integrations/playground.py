@@ -301,7 +301,7 @@ class PlaygroundService:
                                           api_type=getattr(provider, "api_type", ""), relation=plan.relation),
                     "reference_stats": self._reference_stats(plan, cfg),
                     "reference_decision": public_decision(plan.decision, secrets),
-                    **plan.assignment(secrets),
+                    **plan.assignment(secrets, task.runtime),
                 }
         except TimeoutError:
             raise PlaygroundError("提示词预览超时", 504, "playground_timeout") from None

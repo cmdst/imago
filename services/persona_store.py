@@ -952,6 +952,7 @@ class PersonaStore:
                 "elapsed_seconds": _manifest_int(manifest["elapsed_ms"]) / 1000 if "elapsed_ms" in manifest else None,
                 "fallback_reason": str(manifest.get("fallback_reason") or "")[:256],
                 "reference_decision": public_decision(manifest.get("reference_decision")),
+                "collage": manifest.get("collage", {}),
                 "reference_buckets": manifest.get("reference_buckets", []),
                 "reference_relation": str(manifest.get("reference_relation") or "")[:64000],
                 "error_message": str(manifest.get("error_message") or "")[:512],

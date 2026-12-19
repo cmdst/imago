@@ -6,8 +6,12 @@ import asyncio
 import json
 import math
 import re
+import socket
+import ssl
 from io import BytesIO
 from pathlib import Path
+
+import aiohttp
 
 from ..core.images import MAX_DASHBOARD_IMAGE_PIXELS
 from ..core.models import IMAGE_REVIEW_THRESHOLDS, ImageReviewConfig, RuntimeConfig
@@ -16,9 +20,9 @@ from ..core.prompt_snapshot import (
     native_secrets,
     redact_snapshot_text,
 )
-from ..core.security import redact_debug
+from ..core.security import redact_debug, unique_object
 from ..services.persona_store import _open_dir, _read_regular_at
-from .reference_assets import thumbnail_url, unique_object
+from .reference_assets import thumbnail_url
 from .reference_decision import _identifier, _supports_image
 
 _MAX_BYTES = 32 * 1024 * 1024
@@ -87,9 +91,7 @@ async def _provider(manager, provider_id: str):
     return provider, provider_id
 
 
-async def _request(context, cfg: RuntimeConfig, path: Path, scene: str, names: tuple[str, ...]):
-    from astrbot.api.provider import Provider
-
+async def _prepare(context, cfg: RuntimeConfig, path: Path, scene: str, names: tuple[str, ...]):
     manager = context.provider_manager
     selected = cfg.image_review.provider_id or cfg.reference_decision.provider_id
     provider, provider_id = await _provider(manager, selected)
@@ -103,20 +105,140 @@ async def _request(context, cfg: RuntimeConfig, path: Path, scene: str, names: t
             raise ValueError
         state["scene"] = cleaned
     url = await asyncio.to_thread(_thumbnail, path, cfg.max_upload_bytes)
-    # The selected instance may have been removed or reconfigured during I/O.
-    if await manager.get_provider_by_id(provider_id) is not provider or not _supports_image(provider):
-        raise ValueError
-    args = {
-        "system_prompt": _instructions(names),
-        "prompt": json.dumps(state, ensure_ascii=False),
-        "image_urls": [url],
-        "request_max_retries": 1,
-    }
-    if isinstance(provider, Provider):
-        reply = await context.llm_generate(chat_provider_id=provider_id, **args)
-    else:
-        reply = await provider.text_chat(**args)
-    return reply, secrets
+    return provider, provider_id, secrets, json.dumps(state, ensure_ascii=False), url
+
+
+def _http_status(error: Exception) -> int | None:
+    # Only Gemini's SDK uses code for HTTP status; elsewhere it can be a business code.
+    for source in (error, getattr(error, "response", None)):
+        for key in ("status_code", "status"):
+            status = getattr(source, key, None)
+            if isinstance(status, int) and 100 <= status <= 599:
+                return status
+    if type(error).__module__ == "google.genai.errors":
+        code = getattr(error, "code", None)
+        if isinstance(code, int) and 100 <= code <= 599:
+            return code
+    return None
+
+
+def _retry_reason(error: Exception) -> str | None:
+    """Classify explicit causes, not free-form error messages or incidental context."""
+    # AstrBot 4.30.x wraps exhausted Gemini keys and rate limits identically.
+    # Only the original Gemini APIError distinguishes a 429 from a bad key.
+    if (
+        type(error) is Exception
+        and error.args == ("Gemini API rate limit reached or API key issue detected.",)
+        and not error.__suppress_context__
+        and type(error.__context__).__module__ == "google.genai.errors"
+    ):
+        error = error.__context__
+    reason = None
+    for _ in range(6):  # Bound provider/SDK/transport chains, including malformed cycles.
+        status = _http_status(error)
+        if status is not None:
+            if status == 429:
+                return "审查服务限流"
+            if status == 408:
+                return "请求超时"
+            if status >= 500 and status not in (501, 505):
+                return "审查服务暂不可用"
+            return None
+        if isinstance(error, (ssl.SSLError, aiohttp.ClientSSLError, aiohttp.ServerFingerprintMismatch)):
+            return None
+        if isinstance(error, (ValueError, TypeError, PermissionError, FileNotFoundError)):
+            return None
+        if isinstance(error, socket.gaierror):
+            return "网络连接异常" if error.errno == socket.EAI_AGAIN else None
+        # Match SDK base classes without importing every host provider on plugin load.
+        http = {c.__name__ for c in type(error).__mro__ if c.__module__ in ("httpx", "httpx2")}
+        sdk = type(error).__module__ in ("openai", "anthropic")
+        if isinstance(error, TimeoutError) or "TimeoutException" in http or (
+            sdk and type(error).__name__ == "APITimeoutError"
+        ):
+            return "请求超时"
+        cause = error.__cause__
+        if isinstance(error, aiohttp.ClientConnectorError) and cause is None:
+            cause = error.os_error
+        if isinstance(error, (ConnectionError, aiohttp.ClientConnectionError)) or http & {
+            "NetworkError", "RemoteProtocolError"
+        }:
+            reason = "网络连接异常"
+        elif http:
+            return None
+        elif sdk and type(error).__name__ == "APIConnectionError" and cause is None:
+            # SDKs can also wrap invalid URLs and client/configuration errors; if
+            # there is a cause, require positive evidence from the actual transport.
+            return "网络连接异常"
+        if not isinstance(cause, Exception):
+            return reason
+        error = cause
+    return None
+
+
+async def _request(
+    context, cfg: RuntimeConfig, path: Path, scene: str, names: tuple[str, ...], until: float, retries: list[str]
+) -> dict:
+    from astrbot.api.provider import Provider
+
+    config = cfg.image_review
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    cancelling = task.cancelling()
+
+    def check_cancelled():
+        # Host extensions may swallow cancellation or translate it to a transport
+        # error. asyncio.timeout_at removes its own cancellation on context exit.
+        if task.cancelling() > cancelling:
+            raise asyncio.CancelledError
+
+    backoffs = (0.2, 0.4)[:config.network_retries]
+    reason = None
+    while True:
+        deadline = min(until, loop.time() + config.timeout_seconds)
+        dispatched = False
+        try:
+            async with asyncio.timeout_at(deadline):
+                # Freeze one provider, image and scene. Recheck after each I/O gap.
+                if reason is None:
+                    provider, provider_id, secrets, prompt, url = await _prepare(context, cfg, path, scene, names)
+                current = await context.provider_manager.get_provider_by_id(provider_id)
+                if current is not provider or not _supports_image(provider):
+                    raise ValueError
+                if loop.time() >= deadline:
+                    raise TimeoutError
+                check_cancelled()
+                args = {
+                    "system_prompt": _instructions(names),
+                    "prompt": prompt,
+                    "image_urls": [url],
+                    "request_max_retries": 1,  # AstrBot 4.30.x counts the first request.
+                }
+                if reason:
+                    retries.append(reason)
+                dispatched = True
+                if isinstance(provider, Provider):
+                    reply = await context.llm_generate(chat_provider_id=provider_id, **args)
+                else:
+                    reply = await provider.text_chat(**args)
+            if loop.time() >= deadline:  # Do not accept a late success.
+                raise TimeoutError
+        except Exception as exc:
+            check_cancelled()
+            if not dispatched or len(retries) >= len(backoffs):
+                raise
+            reason = _retry_reason(exc)
+            delay = backoffs[len(retries)]
+            if not reason or loop.time() + delay >= until:
+                raise
+        else:
+            check_cancelled()
+            result = _grade(reply, names, config, secrets)
+            if loop.time() >= deadline:
+                raise TimeoutError
+            return result
+        async with asyncio.timeout_at(until):
+            await asyncio.sleep(delay)
 
 
 def _observation(value: str, secrets: set[str]) -> str:
@@ -169,28 +291,21 @@ def _grade(reply, names: tuple[str, ...], config: ImageReviewConfig, secrets: se
 
 
 async def review_image(context, cfg: RuntimeConfig, path: Path, scene: str, *, index: int, timeout: float) -> dict:
-    """Review a materialized task output once. Redraws and remaining task time belong to the caller."""
+    """Review one materialized output. Retry only the model call, never the draw."""
     config = cfg.image_review
     names = tuple(name for name in _RULES if getattr(config, name))
     if not config.enable or not names:
         return {"index": index, "status": "disabled", "dimensions": {}, "reason": "", "action": "pass"}
+    retries: list[str] = []
     try:
         if not math.isfinite(timeout) or timeout <= 0:
             raise TimeoutError
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + min(timeout, config.timeout_seconds)
-        async with asyncio.timeout_at(deadline):
-            reply, secrets = await _request(context, cfg, path, scene, names)
-            result = _grade(reply, names, config, secrets)
-        # A provider may catch cancellation and report a late success.
-        if loop.time() >= deadline:
-            raise TimeoutError
-        return {"index": index, **result}
-    except TimeoutError:
-        reason = "成图审查超时"
-    except Exception:  # noqa: BLE001 - host extensions may raise arbitrary provider-specific errors.
-        # Do not project provider exceptions, raw responses or partial scores.
-        # External cancellation is a BaseException and must reach the caller.
-        reason = "成图审查不可用或结果无效"
-    action = "warn" if not config.safety and config.final_policy == "warn" else "block"
-    return {"index": index, "status": "unavailable", "dimensions": {}, "reason": reason, "action": action}
+        until = asyncio.get_running_loop().time() + timeout
+        result = await _request(context, cfg, path, scene, names, until, retries)
+    except Exception as exc:  # noqa: BLE001 - arbitrary provider errors fail closed; cancellation propagates.
+        reason = "成图审查超时" if isinstance(exc, TimeoutError) else "成图审查不可用或结果无效"
+        action = "warn" if not config.safety and config.final_policy == "warn" else "block"
+        result = {"status": "unavailable", "dimensions": {}, "reason": reason, "action": action}
+    if retries:
+        result["network_retries"] = retries
+    return {"index": index, **result}
