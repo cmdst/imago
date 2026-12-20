@@ -1,37 +1,10 @@
 from __future__ import annotations
 
-import re
-from decimal import Decimal
 from urllib.parse import urljoin
 
 from .base import ProviderAdapter
-from ..core.errors import InvalidImageSize
-from ..core.models import GenerationRequest, ImageInput, ProviderConfig
-from ..core.params import format_param
-
-
-def openai_image_size(request: GenerationRequest, config: ProviderConfig) -> str:
-    """按本次模型选择唯一的 size；不改原请求，后备节点仍按自身协议解释。"""
-    value = (str(request.size or "").strip() or str(request.aspect_ratio or "").strip()
-             or str(config.default_size or "").strip()).lower()
-    if value in ("", "auto"):
-        return value
-    if len(value) > 64:
-        raise InvalidImageSize()
-    pixels = re.fullmatch(r"([1-9][0-9]{0,5})\s*[x*×]\s*([1-9][0-9]{0,5})", value)
-    if pixels:
-        return f"{pixels[1]}x{pixels[2]}"
-    ratio = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)", value)
-    if not ratio:
-        raise InvalidImageSize()
-    width, height = map(Decimal, ratio.groups())
-    if not width or not height:
-        raise InvalidImageSize()
-    model = config.model.strip().lower()
-    if width == height or model == "dall-e-2":
-        return "1024x1024"
-    long_edge = 1792 if model == "dall-e-3" else 1536
-    return f"{long_edge}x1024" if width > height else f"1024x{long_edge}"
+from ..core.models import GenerationRequest, ImageInput
+from ..core.params import format_param, openai_image_size
 
 
 class OpenAIImageAdapter(ProviderAdapter):
@@ -50,7 +23,7 @@ class OpenAIImageAdapter(ProviderAdapter):
     def _body_params(self, request: GenerationRequest) -> dict[str, object]:
         """整理调用级参数并叠加思考控制，返回要写进请求体的键值表。"""
         params = self.request_params(request, reserved=self._dedicated)
-        decision = self.thinking_decision()
+        decision = self.thinking_decision(request)
         if decision.applied:
             for key in self._thinking_conflicts:
                 if key in params:

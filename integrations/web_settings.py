@@ -9,7 +9,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..core.config import STYLE_OPTIONS
-from ..core.models import IMAGE_REVIEW_THRESHOLDS
+from ..core.models import IMAGE_REVIEW_THRESHOLDS, MAX_PROMPT_RULE_CHARS, PROMPT_KEYS
 from ..core.prompt_snapshot import redact_snapshot_text
 
 MASKED_SECRET = "********"
@@ -25,8 +25,10 @@ _GROUPS: dict[str, dict[str, Any]] = {
     "optimizer_config": {
         "enable_optimizer": True, "optimizer_provider_id": "", "vision_provider_id": "",
         "optimizer_style": "default(通用)", "optimizer_prompt": "", "optimize_plain_draw": False,
-        "fallback_style_injection": False,
+        "fallback_style_injection": False, "smart_parameters": False,
     },
+    "prompt_config": dict.fromkeys(PROMPT_KEYS, ""),
+    "finished_library_config": {"enable": False, "cooldown_seconds": 3600},
     "reference_decision_config": {
         "enable": False, "provider_id": "", "mode": "tags", "max_dynamic": 2, "skip_with_external": True,
     },
@@ -62,6 +64,7 @@ _GROUPS: dict[str, dict[str, Any]] = {
     },
 }
 _RANGES = {
+    "finished_library_config.cooldown_seconds": (0, 604800),
     "reference_decision_config.max_dynamic": (1, 8),
     "image_review_config.max_redraws": (0, 2),
     "image_review_config.network_retries": (0, 2),
@@ -188,7 +191,10 @@ def _value(field: str, value: Any, default: Any, *, from_storage: bool = False) 
         if isinstance(value, list) and all(isinstance(item, str) for item in value):
             return list(dict.fromkeys(item.strip() for item in value if item.strip()))
     elif isinstance(value, str):
-        if field == "reference_decision_config.mode":
+        if field.startswith("prompt_config."):
+            if len(value) <= MAX_PROMPT_RULE_CHARS:
+                return value
+        elif field == "reference_decision_config.mode":
             if value in ("tags", "vision"):
                 return value
         elif field in ("reference_decision_config.provider_id", "image_review_config.provider_id"):

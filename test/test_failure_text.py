@@ -145,7 +145,7 @@ async def test_multi_node_failure_attribution(case, make_plugin, monkeypatch):
 
 
 class FailureTextTests(unittest.IsolatedAsyncioTestCase):
-    async def run_failure(self, *, debug=False, status=404, reply="今天的灵感跑去躲雨啦，晚点再画给你。"):
+    async def run_failure(self, *, debug=False, status=404, rule="", reply="今天的灵感跑去躲雨啦，晚点再画给你。"):
         provider_error = wire._mods()["sched"].ProviderError
 
         async def response(conf, request):
@@ -153,6 +153,7 @@ class FailureTextTests(unittest.IsolatedAsyncioTestCase):
 
         with TemporaryDirectory() as directory, wire._Rig(Path(directory), response) as rig:
             rig.plugin.raw_config["task_config"].update(debug_mode=debug, llm_caption=False)
+            rig.plugin.raw_config["prompt_config"] = {"failure_caption": rule}
             from unittest.mock import AsyncMock
             from types import SimpleNamespace
 
@@ -180,6 +181,16 @@ class FailureTextTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("俏皮的会话人设", request["system_prompt"])
         self.assertIn("暂时画不出来", request["prompt"])
         for forbidden in ("SECRET_TEST", "URL_SECRET", "wire-node", "404", "ORIGINAL_SCENE"):
+            self.assertNotIn(forbidden, str(request))
+
+    async def test_group_failure_caption_custom_rule_never_includes_error_or_request(self):
+        _, chat, *_ = await self.run_failure(rule="简洁安抚{{persona}}说明{{result}}{{result}}")
+        request = chat.await_args.kwargs
+        self.assertIn("简洁安抚<persona>", request["prompt"])
+        self.assertIn("不要提及任何技术原因", request["system_prompt"])
+        self.assertEqual(str(request).count("暂时画不出来"), 1)
+        self.assertEqual(str(request).count("俏皮的会话人设"), 1)
+        for forbidden in ("SECRET_TEST", "wire-node", "404", "ORIGINAL_SCENE"):
             self.assertNotIn(forbidden, str(request))
 
     async def test_group_failure_uses_plain_fallback_for_timeout_and_technical_completion(self):

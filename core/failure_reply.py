@@ -10,11 +10,12 @@ from .security import redact_debug
 
 FALLBACK = "这次没能画出来，等会儿再试试好吗？"
 SIGNAL = "这次暂时画不出来，还没有图片能发给对方。"
-INSTRUCTIONS = (
-    "请按当前人设说一句简短、自然、体贴的话，可以给一个日常的小理由圆场。"
+RULE = "请按当前人设说一句简短、自然、体贴的话，可以给一个日常的小理由圆场。"
+PROTOCOL = (
     "不要声称已经画好或保证稍后自动发送；不要提及任何技术原因、系统、节点、模型、配置、状态码或额度。"
     "只输出对用户说的话。"
 )
+INSTRUCTIONS = RULE + PROTOCOL
 
 # 人设可自定义，模型也可能不遵循提示；可疑回复直接丢弃，而不是显示替换符。
 _TECHNICAL = re.compile(

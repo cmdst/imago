@@ -44,6 +44,7 @@ def test_snapshot_returns_named_groups_and_masks_credentials(config):
         "proxy_url", "log_with_bot_id", "template_override", "optimizer_config", "task_config",
         "persona_config", "storage_config", "reference_compress_config", "reference_fallback_config",
         "baidu_config", "quota_config", "reference_decision_config", "image_review_config",
+        "finished_library_config", "prompt_config",
     }
     assert settings["task_config"]["inject_reference_note"] is True
     assert settings["task_config"]["inject_identity_summary"] is True

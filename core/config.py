@@ -6,7 +6,10 @@ from typing import Any
 from .models import (
     DEFAULT_FALLBACK_CAPTION_PROMPT,
     IMAGE_REVIEW_THRESHOLDS,
+    MAX_PROMPT_RULE_CHARS,
+    PROMPT_KEYS,
     BaiduConfig,
+    FinishedLibraryConfig,
     ImageReviewConfig,
     ProviderConfig,
     QuotaConfig,
@@ -283,6 +286,14 @@ def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
     baidu_raw = _group(raw, "baidu_config")
     reference_fallback_raw = _group(raw, "reference_fallback_config")
     decision = _group(raw, "reference_decision_config")
+    finished = _group(raw, "finished_library_config")
+    cooldown = finished.get("cooldown_seconds")
+    cooldown = _int_or_default(cooldown, 3600) if type(cooldown) in (int, str) else 3600
+    prompts = _group(raw, "prompt_config")
+    rules = {
+        key: text.strip() if isinstance(text := prompts.get(key), str) and len(text) <= MAX_PROMPT_RULE_CHARS else ""
+        for key in PROMPT_KEYS
+    }
     reference_compress_raw = _group(raw, "reference_compress_config")
     style = _style(optimizer.get("optimizer_style", "default(通用)"))
     checkin_min = max(0, int(quota_raw.get("daily_checkin_quota_min", 1) or 0))
@@ -321,7 +332,14 @@ def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
             mode="vision" if decision.get("mode") == "vision" else "tags",
             max_dynamic=max(1, min(8, _int_or_default(decision.get("max_dynamic"), 2))),
             skip_with_external=_bool_or_default(decision.get("skip_with_external"), True),
+            prompt=rules["decision"],
         ),
+        finished_library=FinishedLibraryConfig(
+            enable=_bool_or_default(finished.get("enable"), False),
+            cooldown_seconds=max(0, min(604800, cooldown)),
+        ),
+        prompt_rules=rules,
+        smart_parameters=_bool_or_default(optimizer.get("smart_parameters"), False),
         optimizer_enabled=bool(optimizer.get("enable_optimizer", True)),
         optimize_plain_draw=bool(optimizer.get("optimize_plain_draw", False)),
         optimizer_provider_id=str(optimizer.get("optimizer_provider_id", "")).strip(),
@@ -433,24 +451,3 @@ def style_arg_consumed(cfg: RuntimeConfig, *, use_optimizer: bool) -> bool:
     留着只会让 `/画` 之类的直连路径多一个看不见的状态。
     """
     return bool(use_optimizer or cfg.fallback_style_injection)
-
-
-def persona_provider_settings(umo_config: Any, default_config: Any) -> dict:
-    """人设解析用的 provider_settings，与主链 LLM 请求的实际数据源对齐。
-
-    AstrBot 4.27.x 主链 `_decorate_llm_request`：
-
-        cfg = config.provider_settings or context.get_config(umo=...).get("provider_settings", {})
-
-    `config.provider_settings` 是 pipeline 按 UMO 路由（umop_config_routing）命中的
-    配置文件快照，回退分支 `get_config(umo)` 同样是会话命中配置（acm.get_conf 未命中
-    时才内部回退默认配置）——两个分支都不读全局默认配置。多配置文件场景下默认配置与
-    会话命中配置的 default_personality 不同，插件侧必须用同一数据源，否则 Persona 任务
-    会解析成默认配置的人设（如本插件历史上「全局优先」导致的错位）。
-
-    等价实现：优先 umo_config（会话命中配置），仅当其为 None（调用方未取到）时才
-    回退 default_config；会话命中配置存在但 provider_settings 为空时返回空 dict，
-    与主链行为一致（不吞回全局默认）。
-    """
-    source = umo_config if umo_config is not None else default_config
-    return (source or {}).get("provider_settings", {}) or {}

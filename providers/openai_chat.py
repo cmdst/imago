@@ -33,7 +33,7 @@ class OpenAIChatAdapter(ProviderAdapter):
             self._debug(
                 "参数 忽略 api_type=openai_chat key=size reason=no_container",
             )
-        decision = self.thinking_decision()
+        decision = self.thinking_decision(request)
         if decision.applied:
             for key in self._thinking_conflicts:
                 if key in params:

@@ -108,6 +108,8 @@ class SchemaShapeTests(unittest.TestCase):
                 "providers",
                 "optimizer_config",
                 "reference_decision_config",
+                "finished_library_config",
+                "prompt_config",
                 "image_review_config",
                 "quota_config",
                 "task_config",

@@ -24,7 +24,9 @@ const state={
   catalog:{version:1,api_types:[],groups:[],thinking_values:[],thinking_labels:{}},
   chatProviders:[], settingsChatProviders:[], decisionProviders:[], config:{}, settingsBaseline:{},settingsEdits:new Map(),settingsLoaded:false,settingsSub:'optimizer',
   view:'playground', personaSourceFilter:'all', personaReferences:new Map(),taskFilter:'all', taskThumbs:new WeakMap(), quotasLoaded:false,
-  pg:{scene:null,mode:'t2i',prompt:'',nodeId:'auto',styleOverride:'',ratio:'1:1',mainPersona:'',companions:[],i2iFiles:[],useOptimizer:true,useBaidu:false,busy:false,result:null,inspection:null,error:'',status:'就绪',restoreNotice:''},
+  pg:{scene:null,mode:'t2i',prompt:'',nodeId:'auto',styleOverride:'',ratio:'',size:'',thinking:'',mainPersona:'',companions:[],i2iFiles:[],useOptimizer:true,useBaidu:false,busy:false,result:null,inspection:null,error:'',status:'就绪',restoreNotice:''},
+  prompts:[],promptEdits:new Map(),promptSaving:false,promptLoading:false,promptError:'',modelTests:new Map(),
+  finished:[],finishedWrites:new Map(),finishedThumbs:new Map(),finishedLoading:false,
   presets:[],presetId:'',presetLoading:false,presetLoaded:false,presetError:'',
   dirty:false,quotaDirty:false,quotaSaving:false,quotas:[],quotaPolicy:{},deletedQuotaIds:new Set(),quotaSort:{key:'user_id',direction:'asc'},
   rebuilding:false,selectedReferences:new Set(),expanded:new Set(),warnings:[],bindings:null,providersLoaded:false,
@@ -1250,7 +1252,9 @@ async function saveQuotas(){
   const VIEW_META = {
     playground: ["创作测试台", "组织场景与角色，核对送往绘图节点的图文。"],
     personas: ["人设与素材库", "卡片式角色管理、外观摘要编辑与拖拽式参考图素材库"],
-    tasks: ["任务画廊", "可视化查看近期生图任务、交付结果图与错误排障信息"],
+    tasks: ["任务画廊", "查看交付结果与生成时间线，收录成图或回到测试台。"],
+    finished: ["成图素材库", "管理从画廊收录的成图，按当次角色与场景标注复用。"],
+    prompts: ["提示词设置", "分组编辑管线模板。这里的草稿与其他配置分开保存。"],
     providers: ["绘图节点", "管理生图渠道、主节点优先级、即点即存开关与只读模型探测"],
     review: ["成图审查", "在交付前检查图像，设置重绘次数与未通过时的处理方式。"],
     quotas: ["额度与名单", "统一管理每日额度、签到区间、黑白名单与用户余额明细"],
@@ -1263,10 +1267,210 @@ async function saveQuotas(){
           <div class="toggle-label">${esc(label)} ${badge}</div>
           <div class="toggle-desc">${esc(desc)}</div>
         </div>
-        <label class="switch"><input type="checkbox" data-cfg-bool="${id}" aria-label="${esc(label)}" ${checked ? 'checked' : ''}><span class="switch-track"></span><span class="switch-thumb"></span></label>
+        <label class="switch"><input type="checkbox" data-cfg-bool="${id}" data-setting="${id}" aria-label="${esc(label)}" ${checked ? 'checked' : ''}><span class="switch-track"></span><span class="switch-thumb"></span></label>
       </div>
     `;
   }
+
+// 模板与其他设置共用同一份已保存快照，但不共用草稿和提交范围。
+function isPromptField(path){
+  return path==='optimizer_config.optimizer_prompt'||path==='reference_fallback_config.caption_prompt'||
+    /^prompt_config\.[a-z][a-z0-9_]*$/.test(path);
+}
+function validPrompt(item){
+  return ['title','group','help','default','field'].every(k=>typeof item?.[k]==='string')&&isPromptField(item.field)&&
+    typeof settingAt(state.settingsBaseline,item.field)==='string'&&Array.isArray(item.tokens)&&
+    item.tokens.every(t=>typeof t?.label==='string'&&typeof t.token==='string'&&t.token);
+}
+function promptValue(path){return state.promptEdits.get(path)??settingAt(state.settingsBaseline,path)}
+function updatePromptBar(){
+  const count=state.promptEdits.size, status=$('#prompts-status');
+  const busy=state.promptSaving||state.promptLoading;
+  $('#prompts-list').inert=state.promptSaving;
+  $('#prompts-save').disabled=!count||busy||Boolean(state.configSaving);
+  $('#prompts-discard').disabled=!count||busy;
+  $('#prompts-retry').hidden=busy||state.prompts.length>0;
+  $('#badge-prompts').hidden=!count;$('#badge-prompts').textContent=`草稿 ${count}`;
+  status.classList.toggle('summary-error',Boolean(state.promptError));
+  status.textContent=state.promptError||(state.promptLoading?'正在读取提示词…':state.promptSaving?'正在保存提示词…':
+    count?`有 ${count} 项草稿。保存提示词不会提交其他配置。`:'留空跟随内置默认。点击每个模板右上角的 ? 查看上下文并插入占位符。');
+}
+function renderPrompts(){
+  const groups=[...new Set(state.prompts.map(item=>item.group))];
+  $('#prompt-index').innerHTML=groups.map((name,i)=>`<button type="button" class="btn btn-sm" data-prompt-group="${i}">${esc(name)}</button>`).join('');
+  $('#prompts-list').innerHTML=groups.map((name,i)=>`<section class="card prompt-group" aria-labelledby="prompt-group-${i}">
+    <h2 class="card-title" tabindex="-1" id="prompt-group-${i}">${esc(name)}</h2>
+    ${state.prompts.filter(item=>item.group===name).map(({field,title})=>`<div class="prompt-field" data-prompt-field="${attr(field)}">
+      <div class="row prompt-row"><label class="field-label" for="prompt-${field}">${esc(title)}</label>
+        <button class="btn btn-sm prompt-help" type="button" data-prompt-help aria-haspopup="dialog" aria-label="${attr(title)}：说明与占位符">?</button></div>
+      <textarea id="prompt-${field}" class="textarea" rows="5" spellcheck="false" placeholder="使用内置默认提示词"></textarea>
+      <div class="row prompt-row"><span class="hint" data-prompt-status></span>
+        <div class="row"><button type="button" class="btn btn-sm" data-prompt-fill>填入默认</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-prompt-reset>恢复默认</button></div></div>
+    </div>`).join('')}
+  </section>`).join('');
+  for(const field of $('#prompts-list').querySelectorAll('[data-prompt-field]')){
+    field.querySelector('textarea').value=promptValue(field.dataset.promptField);
+    paintPromptField(field);
+  }
+  updatePromptBar();
+}
+function paintPromptField(field){
+  const path=field.dataset.promptField, edited=state.promptEdits.has(path);
+  const label=field.querySelector('[data-prompt-status]');
+  label.classList.toggle('modified',edited);
+  label.textContent=(edited?'草稿 · ':'')+(promptValue(path)?.trim()?'自定义':'跟随内置默认');
+}
+function editPrompt(textarea){
+  const field=textarea.closest('[data-prompt-field]'),path=field.dataset.promptField;
+  if(state.promptSaving||!state.prompts.some(item=>item.field===path))return;
+  if(textarea.value===settingAt(state.settingsBaseline,path))state.promptEdits.delete(path);
+  else state.promptEdits.set(path,textarea.value);
+  state.promptError='';paintPromptField(field);updatePromptBar();
+}
+async function loadPrompts(){
+  if(state.promptLoading||state.promptSaving||state.prompts.length)return;
+  state.promptLoading=true;state.promptError='';updatePromptBar();
+  try{
+    if(!state.settingsLoaded)await loadSettings();
+    const result=await apiGet('prompts'), items=result.prompts;
+    if(!result.success)throw new Error(result.message);
+    if(!Array.isArray(items)||!items.length||!items.every(validPrompt)||new Set(items.map(item=>item.field)).size!==items.length)
+      throw new Error('提示词目录与当前配置不一致，请重新读取。');
+    state.prompts=items;renderPrompts();
+  }catch(error){state.promptError=error.message||'提示词读取失败，请重试。'}
+  finally{state.promptLoading=false;updatePromptBar()}
+}
+
+function promptAction(button){
+  const field=button.closest('[data-prompt-field]');
+  const item=state.prompts.find(p=>p.field===field.dataset.promptField);
+  if(!item||state.promptSaving)return;
+  const textarea=field.querySelector('textarea');
+  if(button.dataset.promptHelp===undefined){
+    textarea.value=button.dataset.promptFill!==undefined?item.default:'';
+    editPrompt(textarea);textarea.focus();return;
+  }
+  const start=textarea.selectionStart, end=textarea.selectionEnd;
+  return openModal({title:item.title,desc:item.help,readOnly:true,
+    content:`<div class="field"><strong>动态上下文</strong>
+      <p class="card-sub">下列占位符在运行时替换。点击可插入光标处，或替换已选文字。</p>
+      <div class="row prompt-tokens">${item.tokens.map(t=>`<button type="button" class="btn" data-prompt-token="${attr(t.token)}">${esc(t.label)} <code>${esc(t.token)}</code></button>`).join('')||'此模板没有可插入的占位符。'}</div></div>
+      <div><strong>内置默认提示词</strong><pre class="pi-final">${esc(item.default)}</pre>
+        <p class="card-sub">「填入默认」复制当前版本的模板，便于修改。「恢复默认」清空自定义内容，以后跟随插件更新。保存后生效。</p></div>`,
+    setup:()=>{
+      for(const option of $('#modal-content').querySelectorAll('[data-prompt-token]')){
+        option.addEventListener('click',()=>{
+          finishModal(false);textarea.focus();
+          textarea.setRangeText(option.dataset.promptToken,start,end,'end');editPrompt(textarea);
+        });
+      }
+    }});
+}
+async function savePrompts(){
+  if(!state.promptEdits.size||state.promptSaving||state.configSaving)return;
+  const settings={};
+  for(const [path,value] of state.promptEdits)putSetting(settings,path,value);
+  state.promptSaving=true;state.promptError='';updateSaveBar();
+  try{
+    const result=await apiPost('settings/save',{settings}),receipt=result.data??result;
+    if(!result.success||receipt.success!==true||receipt.ok===false)throw new Error(result.message||receipt.message||'保存提示词失败。');
+    // 只合并已确认的几个字段，保留其他配置草稿和并发开关的最新值。
+    for(const [path,value] of state.promptEdits){
+      if(settingAt(receipt.settings||{},path)!==value)throw new Error('提示词未按预期保存，请核对后重试。');
+    }
+    for(const [path,value] of state.promptEdits){
+      putSetting(state.settingsBaseline,path,value);putSetting(state.config,path,value);
+    }
+    state.promptEdits.clear();invalidatePlayground();
+    for(const field of $('#prompts-list').querySelectorAll('[data-prompt-field]'))paintPromptField(field);
+    notify('提示词已保存。');
+  }catch(error){state.promptError=`${error.message||'保存提示词失败。'} 草稿已保留。`;notify(state.promptError,true)}
+  finally{state.promptSaving=false;updateSaveBar()}
+}
+async function discardPrompts(){
+  if(state.promptSaving||!state.promptEdits.size||!await confirmAction('放弃本页所有提示词草稿？其他配置不受影响。','放弃草稿'))return;
+  state.promptEdits.clear();state.promptError='';renderPrompts();
+}
+
+// 模型测试只取当前草稿里和本用途有关系的选择，不提交系统设置。
+function modelRequest(purpose){
+  const {optimizer_config:o,reference_decision_config:d,image_review_config:r}=state.config;
+  if(purpose==='optimizer')return {purpose,provider_id:o.optimizer_provider_id||''};
+  if(purpose==='vision')return {purpose,provider_id:o.vision_provider_id||''};
+  if(purpose==='decision')return {purpose,provider_id:d.provider_id,mode:d.mode};
+  if(purpose==='review')return {purpose,provider_id:r.provider_id,decision_provider_id:d?.provider_id||''};
+}
+function modelControl(purpose,label,id){
+  return `<div class="field model-field"><span class="field-label">${label}</span>
+    <div class="model-line"><div id="${id}"></div>
+    <button type="button" class="btn" data-model-test="${purpose}" aria-label="测试模型：${label}">测试模型</button></div>
+    <span role="status" class="card-sub" data-model-result="${purpose}"></span></div>`;
+}
+function paintModelTest(purpose){
+  const probe=state.modelTests.get(purpose);
+  if(!probe)return;
+  if(probe.key!==JSON.stringify(modelRequest(purpose)))state.modelTests.delete(purpose);
+  const active=state.modelTests.get(purpose);
+  const button=$(`[data-model-test="${purpose}"]`),result=$(`[data-model-result="${purpose}"]`);
+  if(!button||!result)return;
+  button.disabled=Boolean(active?.pending);button.setAttribute('aria-busy',String(button.disabled));
+  button.textContent=button.disabled?'测试中…':'测试模型';
+  result.classList.toggle('summary-error',Boolean(active?.failed));
+  result.classList.toggle('model-passed',Boolean(active&&!active.failed&&!active.pending));
+  result.textContent=active?.message||'';
+}
+async function testModel(purpose){
+  const body=modelRequest(purpose);
+  if(!body||state.modelTests.get(purpose)?.pending)return;
+  const probe={pending:true,key:JSON.stringify(body),message:'正在测试当前选择…'};
+  state.modelTests.set(purpose,probe);paintModelTest(purpose);
+  try{
+    const result=await apiPost('models/test',body);
+    const {online,elapsed_ms:ms,vision,message}=result;
+    probe.failed=!result.success||online!==true||vision===false;
+    const pieces=[online===true?'在线':online===false?'离线':'未确认在线状态'];
+    if(Number.isFinite(ms)&&ms>=0)pieces.push(`${ms} ms`);
+    pieces.push(vision===true?'视觉验证通过':vision===false?'视觉验证失败':'未验证视觉');
+    if(message)pieces.push(message);
+    probe.message=pieces.join(' · ');
+  }catch(error){probe.failed=true;probe.message=`测试失败：${error.message||'未收到有效回执。'}`}
+  finally{probe.pending=false;if(state.modelTests.get(purpose)===probe)paintModelTest(purpose)}
+}
+
+const COMPRESSION_PRESETS={
+  fast:{label:'极速省流',max_edge:1024,jpeg_quality:75,target_mb:0.0625,min_mb:0.015625},
+  balanced:{label:'均衡推荐',max_edge:1536,jpeg_quality:85,target_mb:0.125,min_mb:0.03125},
+  quality:{label:'高清保真',max_edge:2560,jpeg_quality:95,target_mb:0.5,min_mb:0.125}
+};
+const COMPRESSION_KEYS=['max_edge','jpeg_quality','target_mb','min_mb'];
+function compressionSize(mb){
+  if(!Number.isFinite(mb))return '—';
+  return mb>=1?`${mb} MB`:`${Number((mb*1024).toFixed(3))} KB`;
+}
+function compressionName(config){
+  return Object.keys(COMPRESSION_PRESETS).find(key=>COMPRESSION_KEYS.every(k=>COMPRESSION_PRESETS[key][k]===config[k]));
+}
+function syncCompression(){
+  const config=state.config.reference_compress_config;
+  const name=compressionName(config);
+  for(const option of $('#settings-panel').querySelectorAll('[data-compression]'))setActive(option,option.dataset.compression===name);
+  $('#compression-summary').textContent=`${COMPRESSION_PRESETS[name]?.label||'自定义'} · ${config.max_edge===0?'不缩放':`最长边 ${config.max_edge??'—'} px`} · 质量 ${config.jpeg_quality??'—'}% · 目标 ${compressionSize(config.target_mb)} · 起点 ${compressionSize(config.min_mb)}`;
+  $('#rv-target-mb').textContent=compressionSize(config.target_mb);
+  $('#rv-min-mb').textContent=compressionSize(config.min_mb);
+  $('#rv-max-edge').textContent=config.max_edge===0?'不缩放':`${config.max_edge??'—'}px`;
+  $('#rv-jpeg-q').textContent=`${config.jpeg_quality??'—'}%`;
+}
+function applyCompression(name){
+  if(!Object.hasOwn(COMPRESSION_PRESETS,name)||state.configSaving)return;
+  for(const key of COMPRESSION_KEYS){
+    const path=`reference_compress_config.${key}`,value=COMPRESSION_PRESETS[name][key];
+    editSetting(path,value);
+    const control=$(`[data-cfg-range="${path}"],[data-cfg-num="${path}"]`);
+    control.value=value;control.removeAttribute('aria-invalid');
+  }
+  syncCompression();
+}
 
   function renderSettings(){
     document.querySelectorAll("#settings-sub-seg .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.sub === state.settingsSub));
@@ -1278,25 +1482,24 @@ async function saveQuotas(){
       const o = c.optimizer_config;
       panel.innerHTML = `
         <div class="card stack">
-          <div class="card-head" style="margin-bottom:0"><div><h2 class="card-title">副脑提示词优化与识图配置</h2><p class="card-sub">配置副脑启用范围、默认风格及系统提示词</p></div></div>
+          <div class="card-head" style="margin-bottom:0"><div><h2 class="card-title">副脑提示词优化与识图配置</h2><p class="card-sub">模型测试使用当前选择，可能产生调用费用，不会保存草稿。</p></div></div>
           <div class="grid-3">
             ${toggleHtml("optimizer_config.enable_optimizer","启用副脑优化","在出图前由副脑整理并补全画面描述",o.enable_optimizer)}
             ${toggleHtml("optimizer_config.optimize_plain_draw","普通绘图也走副脑","关闭时仅人设/复杂场景调用副脑",o.optimize_plain_draw)}
             ${toggleHtml("optimizer_config.fallback_style_injection","降级注入风格后缀","副脑失败时自动附加默认风格描述",o.fallback_style_injection)}
           </div>
           <div class="grid-3">
-            <div class="field"><span class="field-label">副脑 Provider</span><div id="set-opt-prov"></div></div>
-            <div class="field"><span class="field-label">Persona 识图 Provider</span><div id="set-vis-prov"></div></div>
+            ${modelControl('optimizer','副脑与文字摘要模型','set-opt-prov')}
+            ${modelControl('vision','视觉打标与视觉摘要模型','set-vis-prov')}
             <div class="field"><span class="field-label">副脑成像基准风格</span><div id="set-opt-style"></div></div>
           </div>
-          <div class="field">
-            <span class="field-label">副脑自定义系统提示词 (optimizer_prompt)</span>
-            <textarea class="textarea" rows="4" data-cfg-str="optimizer_config.optimizer_prompt">${esc(o.optimizer_prompt)}</textarea>
-          </div>
+          <p class="card-sub">视觉打标与视觉摘要需单独指定识图模型。测试视觉能力时会发送一张验证图。</p>
+          ${toggleHtml('optimizer_config.smart_parameters','副脑自动决策参数','即时保存。调用副脑时可建议尺寸与思考强度，手动指定的参数优先。',o.smart_parameters)}
+          <div><button class="btn" type="button" data-open-prompts>编辑副脑等提示词</button></div>
         </div>
       `;
       renderCustomSelect($("#set-opt-prov"), chatOptions(o.optimizer_provider_id), o.optimizer_provider_id, v=>editSetting('optimizer_config.optimizer_provider_id',v));
-      renderCustomSelect($("#set-vis-prov"), chatOptions(o.vision_provider_id), o.vision_provider_id, v=>editSetting('optimizer_config.vision_provider_id',v));
+      renderCustomSelect($("#set-vis-prov"), providerOptions(o.vision_provider_id,state.settingsChatProviders,'未指定识图模型'), o.vision_provider_id, v=>editSetting('optimizer_config.vision_provider_id',v),'视觉打标与视觉摘要模型');
       renderCustomSelect($("#set-opt-style"), STYLE_OPTS, o.optimizer_style, v=>editSetting('optimizer_config.optimizer_style',v));
     }
 
@@ -1339,13 +1542,13 @@ async function saveQuotas(){
             ${toggleHtml('reference_decision_config.enable','启用参考图决策','开关即时保存。预览和出图都可能调用决策模型并产生费用。',rd.enable)}
             ${toggleHtml('reference_decision_config.skip_with_external','有外部图时跳过决策','避免覆盖仿拍需求。不影响核心必传图和手动载入的场景。',rd.skip_with_external!==false)}
             <div class="grid-3">
-              <div class="field"><span class="field-label">决策 Provider</span><div id="set-decision-provider"></div></div>
+              ${modelControl('decision','决策 Provider','set-decision-provider')}
               <div class="field"><span class="field-label">决策方式</span><div id="set-decision-mode"></div></div>
               <label class="field"><span class="field-label">服装上限（1–8 张）</span>
                 <input class="input" type="number" min="1" max="8" step="1" required data-cfg-num="reference_decision_config.max_dynamic" value="${esc(rd.max_dynamic)}">
               </label>
             </div>
-            <p class="card-sub">标签模式读取标注和场景简介。视觉直选需选择支持图片的聊天模型，会发送候选缩略图；不支持或调用失败时回退到标签决策。</p>
+            <p class="card-sub">测试使用当前模型和决策方式，可能计费。标签模式读取标注和场景简介。视觉直选需选择支持图片的聊天模型，会发送候选缩略图；不支持或调用失败时回退到标签决策。</p>
           </div>`:''}
           <div class="card stack">
             <div class="card-head" style="margin-bottom:0"><div><h2 class="card-title">参考图压缩管线 <span class="pill good">强烈建议开启</span></h2><p class="card-sub">避免多张原图走代理上行时触碰 180s 节点超时</p></div></div>
@@ -1353,18 +1556,27 @@ async function saveQuotas(){
               ${toggleHtml("reference_compress_config.enable","启用参考图压缩","按最长边与目标体积自动压缩上行参考图",rc.enable)}
               ${toggleHtml("reference_compress_config.keep_alpha","保留透明通道","开启后 PNG 透明图不转为 JPEG",rc.keep_alpha)}
             </div>
+            <div class="compression-choices" role="group" aria-label="参考图压缩档位">
+              ${Object.entries(COMPRESSION_PRESETS).map(([name,preset])=>`<button type="button" class="btn" data-compression="${name}">
+                <strong>${preset.label}</strong><span>${preset.max_edge} px · ${compressionSize(preset.target_mb)}</span></button>`).join('')}
+            </div>
+            <p class="card-sub" id="compression-summary" role="status"></p>
+            <details id="compression-advanced">
+            <summary>高级参数</summary>
             <div class="grid-2">
               <div class="field">
                 <span class="field-label">最长边上限（像素）</span>
-                <div class="range-row"><input type="range" min="0" max="4096" step="1" data-cfg-range="reference_compress_config.max_edge" value="${esc(rc.max_edge)}"><span class="range-val" id="rv-max-edge">${esc(rc.max_edge)}px</span></div>
+                <div class="range-row"><input type="range" aria-label="最长边上限（像素）" min="0" max="4096" step="1" data-cfg-range="reference_compress_config.max_edge" value="${esc(rc.max_edge)}"><span class="range-val" id="rv-max-edge">${esc(rc.max_edge)}px</span></div>
               </div>
               <div class="field">
                 <span class="field-label">JPEG 起始质量</span>
-                <div class="range-row"><input type="range" min="40" max="95" step="1" data-cfg-range="reference_compress_config.jpeg_quality" value="${esc(rc.jpeg_quality)}"><span class="range-val" id="rv-jpeg-q">${esc(rc.jpeg_quality)}%</span></div>
+                <div class="range-row"><input type="range" aria-label="JPEG 起始质量" min="40" max="95" step="1" data-cfg-range="reference_compress_config.jpeg_quality" value="${esc(rc.jpeg_quality)}"><span class="range-val" id="rv-jpeg-q">${esc(rc.jpeg_quality)}%</span></div>
               </div>
-              <div class="field"><span class="field-label">目标体积（MB）</span><input type="number" step="any" class="input" data-cfg-num="reference_compress_config.target_mb" value="${esc(rc.target_mb)}"></div>
-              <div class="field"><span class="field-label">触发压缩起点（MB）</span><input type="number" step="any" class="input" data-cfg-num="reference_compress_config.min_mb" value="${esc(rc.min_mb)}"></div>
+              <label class="field"><span class="field-label">目标体积（MB）<span id="rv-target-mb"></span></span><input type="number" min="0.03125" max="2" step="any" required class="input" data-cfg-num="reference_compress_config.target_mb" value="${esc(rc.target_mb)}"></label>
+              <label class="field"><span class="field-label">触发压缩起点（MB）<span id="rv-min-mb"></span></span><input type="number" min="0" max="1" step="any" required class="input" data-cfg-num="reference_compress_config.min_mb" value="${esc(rc.min_mb)}"></label>
             </div>
+            <p class="card-sub">最长边设为 0 时不缩放。低于起点的图片跳过压缩。1 MB = 1024 KB。选择档位会替换以上四项。</p>
+            </details>
           </div>
 
           <div class="card stack">
@@ -1378,10 +1590,11 @@ async function saveQuotas(){
               <div class="field"><span class="field-label">降级说明字数上限</span><input type="number" class="input" data-cfg-num="reference_fallback_config.caption_max_chars" value="${esc(rf.caption_max_chars)}"></div>
               <div class="field"><span class="field-label">降级阶段超时（秒）</span><input type="number" class="input" data-cfg-num="reference_fallback_config.timeout_seconds" value="${esc(rf.timeout_seconds)}"></div>
             </div>
-            <div class="field"><span class="field-label">降级识图提示词</span><textarea class="textarea" rows="3" data-cfg-str="reference_fallback_config.caption_prompt">${esc(rf.caption_prompt)}</textarea></div>
+            <div><button class="btn" type="button" data-open-prompts>编辑降级识图等提示词</button></div>
           </div>
         </div>
       `;
+      syncCompression();
       if(rd){
         const modes=[{value:'tags',label:'标签极速决策'},{value:'vision',label:'视觉直选'}];
         const options=providerOptions(rd.provider_id,state.decisionProviders,'宿主默认决策');
@@ -1437,6 +1650,7 @@ async function saveQuotas(){
         </div>
       `;
     }
+    for(const purpose of state.modelTests.keys())paintModelTest(purpose);
     for(const input of panel.querySelectorAll('[data-cfg-str],[data-cfg-top]')){
       const key=input.dataset.cfgStr||input.dataset.cfgTop;
       if(SECRET_SETTING.has(key)||key==='proxy_url'){
@@ -1490,7 +1704,7 @@ function renderProvider(item,index){
         <label class="field"><span class="field-label">备用模型（每行一个）</span><textarea class="textarea input-mono" rows="2" data-field="available_models">${esc(lineList(item.available_models).join('\n'))}</textarea></label>
         ${input('fallback_order','回退顺序（小者先试）','number','step="1"')}
         ${parameter('timeout','单次超时（秒）','至少 10 秒，须为整数。')}
-        ${parameter('reference_image_limit','参考图上限（0 = 不限）')}
+        ${parameter('reference_image_limit','单次绘图参考图总上限（0 = 不限，非单人张数）')}
         ${parameter('default_size','默认尺寸（可留空）',defaultSizeHint(item.api_type))}
       </div></details>
       <div class="row" style="justify-content:space-between;padding-top:6px;border-top:1px solid var(--border)">
@@ -1585,8 +1799,8 @@ function renderReview(){
   };
   panel.innerHTML=`<div class="card stack review-settings">
       ${toggleHtml('image_review_config.enable','启用成图审查','发送前将成图交给审查模型。审查与重绘可能产生额外费用。',c.enable)}
-      <div class="field"><span class="field-label">审查模型</span><div id="set-review-provider"></div>
-        <span class="card-sub">选择支持识图的模型。留空时复用参考图决策模型。</span></div>
+      ${modelControl('review','审查模型','set-review-provider')}
+      <p class="card-sub">选择支持识图的模型。留空时复用参考图决策模型。测试使用当前选择并发送验证图，可能计费。</p>
       <div class="grid-2">
         ${number('timeout_seconds','秒')}
         ${number('network_retries','次')}
@@ -1610,13 +1824,14 @@ function renderReview(){
         ${number('max_redraws','次')}
       </div>
     </div>`;
+  paintModelTest('review');
   // 目录同时支持专用决策和视觉聊天模型，重复的 ID 只呈现一次。
   const providers=new Map([...state.settingsChatProviders,...state.decisionProviders].map(item=>[item.id,item]));
   renderCustomSelect($('#set-review-provider'),providerOptions(c.provider_id,[...providers.values()],'复用参考图决策模型'),c.provider_id,v=>editSetting('image_review_config.provider_id',v),'审查模型');
 }
 function refreshSettingsViews(){
   updateSidebarStatus();
-  renderSettings();renderQuotaPolicy();renderReview();
+  renderSettings();renderQuotaPolicy();renderReview();renderFinishedPolicy();
   if(state.view==='playground')renderPlayground();
 }
 function applySettings(result){
@@ -1631,6 +1846,9 @@ function applySettings(result){
       throw new Error('系统设置回执缺少有效的参考图决策配置或模型列表。');
     }
   }
+  const policy=data.settings.finished_library_config;
+  if((policy!==undefined||state.settingsBaseline.finished_library_config!==undefined)&&
+    (typeof policy?.enable!=='boolean'||!validCooldown(policy.cooldown_seconds)))throw new Error('系统设置回执缺少有效的成图素材库配置。');
   const review=data.settings.image_review_config;
   if(review!==undefined||state.settingsBaseline.image_review_config!==undefined){
     const problem=reviewConfigError(review);if(problem)throw new Error(problem);
@@ -1652,8 +1870,9 @@ function loadSettings(){
   return settingsLoad;
 }
 function editSetting(path,value){
-  if(!state.settingsLoaded||state.configSaving)return;
+  if(!state.settingsLoaded||state.configSaving||isPromptField(path))return;
   putSetting(state.config,path,value);
+  if(path.endsWith('provider_id')||path==='reference_decision_config.mode')for(const purpose of state.modelTests.keys())paintModelTest(purpose);
   const original=settingAt(state.settingsBaseline,path);
   const same=JSON.stringify(value)===JSON.stringify(original)||(SECRET_SETTING.has(path)&&(!value||value===MASKED_SECRET))||(path.startsWith('baidu_config.clear_')&&!value);
   if(same)state.settingsEdits.delete(path);else state.settingsEdits.set(path,value);
@@ -1685,6 +1904,7 @@ function toggleSettingsField(target,path){
   }).then(()=>refreshSettingDependencies());
 }
 function settingSwitchTarget(path){
+  if(path==='finished_library_config.enable')return $('#finished-enable');
   if(path.startsWith('quota_config.')){
     const id=Object.keys(QUOTA_CONTROLS).find(id=>'quota_config.'+QUOTA_CONTROLS[id]===path);
     return id?$('#'+id):null;
@@ -1755,6 +1975,9 @@ async function saveSettings(){
       notify('合照同行上限请填写 1 到 5 之间的整数。',true);
       $(`[data-cfg-num="${key}"]`)?.focus();return false;
     }
+    if(key==='finished_library_config.cooldown_seconds'&&!validCooldown(value)){
+      notify('同会话冷却请填写 0 到 604800 之间的整数秒。',true);$('#finished-cooldown').focus();return false;
+    }
     if(key==='reference_decision_config.max_dynamic'&&!validDynamicLimit(value)){
       notify('请将参考图决策的动态补选上限设为 1 到 8 之间的整数。',true);
       $(`[data-cfg-num="${key}"]`)?.focus();return false;
@@ -1768,6 +1991,8 @@ async function saveSettings(){
   if(!result.success)throw new Error(result.message||'保存系统设置失败。');
   const settings=(result.data??result).settings;
   if(payload.persona_config&&settings?.persona_config?.max_companions!==payload.persona_config.max_companions)throw new Error('合照上限未按预期保存，请核对后重试。');
+  if(payload.finished_library_config&&settings?.finished_library_config?.cooldown_seconds!==payload.finished_library_config.cooldown_seconds)
+    throw new Error('同会话冷却未按预期保存，请核对后重试。');
   const saved=settings?.image_review_config;
   if(Object.entries(payload.image_review_config||{}).some(([k,v])=>saved?.[k]!==v))throw new Error('审查设置未按预期保存，请核对后重试。');
   applySettings(result);
@@ -1775,10 +2000,10 @@ async function saveSettings(){
   return true;
 }
 async function saveAll(){
-  if(state.configSaving||providerWriteBusy()||state.pendingToggles.size||state.quotaSaving)return;
+  if(state.configSaving||state.promptSaving||providerWriteBusy()||state.pendingToggles.size||state.quotaSaving)return;
   if(!(state.dirty||state.settingsEdits.size||state.quotaDirty))return;
   if(state.dirty&&!checkProviderParameters())return;
-  const views=[$('#view-providers'),$('#view-settings'),$('#view-review'),$('#view-quotas')];
+  const views=[$('#view-providers'),$('#view-settings'),$('#view-review'),$('#view-quotas'),$('#finished-policy')];
   state.configSaving=true;views.forEach(el=>{el.inert=true});updateSaveBar();
   try{
     // Policy before balances ensures removals are evaluated against the new lists.
@@ -1792,9 +2017,9 @@ async function saveAll(){
   finally{state.configSaving=false;views.forEach(el=>{el.inert=false});updateSaveBar()}
 }
 async function discardAll(){
-  if(state.configSaving||providerWriteBusy()||state.pendingToggles.size||state.quotaSaving)return;
+  if(state.configSaving||state.promptSaving||providerWriteBusy()||state.pendingToggles.size||state.quotaSaving)return;
   if(!await confirmAction('放弃尚未保存的更改？已即时保存的开关不受影响。','放弃更改'))return;
-  const views=[$('#view-providers'),$('#view-settings'),$('#view-review'),$('#view-quotas')];
+  const views=[$('#view-providers'),$('#view-settings'),$('#view-review'),$('#view-quotas'),$('#finished-policy')];
   state.configSaving=true;views.forEach(el=>{el.inert=true});updateSaveBar();
   try{
     if(state.dirty)await loadProviders();
@@ -1811,9 +2036,11 @@ function baiduSecretField(name,value){
 }
 function updateSaveBar(){
   const count=Number(state.dirty)+Number(state.quotaDirty)+state.settingsEdits.size;
-  const disabled=!count||state.configSaving||providerWriteBusy()||state.pendingToggles.size>0||state.quotaSaving;
+  const disabled=!count||state.configSaving||state.promptSaving||providerWriteBusy()||state.pendingToggles.size>0||state.quotaSaving;
   const bar=$('#save-bar');
-  bar.classList.toggle('show',Boolean(count));bar.inert=!count;
+  const visible=Boolean(count)&&state.view!=='prompts';
+  bar.classList.toggle('show',visible);bar.inert=!visible;
+  updatePromptBar();
   $('#save-bar-text').textContent=count?`有 ${count} 处配置修改待保存`:'没有未保存的配置';
   const save=$('#btn-save-all');save.disabled=disabled;save.textContent=state.configSaving?'正在保存…':'保存全部配置';
   $('#btn-discard-all').disabled=disabled;
@@ -1871,12 +2098,11 @@ function renderPlayground(){
   $('#pg-use-opt').checked=pg.useOptimizer;
   $('#pg-use-baidu').checked=pg.useBaidu;
   for(const btn of document.querySelectorAll('[data-mode]'))setActive(btn,btn.dataset.mode===pg.mode);
+  $('#pg-size').value=pg.size;$('#pg-thinking').value=pg.thinking;
   const customRatio=$('#pg-ratio-extra');
   customRatio.hidden=COMMON_RATIOS.includes(pg.ratio);
   customRatio.dataset.ratio=pg.ratio;customRatio.textContent=pg.ratio||'跟随节点';
   for(const btn of document.querySelectorAll('[data-ratio]'))setActive(btn,!btn.hidden&&btn.dataset.ratio===pg.ratio);
-  const restore=$('#pg-restore-notice');
-  restore.textContent=pg.restoreNotice;restore.hidden=!pg.restoreNotice;
   const candidates=committedNodes().filter(item=>item.enabled&&item.complete&&item.id!=='auto');
   let nodeOpts=[{value:'auto',label:`自动${committedPrimary()?`（主节点：${committedPrimary()}）`:''}`}].concat(candidates.map(item=>({value:item.id,label:`${item.id} · ${item.model||catalogLabel(item.api_type)}`})));
   if(!nodeOpts.some(item=>item.value===pg.nodeId))nodeOpts.push({value:pg.nodeId,label:`${pg.nodeId}（当前不可用）`});
@@ -1951,6 +2177,8 @@ function referenceDecisionHtml(decision){
 }
 function renderPlaygroundOutput(){
   const pg=state.pg, result=pg.result;
+  const restore=$('#pg-restore-notice');
+  restore.textContent=pg.restoreNotice;restore.hidden=!pg.restoreNotice;
   const identity=$('#pg-identity-status');
   identity.hidden=!state.settingsLoaded;
   identity.textContent=state.settingsBaseline.task_config?.inject_identity_summary===false?'外观摘要已关闭':'外观摘要已开启';
@@ -1962,16 +2190,19 @@ function renderPlaygroundOutput(){
   const status=$('#pg-status-pill');
   status.textContent=pg.status;status.className=`pill ${pg.error?'danger':pg.busy?'accent':'good'}`;
   $('#pg-overlay').classList.toggle('show',pg.busy==='generate');
-  $('#pg-stage-meta').innerHTML=pg.error?`<p class="task-err" role="alert">${esc(pg.error)}</p>`:result?`
+  // 只有同一次试跑的回执才能同时代表成图与下方参数；重新预览也可能改变决策。
+  const previous=result&&result!==pg.inspection?'<span class="pill warn">上次出图，不对应当前预览</span>':'';
+  $('#pg-stage-meta').innerHTML=previous+(pg.error?`<p class="task-err" role="alert">${esc(pg.error)}</p>`:result?`
     <span class="pill accent">模式：${MODE_LABELS[result.mode]}</span><span class="pill">节点：${esc(result.node_id||'—')}</span>
     <span class="pill">模型：${esc(result.model||'—')}</span><span class="pill good">耗时：${formatElapsed(result.elapsed_ms)}</span>
-    <span class="pill">任务：${esc(result.task_id)}</span>`:'';
+    <span class="pill">任务：${esc(result.task_id)}</span>`:'');
   const data=pg.inspection;
   $('#pg-final-prompt').textContent=data?.final_prompt??'运行预览或试跑后，这里将显示服务端返回的最终提示词。';
   $('#pg-prompt-layers').innerHTML=(data?.layers||[]).map(layer=>{
     const relation=layer.kind==='reference_relation'||layer.tag==='reference_relation';
     return `<div class="pi-layer"${relation?' data-layer="reference_relation"':''}><span class="pi-tag">${esc(layer.tag)}</span><span>${esc(layer.text)}</span></div>`;
   }).join('');
+  $('#pg-parameter-decision').innerHTML=parameterDecisionHtml(data?.parameter_decision);
   $('#pg-reference-decision').innerHTML=assignmentHtml(data)+referenceDecisionHtml(data?.reference_decision);
   const stats=data?.reference_stats;
   $('#pg-payload-stats').innerHTML=stats?`<span>附带参考图：<strong>${stats.count} 张</strong> · 原始 ${stats.raw_kb} KB</span><span class="pill ${stats.count&&!stats.compress_enabled?'warn':'good'}">预估 ${stats.estimated_kb} KB（压缩${stats.compress_enabled?'已开启':'已关闭'}）</span>`:'';
@@ -1979,7 +2210,9 @@ function renderPlaygroundOutput(){
   $('#pg-copy-prompt').disabled=!data?.final_prompt;
 }
 const MODE_LABELS={t2i:'文生图',i2i:'图生图',persona:'人设合照'};
-const COMMON_RATIOS=['1:1','3:4','4:3','16:9','9:16'];
+const PG_SIZE=/^(?:auto|[1-9][0-9]{0,5}\s*[x*×]\s*[1-9][0-9]{0,5})$/i;
+const PG_THINKING=['','off','low','medium','high','max'];
+const COMMON_RATIOS=['','1:1','3:4','4:3','16:9','9:16'];
 const SCENE_RATIO=/^[1-9]\d?:[1-9]\d?$/;
 function sceneStyleOptions(follow){
   return [{value:'',label:follow?`跟随全局（${follow}）`:'跟随全局'},
@@ -2010,7 +2243,10 @@ function playgroundPayload(generate){
   }
   if(pg.mode==='persona'&&pg.companions.some(id=>!state.personas.includes(id)))throw new Error('部分客串角色已不可用，请重新选择。');
   if(pg.nodeId!=='auto'&&!committedNodes().some(item=>item.enabled&&item.complete&&item.id===pg.nodeId))throw new Error('所选绘图节点不可用，请选择其他节点或自动回退。');
-  const payload={mode:pg.mode,prompt:pg.prompt,node_id:pg.nodeId,style_override:pg.styleOverride,ratio:pg.ratio,
+  const size=pg.size.trim().toLowerCase();
+  if(size&&(size.length>64||!PG_SIZE.test(size)||pg.ratio))throw new Error('请指定尺寸（例如 1024x1536 或 auto）或画面比例，不要同时填写。');
+  if(!PG_THINKING.includes(pg.thinking))throw new Error('请选择有效的思考强度。');
+  const payload={mode:pg.mode,prompt:pg.prompt,node_id:pg.nodeId,style_override:pg.styleOverride,ratio:pg.ratio,size,thinking:pg.thinking,
     main_persona_id:pg.mode==='persona'?pg.mainPersona:'',companion_ids:pg.mode==='persona'?[...pg.companions]:[],
     use_optimizer:pg.useOptimizer,reference_images:pg.mode!=='t2i'?pg.i2iFiles.map(({name,data,mime_type})=>({name,data,mime_type})):[]};
   if(pg.scene){payload.scene_preset_id=pg.scene.id;payload.scene_revision=pg.scene.image||''}
@@ -2023,7 +2259,7 @@ function playgroundReply(result,generate){
   const stats=result.reference_stats;
   if((!generate||stats!==undefined)&&(!record(stats)||!['count','raw_kb','estimated_kb'].every(key=>typeof stats[key]==='number'&&Number.isFinite(stats[key])&&stats[key]>=0)||typeof stats.compress_enabled!=='boolean'))throw new Error('服务端未返回有效的参考图统计。');
   if(!generate)return {final_prompt:result.final_prompt,layers:result.layers,reference_stats:stats,reference_decision:result.reference_decision,
-    collage:result.collage,reference_buckets:result.reference_buckets,reference_relation:result.reference_relation};
+    parameter_decision:result.parameter_decision,collage:result.collage,reference_buckets:result.reference_buckets,reference_relation:result.reference_relation};
   const image=safeImageUrl(result.image?.data_url);
   if(!image)throw new Error('测试任务返回的结果不是安全可显示的图片，请查看任务画廊。');
   if(typeof result.task_id!=='string'||!result.task_id||typeof result.node_id!=='string'||typeof result.model!=='string'||!Number.isFinite(result.elapsed_ms))throw new Error('测试任务回执缺少有效元数据，请查看任务画廊。');
@@ -2037,15 +2273,18 @@ async function runPlayground(generate){
   pg.error='';
   try{payload=playgroundPayload(generate)}catch(error){pg.error=error.message;pg.status='请检查输入';renderPlaygroundOutput();return}
   pg.busy=generate?'generate':'preview';pg.status=generate?'生成中…':'组装提示词…';
-  if(generate){pg.result=null;$('#pg-overlay-text').textContent='正在运行绘图管线…'}
+  if(generate){pg.restoreNotice='';pg.result=null;$('#pg-overlay-text').textContent='正在运行绘图管线…'}
   renderPlaygroundOutput();
   try{
     const response=await apiPost(generate?'playground/generate':'playground/preview-prompt',payload);
     const data=playgroundReply(response,generate);
     if(generate)pg.result={...data,mode:payload.mode};
-    if(revision===pg.revision){pg.inspection=data;pg.status=generate?'出图完成':'提示词已预览'}
-    else{pg.status=generate?'上次试跑已完成':'预览输入已更改';notify('输入已更改，请重新预览以查看当前提示词。')}
-    if(!generate)notify('提示词预览完成，未调用生图节点。');
+    if(revision===pg.revision){
+      pg.inspection=generate?pg.result:data;pg.status=generate?'出图完成':'提示词已预览';
+      if(!generate)notify('提示词预览完成，未调用生图节点。');
+    }else{
+      pg.status=generate?'上次试跑已完成':'预览输入已更改';notify('输入已更改，请重新预览以查看当前提示词。');
+    }
   }catch(error){pg.error=error.message||'测试台请求失败。';pg.status='请求失败'}
   finally{
     pg.busy=false;renderPlaygroundOutput();
@@ -2064,7 +2303,7 @@ async function addPlaygroundFiles(files){
     const result=await Promise.allSettled(files.map(readImageFile));
     if(selectedFiles!==pg.i2iFiles)return; // preset/replay replaced the draft while files were being read
     for(const item of result){
-      if(item.status==='fulfilled')selectedFiles.push(item.value);
+      if(item.status==='fulfilled'){selectedFiles.push(item.value);pg.restoreNotice=''}
       else notify(item.reason?.message||'读取参考图失败。',true);
     }
     invalidatePlayground();renderPlayground();
@@ -2100,7 +2339,10 @@ function restoreScene(scene){
   const pg=state.pg, missing=[];
   pg.mode=Object.hasOwn(MODE_LABELS,scene.mode)?scene.mode:'t2i';
   pg.prompt=typeof scene.prompt==='string'?scene.prompt:'';
-  pg.ratio=scene.ratio===''||SCENE_RATIO.test(scene.ratio)?scene.ratio:'1:1';
+  pg.size=typeof scene.size==='string'&&scene.size.length<=64&&PG_SIZE.test(scene.size)?scene.size:'';
+  pg.thinking=PG_THINKING.includes(scene.thinking)?scene.thinking:'';
+  pg.ratio=!pg.size&&typeof scene.ratio==='string'&&SCENE_RATIO.test(scene.ratio)?scene.ratio:'';
+  if((scene.size&&!pg.size)||(scene.thinking&&!pg.thinking)||(scene.ratio&&!pg.ratio))missing.push('部分画幅或思考参数无效，已忽略，请重新选择。');
   pg.styleOverride=sceneStyle(scene.style_override);
   pg.mainPersona='';pg.companions=[];
   if(pg.mode==='persona'){
@@ -2152,7 +2394,7 @@ function renderPresetControls(){
   status.classList.toggle('field-error',Boolean(state.presetError));
   status.textContent=state.presetError||(state.presetLoading?'正在读取场景预设…':state.presets.length
     ?`共 ${state.presets.length} 项 · 点缩略图载入，载入会替换当前输入。${!tag.hidden?' AI 打标可能计费。':''}`
-    :state.presetLoaded?'还没有预设。新建时可保存当前参数，另配一张场景图。':'等待连接后读取场景预设…');
+    :state.presetLoaded?'还没有预设。可保存提示词、比例、风格和角色，另配一张场景图。预设不保存指定尺寸和思考强度。':'等待连接后读取场景预设…');
 }
 function renderPresetLibrary(){
   const options=state.presets.length?[{value:'',label:'管理全部场景'},...state.presets.map(item=>({value:item.id,label:item.name}))]:[];
@@ -2257,7 +2499,7 @@ function openPresetEditor(preset){
       <div class="field"><span class="field-label">主角色（可选）</span><div id="preset-main"></div></div>
       <div class="field"><span class="field-label">客串角色（可选）</span><div class="chip-list" id="preset-companions"></div></div>
     </div>`;
-  return openModal({title:preset?'编辑场景预设':'新建场景预设',desc:'提示词和场景图至少保留一项。保存后可为未标注的图片进行 AI 打标。',
+  return openModal({title:preset?'编辑场景预设':'新建场景预设',desc:'提示词和场景图至少保留一项。预设不保存指定尺寸和思考强度，载入时会清空这两项。保存后可为未标注的图片进行 AI 打标。',
     confirmText:'保存预设',inputPlaceholder:'场景名称',defaultValue:preset?.name||'',content,
     setup:()=>{
       const preview=$('#preset-preview'), file=$('#preset-file'), status=$('#preset-file-status');
@@ -2317,6 +2559,121 @@ function deleteSelectedPreset(){
     }});
 }
 
+// 成图素材按服务端 ID 写入，不从画廊顺序或当前角色列表推断归属。
+function validCooldown(seconds){return Number.isInteger(seconds)&&seconds>=0&&seconds<=604800}
+function renderFinishedPolicy(){
+  const config=state.config.finished_library_config;
+  const toggle=$('#finished-enable'),cooldown=$('#finished-cooldown');
+  const pending=state.pendingToggles.get(toggleKey(['settings'],'finished_library_config.enable'));
+  syncSwitch(toggle,pending?.value??Boolean(config?.enable),Boolean(pending));
+  toggle.disabled=!config||Boolean(pending);cooldown.disabled=!config;
+  cooldown.value=config?.cooldown_seconds??'';
+  cooldown.setAttribute('aria-invalid',String(Boolean(config)&&!validCooldown(config.cooldown_seconds)));
+}
+function validFinished(item){
+  return typeof item?.id==='string'&&item.id&&typeof item.enabled==='boolean'&&typeof item.note==='string'&&
+    (item.cast_known===undefined||typeof item.cast_known==='boolean')&&
+    ['cast','tags'].every(k=>Array.isArray(item[k])&&item[k].every(v=>typeof v==='string'));
+}
+function finishedCast(item){return item.cast_known===false?'角色未记录 · 仅归档':item.cast.join('、')||'无角色'}
+function finishedCard(item){
+  const id=attr(item.id),op=state.finishedWrites.get(item.id),disabled=op?'disabled':'';
+  const date=Number.isFinite(item.created_at)?new Date(item.created_at*1000).toLocaleDateString('zh-CN'):'';
+  const label=finishedCast(item);
+  return `<article class="task-card" data-finished-id="${id}">
+    <div class="task-media"><span class="hint">读取缩略图…</span><img hidden alt="${attr(label)} 的成图缩略图"></div>
+    <div class="task-body"><div class="row finished-heading"><strong>${esc(label)}</strong>
+      <label class="row finished-switch">${item.enabled?'已启用':'已停用'}<span class="switch">
+        <input type="checkbox" data-finished-toggle="${id}" aria-label="启用成图：${attr(label)}" ${item.enabled?'checked':''} ${op||item.cast_known===false?'disabled':''}>
+        <span class="switch-track"></span><span class="switch-thumb"></span></span></label></div>
+      <span class="hint">${esc(date)}${item.cast_known===false?' · 无法确认角色，不能启用':needsTags(item)?' · 标注后才可匹配':''}</span>
+      ${referenceCaption(item)}
+      <div class="row finished-actions">
+        <button type="button" class="btn btn-sm" data-finished-edit="${id}" ${disabled}>编辑标注</button>
+        <button type="button" class="btn btn-sm" data-finished-tag="${id}" aria-describedby="finished-ai-hint" ${op||!needsTags(item)?'disabled':''}>${op==='auto-tag'?'打标中…':'AI 视觉打标'}</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-finished-delete="${id}" ${disabled}>删除</button>
+      </div></div></article>`;
+}
+async function showFinishedThumb(card){
+  const id=card.dataset.finishedId, cache=state.finishedThumbs;
+  if(!cache.has(id))cache.set(id,apiGet('finished/thumbnail',{id}).then(imageDataUrl).catch(()=>''));
+  const src=await cache.get(id);
+  if(!card.isConnected||card.dataset.finishedId!==id)return;
+  if(!src){card.querySelector('.hint').textContent='缩略图不可用';return}
+  card.querySelector('.hint').hidden=true;
+  const img=card.querySelector('img');img.src=src;img.hidden=false;
+}
+let finishedObserver,reloadFinishedAfterRead=false;
+function renderFinished(){
+  const root=$('#finished-list'),query=$('#finished-search').value.trim().toLowerCase();
+  const rows=state.finished.filter(item=>!query||[finishedCast(item),...item.tags,item.note].some(text=>text.toLowerCase().includes(query)));
+  $('#finished-count').textContent=query?`${rows.length} / ${state.finished.length}`:String(rows.length);
+  const focused=document.activeElement?.closest?.('[data-finished-id]');
+  const focusKey=focused&&['toggle','edit','tag','delete'].find(k=>document.activeElement.hasAttribute(`data-finished-${k}`));
+  finishedObserver?.disconnect();
+  root.innerHTML=rows.map(finishedCard).join('')||`<p class="empty">${query?'没有匹配的成图。':'还没有成图素材。打开任务画廊，在成功的作品下点击「收入成图素材库」。'}</p>`;
+  if(typeof IntersectionObserver!=='undefined'&&!finishedObserver){
+    finishedObserver=new IntersectionObserver(entries=>{
+      for(const {target,isIntersecting} of entries)if(isIntersecting&&target.isConnected){finishedObserver.unobserve(target);showFinishedThumb(target)}
+    },{rootMargin:'320px'});
+  }
+  for(const card of root.querySelectorAll('[data-finished-id]')){
+    if(focusKey&&card.dataset.finishedId===focused.dataset.finishedId)card.querySelector(`[data-finished-${focusKey}]`).focus({preventScroll:true});
+    if(finishedObserver)finishedObserver.observe(card);else showFinishedThumb(card);
+  }
+}
+async function loadFinished(){
+  if(!state.settingsLoaded)action(loadSettings)();
+  if(state.finishedWrites.size||state.finishedLoading)return;
+  const status=$('#finished-status');status.textContent='正在读取成图素材…';
+  state.finishedLoading=true;$('#finished-refresh').disabled=true;$('#finished-list').inert=true;
+  try{
+    const result=await apiGet('finished');
+    if(!result.success)throw new Error(result.message);
+    if(!Array.isArray(result.items)||!result.items.every(validFinished)||new Set(result.items.map(item=>item.id)).size!==result.items.length)
+      throw new Error('成图素材列表回执无效。');
+    state.finished=result.items;state.finishedThumbs.clear();renderFinished();status.textContent='';
+  }catch(error){status.textContent=error.message||'读取成图素材失败，请重试。';notify(status.textContent,true)}
+  finally{
+    state.finishedLoading=false;$('#finished-refresh').disabled=false;$('#finished-list').inert=false;
+    if(reloadFinishedAfterRead){reloadFinishedAfterRead=false;if(state.view==='finished')loadFinished()}
+  }
+}
+async function writeFinished(item,operation,patch={}){
+  const {id}=item;
+  if(state.finishedWrites.has(id)||state.finishedLoading||!state.finished.includes(item))throw new Error('素材已变更或正在处理，请稍后重试。');
+  state.finishedWrites.set(id,operation);$('#finished-refresh').disabled=true;renderFinished();
+  try{
+    const result=await apiPost('finished/'+operation,{id,...patch});
+    if(!result.success)throw new Error(result.message);
+    if(operation==='delete'){
+      state.finished=state.finished.filter(entry=>entry.id!==id);state.finishedThumbs.delete(id);
+    }else{
+      if(!validFinished(result.item)||result.item.id!==id||('enabled' in patch&&result.item.enabled!==patch.enabled))throw new Error('成图素材回执无效，请刷新列表核对。');
+      state.finished=state.finished.map(entry=>entry.id===id?result.item:entry);
+    }
+    const message=operation==='delete'?'已从素材库删除。':operation==='auto-tag'?'已完成 AI 视觉打标。':'enabled' in patch?patch.enabled?'成图已启用。':'成图已停用。':'标签和备注已保存。';
+    $('#finished-status').textContent=message;notify(message);
+  }finally{
+    state.finishedWrites.delete(id);$('#finished-refresh').disabled=Boolean(state.finishedWrites.size);renderFinished();
+  }
+}
+function finishedAction(button){
+  const id=button.closest('[data-finished-id]').dataset.finishedId, item=state.finished.find(entry=>entry.id===id);
+  if(!item||state.finishedWrites.has(id)||state.finishedLoading)return;
+  const d=button.dataset;
+  if(d.finishedTag!==undefined){if(needsTags(item))return writeFinished(item,'auto-tag');return}
+  if(d.finishedToggle!==undefined){if(item.cast_known!==false)return writeFinished(item,'update',{enabled:button.checked});return}
+  if(d.finishedDelete!==undefined)return openModal({title:'删除成图素材？',desc:`${finishedCast(item)} · 只删除素材库中的副本，任务画廊不受影响。`,danger:true,confirmText:'删除素材',onConfirm:()=>writeFinished(item,'delete')});
+  return openModal({title:'编辑成图标注',desc:finishedCast(item),confirmText:'保存标注',
+    content:`<label class="field"><span class="field-label">标签</span><input class="input" id="finished-tags" autocomplete="off">
+      <span class="hint">用逗号分隔，最多 12 个，每个不超过 24 字。</span></label>
+      <label class="field"><span class="field-label">备注（最多 160 字）</span><textarea class="textarea" id="finished-note" rows="3"></textarea>
+      <span class="hint">清空标签和备注并保存后，可重新使用 AI 视觉打标。</span></label>`,
+    setup:()=>{$('#finished-tags').value=item.tags.join('，');$('#finished-note').value=item.note},
+    onConfirm:()=>writeFinished(item,'update',annotationFields('finished'))});
+}
+
 const TASK_STAGES={
   queued:'排队中',preparing_references:'准备参考图',building_persona:'构建人设',deciding_references:'选择参考图',
   optimizing_prompt:'优化提示词',requesting_provider:'请求绘图节点',retrying_text:'改用文生图重试',rewriting:'改写提示词',
@@ -2332,6 +2689,64 @@ function taskState(item){
   if(item.state==='succeeded'||item.state==='partial_success')return 'succeeded';
   if(['created','queued','preparing','running'].includes(item.state))return 'running';
   return 'failed';
+}
+const addingFinished=new Set();
+function canReuseTask(item){return taskState(item)==='succeeded'&&Boolean(item.task_id&&item.output_name)}
+function finishedHit(hit){return hit===true?'<span class="pill good finished-hit" data-finished-hit>命中成图素材库</span>':''}
+function outputPager(item){
+  const names=item.output_names;
+  if(!Array.isArray(names)||names.length<2||!names.includes(item.output_name))return '';
+  return `<div class="row task-output-pager">
+    <button type="button" class="btn btn-sm btn-ghost" data-task-step="-1">上一张</button>
+    <span data-task-position aria-live="polite">${names.indexOf(item.output_name)+1} / ${names.length}</span>
+    <button type="button" class="btn btn-sm btn-ghost" data-task-step="1">下一张</button>
+  </div>`;
+}
+function stepTaskOutput(id,step){
+  const index=state.tasks.findIndex(item=>item.task_id===id),item=state.tasks[index];
+  const names=item?.output_names;
+  if(!Array.isArray(names)||names.length<2||![-1,1].includes(step))return;
+  const position=(names.indexOf(item.output_name)+step+names.length)%names.length;
+  // Keep in-flight reads, full-size previews and writes bound to their original selection.
+  const selected=state.tasks[index]={...item,output_name:names[position]};
+  const preview=$(`#task-list [data-task-preview="${index}"]`);
+  if(preview){
+    preview.textContent='读取缩略图…';
+    const counter=preview.closest('[data-task-id]')?.querySelector('[data-task-position]');
+    if(counter)counter.textContent=`${position+1} / ${names.length}`;
+  }
+  return loadTaskThumb(selected,index);
+}
+function taskActions(item){
+  if(!canReuseTask(item))return '';
+  const id=attr(item.task_id);
+  return `<div class="task-actions">
+    <button type="button" class="btn btn-sm" data-finished-add="${id}" ${addingFinished.has(item.task_id)?'disabled':''}>收入成图素材库</button>
+    <button type="button" class="btn btn-sm btn-accent-soft" data-remix="${id}">回炉 Remix</button>
+    <button type="button" class="btn btn-sm" data-remix-image="${id}">带原图回炉</button>
+  </div>`;
+}
+async function addFinished(item,button){
+  const id=item.task_id;
+  if(!canReuseTask(item)||addingFinished.has(id))return;
+  addingFinished.add(id);button.disabled=true;
+  try{
+    const result=await apiPost('finished/add',{task_id:id,filename:item.output_name});
+    if(!result.success)throw new Error(result.message);
+    if(!validFinished(result.item))throw new Error('收录回执无效，请到成图素材库核对。');
+    notify(`已收入成图素材库 · ${finishedCast(result.item)}`);
+    if(state.view==='finished'){
+      // 收录耗时期间用户可能已切到素材库。不要让早于收录结果的列表覆盖新项目。
+      if(state.finishedLoading)reloadFinishedAfterRead=true;
+      else if(!state.finished.some(row=>row.id===result.item.id)){state.finished.unshift(result.item);renderFinished()}
+    }
+  }finally{
+    addingFinished.delete(id);button.disabled=false;
+    // 搜索或切换筛选条件后，画廊可能已创建新按钮。
+    for(const current of $('#task-list').querySelectorAll('[data-finished-add]')){
+      if(current.dataset.finishedAdd===id)current.disabled=false;
+    }
+  }
 }
 function renderTask(item,index){
   const id=String(item.task_id||'');
@@ -2349,12 +2764,14 @@ function renderTask(item,index){
   const picture=item.output_name?`<button type="button" class="image-preview task-thumb" data-task-preview="${index}" aria-label="查看${esc(taskLabel(item))}">${thumb?.src?`<img src="${esc(thumb.src)}" alt="">`:`<span>${esc(thumb?.error||'读取缩略图…')}</span>`}</button>`:placeholder;
   return `<article class="task-card" data-task-id="${esc(id)}"><div class="task-media">${picture}<span class="pill ${taskState(item)==='succeeded'?'good':taskState(item)==='running'?'accent':'danger'} task-badge" data-task-state="${esc(item.state)}">${esc(label)}</span><span class="pill task-kind">${esc(kind)}</span></div>
     <div class="task-body"><div class="row task-detail" style="justify-content:space-between"><code title="${esc(id)}">${esc(id.slice(0,8))}</code><span>${esc(when)}</span></div>
+    ${outputPager(item)}${finishedHit(item.finished_hit)}
     ${item.review_warning===true?'<span class="summary-warn">审查警告 · 请查看详情</span>':''}
     ${item.final_prompt?`<div class="task-prompt">${esc(item.final_prompt)}</div>`:''}${errors?`<div class="task-err">${esc(errors)}</div>`:''}
     <div class="row task-detail">输入 ${Number(item.input_count)||0} 张 · 输出 ${Number(item.output_count)||0} 张${allocation?` · 分配：${esc(allocation)}`:''}</div>
     <div class="row task-detail"><span>引用 ${Number.isSafeInteger(item.reference_count)?item.reference_count:'未记录'} 张</span>${item.error_code?`<code class="task-err">${esc(item.error_code)}</code>`:''}</div>
     <div class="row task-detail" style="justify-content:space-between"><span>${esc(meta.filter(Boolean).join(' · '))}</span>
-    ${id?`<button type="button" class="btn btn-sm btn-ghost" data-task-detail="${index}">查看详情</button>`:''}</div></div></article>`;
+    ${id?`<button type="button" class="btn btn-sm btn-ghost" data-task-detail="${index}">查看详情</button>`:''}</div>
+    ${taskActions(item)}</div></article>`;
 }
 // 只替换实际改变的内容。保留图片、焦点、提示词选区和展开状态，详情刷新不重开弹窗。
 function syncTaskParts(parent,source){
@@ -2432,12 +2849,12 @@ function taskRows(result){
   }
   return rows;
 }
-async function loadTaskThumb(item,index,seq){
+async function loadTaskThumb(item,index,seq=taskRequestSeq){
   if(!item.output_name||state.taskThumbs.has(item))return;
   let src='',error='';
   try{const response=await apiGet('task-image',{...taskImageParams(item),size:'thumb'});src=imageDataUrl(response);if(!src)error=response.message!=='ok'&&response.message||'缩略图无效，点击查看原图';}
   catch(reason){error=reason.message||'缩略图读取失败，点击查看原图'}
-  if(seq!==taskRequestSeq)return;
+  if(seq!==taskRequestSeq||state.tasks[index]!==item)return;
   state.taskThumbs.set(item,{src,error});
   const button=$(`#task-list [data-task-preview="${index}"]`);
   if(button)button.innerHTML=src?`<img src="${esc(src)}" alt="">`:`<span>${esc(error)}</span>`;
@@ -2471,6 +2888,7 @@ async function loadTasks(liveOnly=false){
     state.tasksLoaded=true;
     for(const item of state.tasks){
       const prior=previous.get(item.task_id), thumb=state.taskThumbs.get(prior);
+      if(prior&&Array.isArray(item.output_names)&&item.output_names.includes(prior.output_name))item.output_name=prior.output_name;
       if(thumb&&prior.output_name===item.output_name&&(thumb.src||liveOnly))state.taskThumbs.set(item,thumb);
     }
     // 旧历史中的 running 不代表进程仍存活，不能据此启动轮询。
@@ -2494,12 +2912,41 @@ function taskReferences(task){
 }
 function taskScene(task,item){
   const replay=record(task.replay)?task.replay:{};
-  const mode=Object.hasOwn(MODE_LABELS,replay.mode)?replay.mode:Object.hasOwn(MODE_LABELS,item.mode)?item.mode:item.kind==='persona'?'persona':'t2i';
-  return {...replay,mode,prompt:replay.prompt||item.final_prompt||task.outbound_prompt||'',ratio:replay.ratio??item.ratio??'1:1'};
+  // 旧人设任务无法解析角色时，详情可能只有通用的 t2i / i2i 模式；仍需用户明确选择主角色。
+  const mode=item.kind==='persona'?'persona':Object.hasOwn(MODE_LABELS,replay.mode)?replay.mode:Object.hasOwn(MODE_LABELS,item.mode)?item.mode:'t2i';
+  const prompt=[replay.prompt,task.outbound_prompt,item.final_prompt].find(value=>typeof value==='string'&&value.trim())||'';
+  return {...replay,mode,prompt,ratio:replay.ratio??(replay.size?'':item.ratio)??''};
 }
-function replayTask(task,item,refs){
+function originalAsReference(result,item){
+  const url=imageDataUrl(result);
+  if(!url)throw new Error(result.message&&result.message!=='ok'?result.message:'读取成图原图失败，测试台输入未更改。');
+  const [header,data]=url.split(','),mime_type=header.slice(5,-7).toLowerCase();
+  const size=data.length*3/4-(data.endsWith('==')?2:data.endsWith('=')?1:0);
+  if(!UPLOAD_IMAGE_TYPES.has(mime_type)||size>Math.min(uploadLimit(),32*1024*1024))throw new Error('成图原图格式或体积不符合外部参考要求，测试台输入未更改。');
+  return {data,mime_type,size,url,name:item.output_name};
+}
+async function remixTask(item,includeImage){
+  if(modal||openingTask||!canReuseTask(item))return;
+  if(state.pg.busy||state.pg.reading)throw new Error('测试台正在处理请求，请完成后再回炉。');
+  const ticket=openingTask={item},status=$('#task-status');
+  const current=()=>openingTask===ticket&&galleryVisible()&&!modal;
+  status.textContent=includeImage?'正在读取参数和成图原图…':'正在读取回炉参数…';
+  try{
+    const task=await readTaskDetail(item.task_id);
+    if(!current())return;
+    if(!taskScene(task,item).prompt)throw new Error('任务未记录可复用的提示词，测试台输入未更改。');
+    const original=includeImage?originalAsReference(await apiGet('task-image',{...taskImageParams(item),size:'full'}),item):null;
+    if(current())replayTask(task,item,taskReferences(task),{remix:true,original});
+  }catch(error){if(current())throw error}
+  finally{if(openingTask===ticket){openingTask=null;status.textContent=taskStatus()}}
+}
+function replayTask(task,item,refs,{remix=false,original=null}={}){
   const scene=taskScene(task,item), pg=state.pg;
+  if(!scene.prompt||pg.busy){notify(pg.busy?'测试台正在处理请求，请完成后再复填。':'这条任务没有可复用的提示词。',true);return}
   const notice=restoreScene(scene);
+  if(scene.prompt!==task.replay?.prompt||scene.partial&&!scene.main_persona_id&&!Object.hasOwn(scene,'use_optimizer'))notice.push('原始描述不完整，已使用历史提示词，请核对。');
+  if(pg.mode==='persona'&&!scene.main_persona_id)notice.push('未记录主角色，请重新选择。');
+  if(scene.style_override&&!pg.styleOverride)notice.push('原风格不可用，请重新选择。');
   pg.nodeId='auto';
   if(typeof scene.node_id==='string'&&scene.node_id&&scene.node_id!=='auto'){
     if(committedNodes().some(node=>node.id===scene.node_id&&node.enabled&&node.complete))pg.nodeId=scene.node_id;
@@ -2507,18 +2954,36 @@ function replayTask(task,item,refs){
   }
   pg.useOptimizer=scene.use_optimizer===true;
   pg.useBaidu=scene.use_baidu===true;
-  if(pg.mode!=='t2i')pg.i2iFiles=refs.filter(ref=>ref.source==='external'&&UPLOAD_IMAGE_TYPES.has(ref.mime_type)).slice(0,20).map((ref,index)=>{
+  if(original){
+    if(pg.mode==='t2i')pg.mode='i2i';
+    pg.i2iFiles=[original];notice.push('已将本次成图原图作为唯一外部参考。');
+  }else if(remix){
+    if(refs.some(ref=>ref.source==='external'))notice.push('未带入旧任务的外部参考图，请按需补图。');
+  }else if(pg.mode!=='t2i')pg.i2iFiles=refs.filter(ref=>ref.source==='external'&&UPLOAD_IMAGE_TYPES.has(ref.mime_type)).slice(0,20).map((ref,index)=>{
     const data=ref.data_url.split(',')[1],size=data.length*3/4-(data.endsWith('==')?2:data.endsWith('=')?1:0);
     return {url:ref.data_url,mime_type:ref.mime_type,data,size,name:`任务参考缩略图 ${index+1}`};
   });
-  if(pg.i2iFiles.length)notice.push('只复填了低分辨率外部参考缩略图，不是原图；运行前请核对或替换。');
+  if(!original&&pg.i2iFiles.length)notice.push('只复填了低分辨率外部参考缩略图，不是原图；运行前请核对或替换。');
   if(task.reference_decision?.scene||refs.some(ref=>ref.source==='scene'))notice.push('场景未自动复用，按需重新载入。');
   if(refs.some(ref=>['identity','outfit','persona'].includes(ref.source)))notice.push('角色缩略图仅供查看，不会当作外部图复填。');
-  if(!task.replay||scene.partial||pg.mode==='i2i'&&!pg.i2iFiles.length||Number(task.reference_count)>refs.length)notice.push('任务历史可能不完整，请核对参数并按需补图。');
+  if(!task.replay||scene.partial||!Object.hasOwn(scene,'thinking')||!Object.hasOwn(scene,'size')||pg.mode==='i2i'&&!pg.i2iFiles.length||Number(task.reference_count)>refs.length)notice.push('任务历史可能不完整，请核对参数并按需补图。');
   pg.restoreNotice=['已送入测试台，未发起生成请求。',...notice].join(' ');
   invalidatePlayground();selectView('playground');$('#pg-prompt').focus();
 }
-const ROUND_TRIGGERS={initial:'首次绘制',fallback:'节点回退',safety_rewrite:'安全改写',text_fallback:'转为文生图',review_redraw:'审查重绘'};
+// 同一份服务端参数回执用于预览、试跑和逐轮历史。不要用当前节点或开关补全历史。
+function parameterDecisionHtml(decision){
+  if(!record(decision)||(!decision.size_source&&!decision.thinking_source))return '';
+  const sources={user:'手动指定',extra:'调用附加参数',optimizer:'副脑决策',default:'节点默认',unsupported:'不支持',recovery:'尺寸自愈'};
+  const canvas=[decision.size,decision.aspect_ratio,decision.resolution].filter(Boolean).join(' · ');
+  const wire=decision.thinking_field&&decision.thinking_value!=null&&decision.thinking_value!==''?`${decision.thinking_field}=${decision.thinking_value}`:'';
+  const thinking=[decision.thinking,wire].filter(Boolean).join(' · ');
+  const field=(label,value,source)=>source?`<div><span>${label} · ${knownLabel(sources,source)}</span><b>${esc(value||'未发送')}</b></div>`:'';
+  return `<section class="parameters" data-parameters aria-label="绘图参数">
+    <strong>绘图参数${typeof decision.smart==='boolean'?decision.smart?' · 自动决策已开启':' · 自动决策已关闭':''}</strong>
+    ${field('尺寸',canvas,decision.size_source)}${field('思考强度',thinking,decision.thinking_source)}
+    ${decision.note?`<p class="hint">${esc(decision.note)}</p>`:''}</section>`;
+}
+const ROUND_TRIGGERS={finished_reuse:'命中成图素材库',size_recovery:'尺寸 400 自愈',initial:'首次绘制',fallback:'节点回退',safety_rewrite:'安全改写',text_fallback:'转为文生图',review_redraw:'审查重绘'};
 const ROUND_STATES={running:'进行中',succeeded:'成功',failed:'失败',timed_out:'超时',cancelled:'已取消',rejected:'未通过'};
 const REVIEW_STATES={passed:'通过',rejected:'未通过',unavailable:'不可用',disabled:'未启用'};
 const REVIEW_ACTIONS={pass:'放行',block:'拦截',redraw:'重绘',warn:'警告后发送'};
@@ -2552,6 +3017,7 @@ function timelineHtml(task){
     return `<li data-round="${n}"><div class="row"><strong>第 ${n} 轮 · ${knownLabel(ROUND_TRIGGERS,round.trigger)}</strong>
       <span class="round-status" data-status="${esc(round.status)}">${knownLabel(ROUND_STATES,round.status)}</span></div>
       <p class="round-meta">${esc(info)}${elapsed?`<span> · ${esc(elapsed)}</span>`:''}</p>
+      ${parameterDecisionHtml(round.parameter_decision)}
       <p ${round.feedback?'':'hidden'}>${round.trigger==='review_redraw'?'重绘反馈':'本轮说明'}：${esc(round.feedback)}</p>
       ${round.prompt?`<details><summary>本轮提示词</summary><pre class="pi-final">${esc(round.prompt)}</pre></details>`:''}
       ${error?`<p class="task-err">${esc(error)}</p>`:''}
@@ -2567,6 +3033,7 @@ function taskDetailHtml(task,item,refs){
     return `<button type="button" class="image-preview task-reference" data-task-reference="${index}" aria-label="放大${label}"><img src="${esc(ref.data_url)}" alt=""><span>${label}</span></button>`;
   }).join('');
   return `<div class="task-detail-heading"><strong data-detail-state>${esc(status)}</strong>
+      ${finishedHit(task.finished_hit??item.finished_hit)}
       ${item.review_warning||task.review_warning?'<span class="summary-warn">审查警告</span>':''}</div>
     <div class="task-detail-status" ${task.fallback_reason?'':'hidden'}>回退原因：${esc(task.fallback_reason)}</div>
     ${timelineHtml(task)}
@@ -2872,6 +3339,7 @@ function selectView(view){
   });
   $('#topbar-title').textContent=VIEW_META[view][0];$('#topbar-desc').textContent=VIEW_META[view][1];
   if(view==='playground')renderPlayground();
+  updateSaveBar();
   if(!state.bridgeReady)return;
   if((view==='settings'||view==='review')&&!state.settingsLoaded)return loadSettings();
   if(view==='providers'&&!state.providersLoaded)return loadProviders();
@@ -2882,6 +3350,8 @@ function selectView(view){
     return Promise.all(needs);
   }
   if(view==='tasks')return loadTasks();
+  if(view==='prompts')return loadPrompts();
+  if(view==='finished')return loadFinished();
   if(view==='personas'&&!personasLoaded)return loadPersonas();
 }
 function setTheme(theme){
@@ -2944,6 +3414,12 @@ function bindControls(){
   });
   on('#btn-save-all','click',saveAll);
   on('#btn-discard-all','click',discardAll);
+  on('#prompts-save','click',savePrompts);
+  on('#prompts-retry','click',loadPrompts);
+  on('#prompts-discard','click',discardPrompts);
+  delegate('#prompts-list','input','textarea',editPrompt);
+  delegate('#prompts-list','click','[data-prompt-help],[data-prompt-fill],[data-prompt-reset]',promptAction);
+  delegate('#prompt-index','click','[data-prompt-group]',button=>$('#prompt-group-'+button.dataset.promptGroup).focus());
 
   const pg=state.pg;
   delegate('#pg-scene-strip','click','[data-load-scene]',button=>{
@@ -2963,7 +3439,17 @@ function bindControls(){
   on('#pg-prompt','input',e=>{pg.prompt=e.target.value;invalidatePlayground()});
   delegate('#view-playground','click','.pg-preset',button=>{pg.prompt=button.dataset.text;invalidatePlayground();renderPlayground();$('#pg-prompt').focus()});
   delegate('#pg-mode-seg','click','[data-mode]',button=>{pg.mode=button.dataset.mode;invalidatePlayground();renderPlayground()});
-  delegate('#pg-ratio-seg','click','[data-ratio]',button=>{pg.ratio=button.dataset.ratio;invalidatePlayground();renderPlayground()});
+  delegate('#pg-ratio-seg','click','[data-ratio]',button=>{
+    pg.ratio=button.dataset.ratio;if(pg.ratio)pg.size='';invalidatePlayground();renderPlayground();
+  });
+  on('#pg-size','input',e=>{
+    pg.size=e.target.value;
+    if(pg.size.trim()&&pg.ratio){pg.ratio='';$('#pg-ratio-extra').hidden=true;
+      for(const btn of document.querySelectorAll('[data-ratio]'))setActive(btn,!btn.hidden&&btn.dataset.ratio==='');
+    }
+    invalidatePlayground();
+  });
+  on('#pg-thinking','change',e=>{pg.thinking=e.target.value;invalidatePlayground()});
   delegate('#pg-main-persona-chips','click','[data-main-p]',button=>activatePlaygroundPersona(button.dataset.mainP));
   delegate('#pg-companion-chips','click','[data-comp-p]',button=>{
     const id=button.dataset.compP;
@@ -2973,7 +3459,7 @@ function bindControls(){
     else pg.companions.push(id);
     invalidatePlayground();renderPlayground();
   });
-  delegate('#pg-i2i-thumbs','click','[data-rm-i2i]',button=>{pg.i2iFiles.splice(Number(button.dataset.rmI2i),1);invalidatePlayground();renderPlayground()});
+  delegate('#pg-i2i-thumbs','click','[data-rm-i2i]',button=>{pg.i2iFiles.splice(Number(button.dataset.rmI2i),1);pg.restoreNotice='';invalidatePlayground();renderPlayground()});
   on('#pg-file-input','change',event=>{const files=[...(event.target.files||[])];event.target.value='';return addPlaygroundFiles(files)});
   activateDropzone('#pg-dropzone','#pg-file-input',addPlaygroundFiles);
   on('#pg-use-opt','change',event=>{pg.useOptimizer=event.target.checked;invalidatePlayground()});
@@ -3031,8 +3517,26 @@ function bindControls(){
     state.taskFilter=button.dataset.state;
     document.querySelectorAll('#task-filter-seg [data-state]').forEach(el=>setActive(el,el===button));renderTasks();
   });
+  on('#finished-refresh','click',loadFinished);
+  on('#finished-search','input',renderFinished);
+  on('#finished-enable','change',event=>toggleSettingsField(event.target,'finished_library_config.enable'));
+  on('#finished-cooldown','input',event=>{
+    const input=event.target,value=input.value===''?null:Number(input.value);
+    input.setAttribute('aria-invalid',String(!validCooldown(value)));editSetting('finished_library_config.cooldown_seconds',value);
+  });
+  delegate('#finished-list','click','[data-finished-edit],[data-finished-tag],[data-finished-delete]',finishedAction);
+  delegate('#finished-list','change','[data-finished-toggle]',finishedAction);
   on('#btn-refresh-tasks','click',()=>{if(state.bridgeReady)return loadTasks()});
-  delegate('#task-list','click','[data-task-preview],[data-task-detail]',button=>{
+  delegate('#task-list','click','[data-task-step]',button=>stepTaskOutput(button.closest('[data-task-id]').dataset.taskId, Number(button.dataset.taskStep)));
+  delegate('#task-list','click','[data-task-preview],[data-task-detail],[data-finished-add],[data-remix],[data-remix-image]',button=>{
+    const {finishedAdd,remix,remixImage}=button.dataset;
+    const id=finishedAdd??remix??remixImage;
+    if(id){
+      const selected=state.tasks.find(row=>row.task_id===id);
+      if(!selected||!canReuseTask(selected))return;
+      if(finishedAdd)return addFinished(selected,button);
+      return remixTask(selected,Boolean(remixImage));
+    }
     const item=state.tasks[Number(button.dataset.taskPreview??button.dataset.taskDetail)];
     if(!item)return;
     if(button.dataset.taskPreview!==undefined)return openLightbox(taskLabel(item),()=>apiGet('task-image',{...taskImageParams(item),size:'full'}));
@@ -3086,18 +3590,22 @@ function bindControls(){
       editSetting(clearPath,false);const clear=$(`#settings-panel [data-cfg-bool="${clearPath}"]`);if(clear)clear.checked=false;
     }
     if(path==='proxy_url'&&!input.value&&state.settingsBaseline.proxy_url===MASKED_SECRET)editSetting(path,MASKED_SECRET);
-    if(d.cfgRange){const label=$(path.endsWith('max_edge')?'#rv-max-edge':'#rv-jpeg-q');label.textContent=input.value+(path.endsWith('max_edge')?'px':'%')}
+    if(path.startsWith('reference_compress_config.'))syncCompression();
   });
   for(const panel of ['#settings-panel','#review-panel'])delegate(panel,'change','[data-cfg-bool]',input=>toggleSettingsField(input,input.dataset.cfgBool));
   delegate('#review-panel','input','[data-cfg-num]',input=>{
     input.setAttribute('aria-invalid',String(!input.validity.valid));
     editSetting(input.dataset.cfgNum,input.value===''?null:Number(input.value));
   });
-  delegate('#review-panel','click','[data-review-choice]',button=>{
+  delegate('#review-panel','click','[data-review-choice],[data-model-test]',button=>{
+    if(button.dataset.modelTest)return testModel(button.dataset.modelTest);
     editSetting('image_review_config.'+button.dataset.reviewChoice,button.dataset.val);
     for(const option of button.parentElement.querySelectorAll('[data-review-choice]'))setActive(option,option===button);
   });
-  delegate('#settings-panel','click','[data-clear-proxy]',()=>{
+  delegate('#settings-panel','click','[data-clear-proxy],[data-model-test],[data-compression],[data-open-prompts]',button=>{
+    if(button.dataset.openPrompts!==undefined)return selectView('prompts');
+    if(button.dataset.compression)return applyCompression(button.dataset.compression);
+    if(button.dataset.modelTest)return testModel(button.dataset.modelTest);
     editSetting('proxy_url','');const input=$('[data-cfg-top="proxy_url"]');input.value='';input.placeholder='待清空代理（保存后生效）';
   });
 
@@ -3140,6 +3648,8 @@ async function initialize(){
   }catch(error){const pill=$('#bridge-status-pill');pill.textContent=error.message;pill.className='pill bridge-pill danger';notify(error.message,true);return}
   renderPresetLibrary();
   if(galleryVisible())loadTasks();
+  if(state.view==='prompts')loadPrompts();
+  if(state.view==='finished')action(loadFinished)();
   await Promise.allSettled([action(loadProviders)(),action(loadSettings)(),action(loadPersonas)(),action(loadPresets)()]);
 }
 window.__imagoWebui={state,applySnapshot,applySettings,buildProviderPayload,syncProviderField,toggleProviderField,toggleSettingsField,testProvider,providerProbes,applyProbeModel,loadProviders,loadSettings,loadQuotas,loadPersonas,loadPersonaDetail,loadTasks,renderGallery,renderProviders,renderQuotas,saveSettings,saveProviderConfig,saveQuotas,saveAll,uploadReferences,renderedPersonaTarget,renderedGalleryTarget,playgroundPayload,runPlayground};

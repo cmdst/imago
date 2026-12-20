@@ -68,11 +68,13 @@ def test_parameter_400_is_not_rewritten(make_plugin):
     plugin.session.response = {"error": {"param": "size", "code": "invalid_value", "message": "Invalid value for size"}}
     task = _run(plugin, "draw", size="1024x1024")
     assert task.state.value == "failed"
-    assert len(plugin.session.calls) == 1
+    first, retry = map(_fields, plugin.session.calls)
+    assert first["prompt"] == retry["prompt"] and first["size"] != retry["size"]
     plugin.scheduler.safety_rewriter.assert_not_awaited()
-    [row] = plugin.store.task_detail(task.id)["timeline"]
+    row, recovery = plugin.store.task_detail(task.id)["timeline"]
     assert row["error_code"] == "400" and "size" in row["error"]
-    assert "invalid_value" in row["error"] and "未重发" in row["feedback"]
+    assert "invalid_value" in row["error"] and "重发一次" in row["feedback"]
+    assert recovery["trigger"] == "size_recovery" and recovery["status"] == "failed"
 
 
 @pytest.mark.parametrize("size,ratio,default,model,expected", [
@@ -167,12 +169,18 @@ def test_option_400_on_edits_is_safe_and_never_converts_to_text(make_plugin, cap
     plugin.session.response = dict(payload, detail="private-body-marker https://synthetic.invalid/ "+
                                    "Authorization: Bearer SYNTHETIC_KEY data:image/png;base64,QUJD")
     task = _run(plugin, "persona", size="3:4")
-    assert task.state.value == "failed" and len(plugin.session.calls) == 1
+    assert task.state.value == "failed" and len(plugin.session.calls) == (2 if field == "size" else 1)
     plugin.scheduler.safety_rewriter.assert_not_awaited()
     detail = plugin.store.task_detail(task.id)
-    [row] = detail["timeline"]
+    row, *retries = detail["timeline"]
     assert detail["error_message"] == row["error"] and f"参数 {field}" in row["error"]
-    assert row["error_code"] == "400" and row["trigger"] == "initial" and "未重发" in row["feedback"]
+    assert row["error_code"] == "400" and row["trigger"] == "initial"
+    if field == "size":
+        [retry] = retries
+        assert retry["trigger"] == "size_recovery" and retry["reference_count"] == row["reference_count"] == 1
+        assert retry["prompt"] == row["prompt"]
+    else:
+        assert not retries and "未重发" in row["feedback"]
     disk = "".join(p.read_text() for p in plugin.store.task_dir(task.id).glob("*.json"))
     for marker in ("private-body-marker", "synthetic.invalid", "SYNTHETIC_KEY", "untrusted-test-code", "QUJD"):
         assert marker not in disk + repr(detail) + caplog.text
@@ -210,7 +218,8 @@ def test_backup_attempt_uses_original_input_and_its_own_protocol(make_plugin, ba
     def post(url, **kwargs):
         plugin.session.calls.append((url, kwargs))
         if len(plugin.session.calls) == 1:
-            response = entry.HttpStub({"error": {"param": "size", "code": "invalid_value"}})
+            # A size refusal now stays on this model; use a different option to test routing.
+            response = entry.HttpStub({"error": {"param": "quality", "code": "invalid_value"}})
             response.status = 400
             return response
         if backup == "gemini_official":
@@ -235,4 +244,4 @@ def test_backup_attempt_uses_original_input_and_its_own_protocol(make_plugin, ba
     else:
         assert body["parameters"]["size"] == "3:4"
     first, last = plugin.store.task_detail(task.id)["timeline"]
-    assert "size" in first["error"] and last["trigger"] == "fallback" and not last["error"]
+    assert "quality" in first["error"] and last["trigger"] == "fallback" and not last["error"]

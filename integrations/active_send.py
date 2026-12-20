@@ -76,6 +76,7 @@ class _ProactiveMessageEvent(AstrMessageEvent):
         self._side_suppressed = False
         self._side_image_attempted = 0
         self._side_image_count = 0
+        self.accepted_products: dict[str, str] = {}
         # 旁发上下文：只有带图片的旁发才允许归一化提及（纯文本 hook 不得被补成
         # 一条独立的 @ 提醒，t13 R2-02）。
         self._mention_needs_image = True
@@ -134,6 +135,7 @@ class _ProactiveMessageEvent(AstrMessageEvent):
         if not sent:
             self._side_send_error = "PlatformNotFound"
             raise RuntimeError(self._side_send_error)
+        self.accepted_products.update(observations["product_files"])
         self._side_send_started = True
         self._side_image_count += attempted
         await super().send(outbound)
@@ -307,6 +309,7 @@ class ProactiveSender:
         image_allowlist=None,
         products=None,
         mention_needs_image: bool = False,
+        accepted_products: dict[str, str] | None = None,
     ) -> SendOutcome:
         """主动发送适配：装饰链 → 提及守门 → 发送 → after 钩子。
 
@@ -335,6 +338,10 @@ class ProactiveSender:
         except Exception as exc:
             return SendOutcome(False, type(exc).__name__, False)
 
+        # Record each acknowledged file before a later hook can time out. Failed
+        # and suppressed sends never authorize an image for gallery reuse.
+        if accepted_products is not None:
+            event.accepted_products = accepted_products
         await self._run_hooks(event, EventType.OnDecoratingResultEvent)
         if event.is_stopped():
             # 钩子显式 stop：只有真的发生过旁发（且旁发成功）才算送达。没有任何
@@ -381,7 +388,9 @@ class ProactiveSender:
                 main_sent = bool(
                     await self.context.send_message(umo, MessageChain(chain=processed))
                 )
-                if not main_sent:
+                if main_sent:
+                    event.accepted_products.update(main_observations["product_files"])
+                else:
                     error = "PlatformNotFound"
             except Exception as exc:
                 main_sent = False

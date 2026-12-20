@@ -18,18 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote
 
-from astrbot.api.message_components import At, Image, Plain
-
-try:  # 合并转发组件在部分宿主/测试替身里可能不存在：缺失时按「未知容器」处理。
-    from astrbot.api.message_components import Node, Nodes
-except ImportError:  # pragma: no cover - 仅在精简替身中出现
-    Node = None  # type: ignore[assignment]
-    Nodes = None  # type: ignore[assignment]
-
-try:  # 文件段与合并转发一样会触发 OneBot 适配器的"逐组件派发"。
-    from astrbot.api.message_components import File
-except ImportError:  # pragma: no cover - 仅在精简替身中出现
-    File = None  # type: ignore[assignment]
+from astrbot.api.message_components import At, File, Image, Node, Nodes, Plain
 
 GROUP_MESSAGE = "GroupMessage"
 FRIEND_MESSAGE = "FriendMessage"
@@ -215,7 +204,7 @@ def freeze_route_identity(event) -> RouteIdentity:
     )
 
 
-_NODE_CLASSES = tuple(item for item in (Node, Nodes) if item is not None)
+_NODE_CLASSES = (Node, Nodes)
 
 def image_only_reply(
     *, identity, at_trigger_user: bool, generation_success: bool
@@ -237,27 +226,25 @@ def image_only_reply(
 
 
 def _is_node(component) -> bool:
-    return bool(_NODE_CLASSES) and isinstance(component, _NODE_CLASSES)
+    return isinstance(component, _NODE_CLASSES)
 
 
 # OneBot 适配器（``aiocqhttp_message_event.py`` 的 ``send_message``）只要在链上
 # 看到合并转发或文件段，就改成**逐组件派发**：``At`` 会因此被拆成单独一条群消息、
 # 成品帧反倒没有 @。这里只做插件出口的最保守兼容，不碰宿主与第三方适配器。
-_SPLIT_CLASSES = tuple(
-    item for item in (*(_NODE_CLASSES or ()), File) if item is not None
-)
+_SPLIT_CLASSES = (*_NODE_CLASSES, File)
 
 
 def _forces_per_component_send(component) -> bool:
     """该组件是否会让 OneBot 适配器把整条链拆成多条消息。"""
-    return bool(_SPLIT_CLASSES) and isinstance(component, _SPLIT_CLASSES)
+    return isinstance(component, _SPLIT_CLASSES)
 
 
 
 
 def _iter_children(component):
     """容器组件的内容组件（``Node``/``Nodes``）；非容器返回空序列。"""
-    if Nodes is not None and isinstance(component, Nodes):
+    if isinstance(component, Nodes):
         for node in getattr(component, "nodes", None) or ():
             content = getattr(node, "content", None) or []
             if not isinstance(content, list):
@@ -265,7 +252,7 @@ def _iter_children(component):
             for child in content:
                 yield child
         return
-    if Node is not None and isinstance(component, Node):
+    if isinstance(component, Node):
         content = getattr(component, "content", None) or []
         if not isinstance(content, list):
             content = [content]
@@ -390,7 +377,7 @@ def _walk(component):
         yield from _walk(child)
 
 
-def _surviving_product_images(chain, products) -> list:
+def _surviving_product_images(chain, products, state: dict) -> list:
     """严格纯图：链上**存活**且字节校验通过的本任务成品（按链上顺序）。"""
     if not products:
         return []
@@ -407,6 +394,7 @@ def _surviving_product_images(chain, products) -> list:
             if payload is None:
                 continue
             seen.add(product.path)
+            state["product_files"][Path(product.path).name] = product.digest
             images.append(Image.fromBytes(payload))
     return images
 
@@ -420,7 +408,8 @@ def _reinstate_product(component, products, state: dict):
         payload = _product_payload(product)
         if payload is None:
             return component
-        state["product_images"] = int(state.get("product_images", 0)) + 1
+        state["product_files"][Path(product.path).name] = product.digest
+        state["product_images"] += 1
         return Image.fromBytes(payload)
     if _is_node(component):
         return _reinstate_container(component, products, state)
@@ -436,13 +425,13 @@ def _reinstate_children(children, products, state: dict):
 
 def _reinstate_container(component, products, state: dict):
     """安全复制转发容器，递归把成品的字节换成冻结版本（保留原元数据）。"""
-    if Nodes is not None and isinstance(component, Nodes):
+    if isinstance(component, Nodes):
         rebuilt_nodes = []
         for node in getattr(component, "nodes", None) or ():
             value = _reinstate_node(node, products, state)
             if value is not None:
                 rebuilt_nodes.append(value)
-        if not rebuilt_nodes or Nodes is None:
+        if not rebuilt_nodes:
             return component
         try:
             return Nodes(rebuilt_nodes)
@@ -456,8 +445,6 @@ def _reinstate_node(node, products, state: dict):
     if not isinstance(content, list):
         content = [content]
     rebuilt = _reinstate_children(content, products, state)
-    if Node is None:
-        return node
     try:
         value = Node(rebuilt)
         for attribute in ("id", "name", "uin", "seq", "time"):
@@ -478,7 +465,7 @@ def _rebuild_node(node, *, target: str, state: dict):
         value = _scrub(child, target=target, state=state)
         if value is not None:
             cleaned.append(value)
-    if not cleaned or Node is None:
+    if not cleaned:
         return None
     try:
         rebuilt = Node(cleaned)
@@ -497,7 +484,7 @@ def _rebuild_nodes(component, *, target: str, state: dict):
         value = _rebuild_node(node, target=target, state=state)
         if value is not None:
             rebuilt_nodes.append(value)
-    if not rebuilt_nodes or Nodes is None:
+    if not rebuilt_nodes:
         return None
     try:
         return Nodes(rebuilt_nodes)
@@ -506,7 +493,7 @@ def _rebuild_nodes(component, *, target: str, state: dict):
 
 
 def _scrub_container(component, *, target: str, state: dict):
-    if Nodes is not None and isinstance(component, Nodes):
+    if isinstance(component, Nodes):
         return _rebuild_nodes(component, target=target, state=state)
     return _rebuild_node(component, target=target, state=state)
 
@@ -570,13 +557,13 @@ def sanitize_chain(
     state = {"had_mention": False}
     if products is None:
         products = freeze_product_images(image_allowlist) if image_allowlist else ()
+    product_state = {"product_images": 0, "product_files": {}}
     if image_only:
-        images = _surviving_product_images(chain, products)
+        images = _surviving_product_images(chain, products, product_state)
         if observations is not None:
-            observations["product_images"] = len(images)
+            observations.update(product_state, product_images=len(images))
         return images
 
-    product_state = {"product_images": 0}
     result = []
     for component in chain or ():
         value = _scrub(component, target=target, state=state)
@@ -599,7 +586,7 @@ def sanitize_chain(
     # 原样、也不计入成品张数（``observations["product_images"]``）。
     result = [_reinstate_product(item, products, product_state) for item in result]
     if observations is not None:
-        observations["product_images"] = int(product_state["product_images"])
+        observations.update(product_state)
     if not result or not target or not state["had_mention"]:
         return result
     if count_images(result) <= 0 and not mention_without_image:

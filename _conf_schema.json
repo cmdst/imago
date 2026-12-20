@@ -184,6 +184,12 @@
         "default": "default(通用)",
         "hint": "成图由什么材质构成，互斥单选：真人实拍 / 照片级三维渲染（产品商品、静物、手办潮玩、模型、建筑、数字人）/ 风格化三维渲染（三维动画、游戏 CG）/ 手绘插画 / 像素阵列 / LOGO 设计。选定后只锁基准本身，学派、题材、效果、形态按用户措辞叠加；聊天记录/截图、报纸/海报这类载体画面，以及黏土/毛毡等手工材质都不占基准位，按措辞画（详见 README）。auto(自动) 只选基准，无线索时落通用；主 LLM 只能传表中的基准或 auto/留空。"
       },
+      "smart_parameters": {
+        "description": "副脑智能推荐画幅与思考强度",
+        "type": "bool",
+        "default": false,
+        "hint": "仅在本轮使用副脑时推荐，不额外请求。指定的尺寸、比例或思考强度优先；思考强度只发送给支持的节点。"
+      },
       "optimize_plain_draw": {
         "description": "普通绘图也走副脑",
         "type": "bool",
@@ -234,6 +240,49 @@
         "default": true,
         "hint": "默认开启。已有外部参考图时不再自动补选服装或场景，核心必传不受影响。"
       }
+    }
+  },
+  "finished_library_config": {
+    "description": "成图素材库",
+    "type": "object",
+    "items": {
+      "enable": {
+        "description": "允许聊天复用已入库的成图",
+        "type": "bool",
+        "default": false,
+        "hint": "独立于参考图决策开关。仅复用参演角色一致、主题高度匹配的已启用成图；外部图、改图或重绘请求不复用。"
+      },
+      "cooldown_seconds": {
+        "description": "同群或会话内同图冷却（秒）",
+        "type": "int",
+        "default": 3600,
+        "hint": "0 关闭冷却，最长 604800 秒（7 天）。"
+      }
+    }
+  },
+  "prompt_config": {
+    "description": "提示词设置",
+    "type": "object",
+    "hint": "留空使用内置规则。可在 Studio 查看上下文、插入占位符和填入默认规则。输出格式由程序追加。",
+    "items": {
+      "optimizer_scene": {"description": "普通绘图优化", "type": "text", "default": ""},
+      "optimizer_persona": {"description": "单人出镜优化", "type": "text", "default": ""},
+      "optimizer_collage": {"description": "合照优化", "type": "text", "default": ""},
+      "decision": {"description": "参考图决策", "type": "text", "default": ""},
+      "reuse": {"description": "成图复用判断", "type": "text", "default": ""},
+      "review_safety": {"description": "内容安全", "type": "text", "default": ""},
+      "review_defects": {"description": "画面质量", "type": "text", "default": ""},
+      "review_semantics": {"description": "语义一致性", "type": "text", "default": ""},
+      "tag_reference": {"description": "角色参考图打标", "type": "text", "default": ""},
+      "tag_scene": {"description": "场景预设打标", "type": "text", "default": ""},
+      "tag_finished": {"description": "成图素材打标", "type": "text", "default": ""},
+      "vision": {"description": "提取外观证据", "type": "text", "default": ""},
+      "summary": {"description": "生成人设外观摘要", "type": "text", "default": ""},
+      "caption": {"description": "人设配文", "type": "text", "default": ""},
+      "failure_caption": {"description": "群聊失败配文", "type": "text", "default": ""},
+      "review_repair": {"description": "审查退回修改", "type": "text", "default": ""},
+      "safety_rewrite": {"description": "安全改写", "type": "text", "default": ""},
+      "size_repair": {"description": "尺寸报错修复", "type": "text", "default": ""}
     }
   },
   "image_review_config": {

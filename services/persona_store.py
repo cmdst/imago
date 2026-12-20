@@ -349,6 +349,9 @@ class PersonaStore:
         self._max_upload_bytes = max_upload_bytes
         self._alias_secret: bytes | None = None
         self._write_lock = RLock()
+        self.finished_revision = 0
+        self.finished_pending: set[str] = set()
+        self.finished_sent: dict[str, int] | None = None
 
     def _make_root(self) -> None:
         if not _directory_exists(self.root):
@@ -742,12 +745,16 @@ class PersonaStore:
         outputs = manifest.get("outputs")
         if not isinstance(outputs, list):
             return
+        # v1.7.1 only recorded batch delivery. New tasks also record the
+        # exact post-decoration subset acknowledged by the adapter.
+        accepted = manifest.get("accepted_products")
         seen: set[str] = set()
         for item in outputs:
             if not isinstance(item, dict):
                 continue
             name, size = item.get("file"), _manifest_int(item.get("size"))
-            if cls._valid_output_name(name) and size > 0 and name not in seen:
+            if (cls._valid_output_name(name) and size > 0 and name not in seen
+                    and (accepted is None or isinstance(accepted, dict) and name in accepted)):
                 seen.add(name)
                 yield name, size
 
@@ -783,7 +790,7 @@ class PersonaStore:
                     raise FileNotFoundError(filename)
             except (OSError, ValueError, RecursionError) as error:
                 raise FileNotFoundError(filename) from error
-            yield stream, size
+            yield stream, size, manifest
 
     def task_output_file(self, task_id: str, filename: str) -> Path:
         """Validate a delivered, manifest-listed image without creating any paths.
@@ -794,11 +801,19 @@ class PersonaStore:
             return self.task_cache / self._task_id(task_id) / "outputs" / filename
 
     def read_task_output(self, task_id: str, filename: str, *, max_bytes: int | None = None) -> bytes:
-        with self._open_task_output(task_id, filename, max_bytes=max_bytes) as (stream, size):
+        with self._open_task_output(task_id, filename, max_bytes=max_bytes) as (stream, size, manifest):
             data = stream.read(size + 1)
-            if len(data) != size:
+            accepted = manifest.get("accepted_products")
+            if len(data) != size or (accepted is not None and hashlib.sha256(data).hexdigest() != accepted[filename]):
                 raise FileNotFoundError(filename)
             return data
+
+    def gallery_source(self, task_id: str, filename: str, max_bytes: int) -> tuple[dict, bytes]:
+        """Copy one confirmed delivery and its cast while cache pruning is excluded."""
+        with self._write_lock:
+            data = self.read_task_output(task_id, filename, max_bytes=max_bytes)
+            with _open_dir(self.task_dir(task_id)) as fd:
+                return self._read_task_manifest(fd, self._task_id(task_id)), data
 
     def read_staged_task_output(self, task_id: str, filename: str, *, max_bytes: int) -> bytes:
         """Internal delivery validation of server-written files before final manifest commit."""
@@ -856,17 +871,21 @@ class PersonaStore:
                                  and not runtime.get("succeeded") else None) or (task.state.value, generic[task.state.value])
         if runtime.get("review_block") and task.state == TaskState.NO_OUTPUT:
             code, message = runtime["review_block"]
+        from ..core.smart_params import replay_parameters
+        from .finished_library import cast_aliases
+        fields['cast_aliases'] = cast_aliases(task, self)
+        fields['finished_hit'] = bool(runtime.get('finished_hit'))
         playground = task.kind == "playground"
         replay = {
             "mode": runtime.get("playground_mode") if playground else "i2i" if explicit_count else "t2i",
             "prompt": runtime.get("outbound_original", ""),
-            "ratio": task.request.aspect_ratio,
-            "style_override": runtime.get("playground_style", "") or "" if playground else "",
+            **replay_parameters(task),
+            "style_override": runtime.get("playground_style" if playground else "requested_style", "") or "",
             "main_persona_id": runtime.get("playground_main", "") if playground else "",
             "companion_ids": list(runtime.get("playground_companions", ())) if playground else [],
             "node_id": runtime.get("playground_node_requested", "") if playground else "",
-            "use_optimizer": bool(runtime.get("playground_optimizer")),
-            "use_baidu": bool(runtime.get("playground_baidu")),
+            "use_optimizer": bool(runtime.get("playground_optimizer" if playground else "optimizer_in_use")),
+            "use_baidu": bool(runtime.get("playground_baidu") if playground else runtime.get("enhance") or runtime.get("upscale")),
             "partial": not playground,
         }
         # Keep the validated panel replay identifiers only after the snapshot cleaner
@@ -914,7 +933,7 @@ class PersonaStore:
                                       outbound_prompt=runtime.get("outbound_prompt", ""),
                                       reference_count=len(references), reference_thumbnails=items, replay=replay, **assignment)
 
-    def task_detail(self, task_id: str) -> dict:
+    def task_detail(self, task_id: str, *, registry: dict[str, str] | None = None) -> dict:
         task_id = self._task_id(task_id)
         with self._write_lock, _open_dir(self.root) as root_fd, _open_dir(self.task_cache.name, root_fd) as cache_fd:
             with _open_dir(task_id, cache_fd) as task_fd:
@@ -945,9 +964,20 @@ class PersonaStore:
             mode = manifest.get("playground_mode")
             replay = {"mode": mode if mode in ("t2i", "i2i", "persona") else "t2i",
                       "prompt": str(manifest.get("final_prompt") or "")[:16000], "partial": True}
+        if registry is not None and manifest.get('kind') == 'persona':
+            from .finished_library import resolve_cast
+            try:
+                cast = resolve_cast(manifest, registry, self)
+            except (ValueError, TypeError, AttributeError, KeyError):
+                cast = None
+            if cast:
+                names, _ = cast
+                replay.update(mode='persona', main_persona_id=names[0], companion_ids=names[1:])
         from .reference_selection import public_decision
         return {"task_id": task_id, "error_code": _manifest_label(manifest.get("error_code")),
+                "finished_hit": manifest.get("finished_hit") is True,
                 "state": _manifest_label(manifest.get("state")), "stage": _manifest_label(manifest.get("stage")),
+                "parameter_decision": manifest.get("parameter_decision", {}),
                 "timeline": timeline, "live": False, "review_warning": manifest.get("review_warning") is True,
                 "elapsed_seconds": _manifest_int(manifest["elapsed_ms"]) / 1000 if "elapsed_ms" in manifest else None,
                 "fallback_reason": str(manifest.get("fallback_reason") or "")[:256],
@@ -996,6 +1026,7 @@ class PersonaStore:
                     items.append({
                         "task_id": task_id,
                         "kind": _manifest_label(manifest.get("kind")),
+                        "finished_hit": manifest.get("finished_hit") is True,
                         "live": False, "review_warning": manifest.get("review_warning") is True,
                         "elapsed_seconds": _manifest_int(manifest["elapsed_ms"]) / 1000 if "elapsed_ms" in manifest else None,
                         "state": _manifest_label(manifest.get("state")),
@@ -1008,6 +1039,7 @@ class PersonaStore:
                         "output_count": len(outputs),
                         "output_bytes": sum(size for _, size in outputs),
                         "output_name": outputs[0][0] if outputs else "",
+                        "output_names": [name for name, _ in outputs],
                         "errors": [safe_label(redact_debug(error), 96) for error in errors[:5] if isinstance(error, str)] if isinstance(errors, list) else [],
                         "allocation": {},
                     })

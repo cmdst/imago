@@ -20,13 +20,13 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
 from web_client import page_call
 
-from imago_fusion.core.models import DEFAULT_FALLBACK_CAPTION_PROMPT
 from imago_fusion.integrations.web_api import GROUP_DEFS, PageAPI
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -661,11 +661,13 @@ class TestCompressWebui:
         fields = json.loads(SCHEMA.read_text(encoding="utf-8"))
         for group in (COMPRESS_GROUP, FALLBACK_GROUP):
             for field in fields[group]["items"]:
-                assert f'"{group}.{field}"' in source
+                path = f"{group}.{field}"
+                assert f'"{path}"' in source or f"'{path}'" in source
         for retired in ("target_kb", "min_bytes", "max_pixels", "vision_timeout_seconds"):
             assert retired not in source
         for size in ("target_mb", "min_mb"):
-            assert f'type="number" step="any" class="input" data-cfg-num="{COMPRESS_GROUP}.{size}"' in source
+            control = re.search(rf'<input [^>]*data-cfg-num="{COMPRESS_GROUP}\.{size}"[^>]*>', source)
+            assert control and all(attr in control[0] for attr in ('type="number"', 'step="any"', 'required', 'class="input"'))
 
     def test_studio_settings_tabs_and_no_inline_script(self):
         html = (REPO_ROOT / "pages" / "webui" / "index.html").read_text(encoding="utf-8")

@@ -161,7 +161,9 @@ def test_defaults_runtime_and_studio_validation():
     from imago_fusion.integrations.web_settings import SettingsError, settings_snapshot, save_settings
     schema = json.loads((ROOT / '_conf_schema.json').read_text())[GROUP]['items']
     expected = dict(enable=False, provider_id='', mode='tags', max_dynamic=2, skip_with_external=True)
-    assert asdict(load_config({}).reference_decision) == expected == settings_snapshot({}, [])["settings"][GROUP]
+    # The prompt lives in prompt_config; it is projected into runtime only, never double-saved.
+    assert asdict(load_config({}).reference_decision) == {**expected, 'prompt': ''}
+    assert expected == settings_snapshot({}, [])["settings"][GROUP]
     assert {key: field['default'] for key, field in schema.items()} == expected
     assert schema['skip_with_external']['type'] == 'bool'
     raw = type('Local', (dict,), {'save_config': lambda self: None})()
@@ -176,11 +178,12 @@ def test_defaults_runtime_and_studio_validation():
         raw.clear()
         saved = save_settings(raw, {GROUP: fields}, [])['settings'][GROUP]  # 1.6.0 group without the new key.
         assert raw[GROUP] == fields
-        assert saved == asdict(load_config(raw).reference_decision) == {**fields, 'skip_with_external': True}
+        assert saved == {**fields, 'skip_with_external': True}
+        assert asdict(load_config(raw).reference_decision) == {**saved, 'prompt': ''}
         for skip in (False, True):
             saved = save_settings(raw, {GROUP: {'skip_with_external': skip}}, [])['settings'][GROUP]
             assert saved == raw[GROUP] == {**fields, 'skip_with_external': skip}
-            assert asdict(load_config(raw).reference_decision) == saved
+            assert asdict(load_config(raw).reference_decision) == {**saved, 'prompt': ''}
 
 
 def test_host_auto_registration_features_and_reload(tmp_path, monkeypatch):

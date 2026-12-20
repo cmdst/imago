@@ -2,49 +2,12 @@ from __future__ import annotations
 
 import base64
 import binascii
-import math
-import re
 from urllib.parse import quote, parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .base import ProviderAdapter
 from ..core.errors import NoOutputError, UnsupportedResponse
 from ..core.models import GenerationRequest, ImageResult
-
-# ``default_size`` 的两种合法写法：像素尺寸（``1024x1024`` / ``1024*1024``）与
-# 比例串（``3:4``）。其余值（``auto`` / 空串 / 乱码）一律不产生 aspectRatio。
-_PIXELS = re.compile(r"^(\d+)\s*[x*]\s*(\d+)$", re.IGNORECASE)
-_RATIO = re.compile(r"^\d+(?:\.\d+)?:\d+(?:\.\d+)?$")
-
-
-def _aspect_ratio(size: str) -> str:
-    """把节点 ``size`` 归一成 Gemini 的 ``aspectRatio``；无法识别返回空串。
-
-    v1.2.2 的 Gemini 请求体里**完全没有**尺寸（``generationConfig`` 只有
-    ``responseModalities``），节点上填的 ``default_size`` 对 Gemini 静默无效
-    （用户以为是 3:4，出来是 1:1）。这里把尺寸约分成比例写进
-    ``generationConfig.imageConfig.aspectRatio``（吸收上游 imago v1.3.0 的 F2，
-    轨迹见其 diff；不引入 ``custom_params``）。
-
-    Args:
-        size: 请求里的 ``size`` 或节点的 ``default_size``。
-
-    Returns:
-        比例串（``1:1`` / ``3:4`` / ``16:9``）；空串、``auto``、无法识别的写法返回
-        ``""``（调用方据此**不写** ``imageConfig``，保持请求体与 v1.2.2 一致）。
-    """
-    text = str(size or "").strip()
-    if not text:
-        return ""
-    if _RATIO.match(text):
-        return text
-    match = _PIXELS.match(text)
-    if not match:
-        return ""
-    width, height = int(match.group(1)), int(match.group(2))
-    if width <= 0 or height <= 0:
-        return ""
-    divisor = math.gcd(width, height)
-    return f"{width // divisor}:{height // divisor}"
+from ..core.params import gemini_aspect_ratio as _aspect_ratio
 
 
 def _file_uri_with_key(uri: str, api_key: str, api_host: str) -> str:
@@ -140,7 +103,7 @@ class GeminiAdapter(ProviderAdapter):
             generation_config.setdefault(key, value)
         if image_config:
             generation_config["imageConfig"] = image_config
-        decision = self.thinking_decision()
+        decision = self.thinking_decision(request)
         if decision.applied and decision.carrier == "thinking_level":
             generation_config["thinkingConfig"] = {"thinkingLevel": decision.value}
         body = {"contents": [{"role": "user", "parts": parts}], "generationConfig": generation_config}

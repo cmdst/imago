@@ -8,6 +8,15 @@ from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit
 
 from .security import redact
 
+# Snapshot redaction relies on word boundaries. Fail closed for any residual
+# credential or image marker, including ones directly adjacent to CJK text.
+SENSITIVE_MARKER = re.compile(
+    r"(?<![a-z])(?:(?:api[_-]?)?keys?|token|secret|password|cookie|authorization)\s*[:=：]\s*(?!<redacted>)\S"
+    r"|bearer\s+(?!<redacted>)\S|sk-[a-z0-9_-]{8,}"
+    r"|base64[:,]|data:image|iVBORw|/9j/|R0lGOD|UklGR|[a-z0-9_+/-]{64,}",
+    re.IGNORECASE,
+)
+
 _MASK = "<redacted>"
 # Cover arbitrary media types, URL-safe base64 and URI parameters, not just
 # data:image/png. URI payloads and ordinary URLs are never needed in a snapshot.

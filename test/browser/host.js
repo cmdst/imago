@@ -9,7 +9,9 @@
     'quotas', 'quotas/save', 'personas', 'personas/create', 'personas/delete',
     'detail', 'upload', 'delete', 'preview', 'rebuild', 'summary', 'tasks', 'task-image',
     'references/update', 'references/auto-tag',
-    'settings', 'settings/save', 'playground/preview-prompt', 'playground/generate',
+    'settings', 'settings/save', 'prompts', 'models/test',
+    'finished', 'finished/thumbnail', 'finished/add', 'finished/update', 'finished/auto-tag', 'finished/delete',
+    'playground/preview-prompt', 'playground/generate',
     'playground/presets', 'playground/presets/thumbnail', 'playground/presets/auto-tag',
     'playground/presets/save', 'playground/presets/delete', 'tasks/detail',
   ]);

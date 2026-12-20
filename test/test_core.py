@@ -7,7 +7,6 @@ from pathlib import Path
 from imago_fusion.core.config import (
     load_config,
     optimizer_in_use,
-    persona_provider_settings,
     style_arg_consumed,
 )
 from imago_fusion.core.dedup import DEDUPE_WINDOW_SECONDS, is_duplicate_request
@@ -19,6 +18,7 @@ from imago_fusion.core.errors import (
     safe_creation_error_message,
 )
 from imago_fusion.core.models import GenerationRequest, ImageInput, ProviderConfig, QuotaConfig, TaskState
+from imago_fusion.core.persona_resolve import runner_persona_id
 from imago_fusion.providers.base import ProviderAdapter
 from imago_fusion.providers.dashscope import DashScopeMultimodalAdapter
 from imago_fusion.providers.openai_chat import OpenAIChatAdapter
@@ -51,14 +51,14 @@ class ConfigTests(unittest.TestCase):
         }]})
         self.assertEqual(blank.providers[0].default_size, "")
 
-    def test_persona_provider_settings_uses_umo_config(self):
-        # 会话命中配置优先（与主链 _decorate_llm_request 同源），未取到才回退默认；
-        # 会话命中配置存在但缺 provider_settings 时返回空 dict，不吞回全局默认。
-        umo = {"provider_settings": {"default_personality": "gpt_demo"}}
-        default = {"provider_settings": {"default_personality": "persona_demo"}}
-        self.assertEqual(persona_provider_settings(umo, default), {"default_personality": "gpt_demo"})
-        self.assertEqual(persona_provider_settings(None, default), {"default_personality": "persona_demo"})
-        self.assertEqual(persona_provider_settings({"other": 1}, default), {})
+    def test_runner_persona_uses_effective_umo_agent_config_only(self):
+        # 不用全局默认人格或遗留的 Provider 配置补造会话来源。
+        stale = {"provider_settings": {"default_personality": "persona_demo"}}
+        agent = {"runtime": "astrbot", "config": {"persona": {"persona_id": "gpt_demo"}}}
+        self.assertEqual(runner_persona_id({**stale, "agent": agent}), "gpt_demo")
+        self.assertEqual(runner_persona_id(None), "")
+        self.assertEqual(runner_persona_id(stale), "")
+        self.assertEqual(runner_persona_id({**stale, "agent": {"runtime": "astrbot", "config": {}}}), "")
 
     def test_style_labels_map_to_internal_keys_and_legacy_values_fall_back(self):
         for label, internal in (

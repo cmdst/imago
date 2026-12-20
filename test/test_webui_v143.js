@@ -159,9 +159,10 @@ test('地址换域时拒绝沿用凭据，服务端拒绝保留草稿，重填�
   assert.equal(ui.state.dirty, false);
 });
 
-test('设置仅提交实际编辑，精确保留浮点 MB、零超时和空识图提示词', async () => {
-  const draft = { reference_compress_config: { target_mb: 0.0625, min_mb: 0 }, reference_fallback_config: { caption_prompt: '', timeout_seconds: 0 } };
-  const { ui, el, posts, input } = boot(() => settingsSnapshot(draft));
+test('设置精确保留浮点 MB、零超时；识图提示词改由独立页面提交', async () => {
+  const draft = { reference_compress_config: { target_mb: 0.0625, min_mb: 0 }, reference_fallback_config: { timeout_seconds: 0 } };
+  const saved = { ...draft, reference_fallback_config: { ...draft.reference_fallback_config, caption_prompt: '旧提示词' } };
+  const { ui, el, posts, input } = boot(() => settingsSnapshot(saved));
   await ui.loadSettings();
   const html = el('#settings-panel').innerHTML;
   assert.match(html, /参考图压缩管线/);
@@ -169,12 +170,13 @@ test('设置仅提交实际编辑，精确保留浮点 MB、零超时和空识�
   assert.doesNotMatch(html, /target_kb|min_bytes|max_pixels|vision_timeout_seconds/);
   await input('cfgNum', 'reference_compress_config.target_mb', '0.0625');
   await input('cfgNum', 'reference_compress_config.min_mb', '0');
-  await input('cfgStr', 'reference_fallback_config.caption_prompt', '');
+  assert.doesNotMatch(html, /data-cfg-str="reference_fallback_config.caption_prompt"/);
+  await input('cfgStr', 'reference_fallback_config.caption_prompt', ''); // 过期控件事件不混入普通配置
   await input('cfgNum', 'reference_fallback_config.timeout_seconds', '0');
   await ui.saveAll();
   assert.deepEqual(posts, [['settings/save', { settings: draft }]]);
   assert.deepEqual(json(ui.state.settingsBaseline.reference_compress_config), draft.reference_compress_config);
-  assert.deepEqual(json(ui.state.settingsBaseline.reference_fallback_config), draft.reference_fallback_config);
+  assert.deepEqual(json(ui.state.settingsBaseline.reference_fallback_config), saved.reference_fallback_config);
   assert.equal(ui.state.settingsEdits.size, 0);
 });
 

@@ -23,7 +23,10 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
+
+from .errors import InvalidImageSize
 
 # 七种接口类型：六个旧类型顺序不变，``xai_image`` 追加在末尾（契约 C1）。
 # 这是**稳定英文协议值**：配置里的 ``api_type`` 原样读写，界面只替换显示名。
@@ -160,6 +163,8 @@ def resolve_thinking(api_type: str, model: str, value: str) -> ThinkingDecision:
             f"思考控制 忽略 api_type={api_type} value={text} reason=invalid_value",
         ))
     if api_type == "openai_image":
+        if model.strip().lower() in ("dall-e-2", "dall-e-3"):
+            return ThinkingDecision(debug=("思考控制 忽略 api_type=openai_image reason=unsupported_model",))
         return ThinkingDecision("complexity", _OPENAI_IMAGE_THINKING[text])
     if api_type == "openai_chat":
         return ThinkingDecision("reasoning_effort", _OPENAI_CHAT_THINKING[text])
@@ -185,6 +190,33 @@ def resolve_thinking(api_type: str, model: str, value: str) -> ThinkingDecision:
     ))
 
 
+PIXEL_SIZE = re.compile(r"([1-9][0-9]{0,5})\s*[x*×]\s*([1-9][0-9]{0,5})", re.IGNORECASE)
+
+
+def openai_image_size(request, config) -> str:
+    """唯一的 OpenAI 画幅换算：适配器、预览和恢复均以本轮模型为准。"""
+    value = (str(request.size or "").strip() or str(request.aspect_ratio or "").strip()
+             or str(config.default_size or "").strip()).lower()
+    if value in ("", "auto"):
+        return value
+    if len(value) > 64:
+        raise InvalidImageSize()
+    pixels = PIXEL_SIZE.fullmatch(value)
+    if pixels:
+        return f"{pixels[1]}x{pixels[2]}"
+    ratio = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)", value)
+    if not ratio:
+        raise InvalidImageSize()
+    width, height = map(Decimal, ratio.groups())
+    if not width or not height:
+        raise InvalidImageSize()
+    model = config.model.strip().lower()
+    if width == height or model == "dall-e-2":
+        return "1024x1024"
+    long_edge = 1792 if model == "dall-e-3" else 1536
+    return f"{long_edge}x1024" if width > height else f"1024x{long_edge}"
+
+
 def gemini_aspect_ratio(size: str) -> str:
     """把尺寸归一成 Gemini 的 ``aspectRatio``；无法识别返回空串。
 
@@ -196,7 +228,7 @@ def gemini_aspect_ratio(size: str) -> str:
         return ""
     if re.fullmatch(r"\d+(?:\.\d+)?:\d+(?:\.\d+)?", text):
         return text
-    match = re.fullmatch(r"(\d+)\s*[x*]\s*(\d+)", text, re.IGNORECASE)
+    match = re.fullmatch(r"(\d{1,6})\s*[x*×]\s*(\d{1,6})", text, re.IGNORECASE)
     if match is None:
         return ""
     width, height = int(match.group(1)), int(match.group(2))

@@ -33,7 +33,7 @@ WEBUI = ROOT / "pages" / "webui"
 sys.path.insert(0, str(Path(sys.argv[1]).resolve().parents[2]))
 with redirect_stdout(sys.stderr):
     from astrbot.api.web import PluginRequest, bind_request_context
-    from astrbot.api.provider import DecisionBooleanAnswer, DecisionProvider, ProviderType
+    from astrbot.api.provider import DecisionBooleanAnswer, DecisionProvider, LLMResponse, Provider, ProviderType
     from astrbot.core.provider.decision import DecisionService
     from astrbot.core.star.context import Context
 
@@ -55,6 +55,8 @@ from imago_fusion.services.persona_store import PersonaStore
 from imago_fusion.services.quota_store import QuotaStore
 
 PREFIX = "/api/v1/plugins/extensions/imago_fusion/"
+REAL_PREPARE = {"v160", "v161", "v171", "v180"}
+REAL_PLAYGROUND = REAL_PREPARE | {"v155"}
 
 
 def changed_paths(baseline, current, prefix=()):
@@ -174,6 +176,72 @@ def setup_decision(context):
     ))
 
 
+class StudioProvider(Provider):
+    """Only v180 uses this local Provider through the host's real Context.llm_generate."""
+
+    def __init__(self):
+        super().__init__({"id": "fixture-aux", "modalities": ["text", "image"]}, {})
+        self.set_model("fixture-alt")
+        self.text_probes = self.vision_probes = 0
+
+    def meta(self):
+        return SimpleNamespace(id="fixture-aux", model=self.get_model(), type="chat_completion",
+                               provider_type=ProviderType.CHAT_COMPLETION)
+
+    def get_current_key(self):
+        return ""
+
+    def set_key(self, key):
+        raise AssertionError("offline provider")
+
+    async def get_models(self):
+        return [self.get_model()]
+
+    @staticmethod
+    def read_blocks(url):
+        # Decode the actual randomized challenge, not an answer from the prompt or fixture.
+        colors = {(255, 0, 0): "红", (0, 255, 0): "绿", (0, 0, 255): "蓝",
+                  (255, 255, 0): "黄", (0, 0, 0): "黑", (255, 255, 255): "白"}
+        assert url.startswith("data:image/png;base64,")
+        with Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1], validate=True))) as image:
+            assert image.format == "PNG" and image.size == (96, 96) and image.mode == "RGB"
+            return "".join(colors[image.getpixel((x, y))] for y in (24, 72) for x in (24, 72))
+
+    async def text_chat(self, *, system_prompt="", image_urls=None, **kwargs):
+        if "IMAGO probe" in system_prompt:
+            if image_urls:
+                [url] = image_urls
+                answer = self.read_blocks(url)
+                self.vision_probes += 1
+            else:
+                answer = "OK"
+                self.text_probes += 1
+        elif image_urls:
+            [url] = image_urls
+            assert url.startswith("data:image/jpeg;base64,")
+            with Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1], validate=True))) as image:
+                assert image.format == "JPEG" and image.size == (280, 140)
+                image.verify()
+            answer = '{"tags":["海湾","余晖"],"note":"岸边薄暮"}'
+        elif '"parameters"' in system_prompt:
+            answer = '{"scene":"wide sunset","parameters":{"aspect_ratio":"16:9","thinking":"medium"}}'
+        else:
+            raise AssertionError("unexpected offline request")
+        return LLMResponse(role="assistant", completion_text=answer)
+
+
+def setup_studio(context):
+    provider = StudioProvider()
+    registry = {provider.meta().id: provider}
+    context.provider_manager = SimpleNamespace(
+        decision_provider_insts=[], provider_insts=[provider], inst_map=registry,
+        get_provider_by_id=AsyncMock(side_effect=registry.get),
+    )
+    context.get_all_providers = Context.get_all_providers.__get__(context)
+    context.llm_generate = Context.llm_generate.__get__(context)
+    return provider
+
+
 class FixturePlugin:
     def __init__(self, root, scenario):
         self.store = PersonaStore(root)
@@ -186,7 +254,7 @@ class FixturePlugin:
         providers = [
             {"id": "fixture-node", "api_type": "astrbot_native", "astrbot_provider_id": "fixture-provider"}
         ] if scenario != "empty" else []
-        if scenario in {"writes", "probe", "probe-rejected", "toggle", "toggle-fail", "v155", "v160", "v161", "v171"}:
+        if scenario in REAL_PLAYGROUND or scenario in {"writes", "probe", "probe-rejected", "toggle", "toggle-fail"}:
             host = "https://fixture.invalid/v1"
             keys = ["synthetic-fixture-only"]
             providers.append({"id": "fixture-http", "api_type": "openai_image", "base_url": host, "api_keys": keys})
@@ -201,9 +269,11 @@ class FixturePlugin:
             image = make_image()
             task_id, name = "a1" * 8, "fixture.png"
             (self.store.task_output_dir(task_id) / name).write_bytes(image)
+            other = make_image((120, 62, 72))
+            (self.store.task_output_dir(task_id) / 'other.png').write_bytes(other)
             self.store.update_task_manifest(
-                task_id, state="succeeded", kind="generic",
-                outputs=[{"file": name, "size": len(image)}],
+                task_id, state="succeeded", kind="draw",
+                outputs=[{"file": name, "size": len(image)}, {"file": "other.png", "size": len(other)}],
                 image_delivery={"attempted": True, "success": True},
             )
         if scenario == "v155":
@@ -263,20 +333,28 @@ class FixturePlugin:
                     return SimpleNamespace(completion_text=json.dumps(answer, ensure_ascii=False))
 
                 self.context.llm_generate.side_effect = respond
+        if scenario == "v180":
+            self.studio = setup_studio(self.context)
+            config.update(
+                optimizer_config={"optimizer_provider_id": "fixture-aux", "vision_provider_id": "fixture-aux"},
+                prompt_config={}, reference_compress_config={}, finished_library_config={},
+            )
         if scenario in {"toggle", "toggle-fail"}:
             providers[0].update(enabled=True, stream=False)
             providers[1].update(enabled=True, enable_proxy=False, model="saved-http-model")
+        if scenario == "settings":
+            # Observe each leaf on success; settings-fail still exercises rollback of a missing group.
+            config["optimizer_config"] = {}
         if scenario in {"settings", "settings-fail"}:
             config["task_config"] = {"debug_mode": False, "max_concurrent_tasks": 3}
             config["reference_compress_config"] = {"enable": True, "max_edge": 1536}
-        if scenario in {"settings", "settings-fail"}:
             config["baidu_config"] = {"api_key": "synthetic-baidu-key", "secret_key": "synthetic-baidu-secret"}
         self.raw_config = FixtureConfig(
             root / "config.json", config, fail_once=scenario in {"toggle-fail", "settings-fail"},
         )
         self.initial_config = json.loads(self.raw_config.path.read_bytes())
         self.initial_bindings = self._binding_bytes()
-        if scenario in {"v155", "v160", "v161", "v171"}:
+        if scenario in REAL_PLAYGROUND:
             self.scheduler = TaskScheduler(lambda: load_config(self.raw_config), self, self.finish, lambda *args: None,
                                            bindings=self.bindings)
 
@@ -288,7 +366,7 @@ class FixturePlugin:
         return ImagoFusion._companion_capacity(self, cfg)
 
     async def _prepare(self, task):
-        if self.scenario in {"v160", "v161", "v171"}:
+        if self.scenario in REAL_PREPARE:
             from imago_fusion.main import ImagoFusion
             instance = object.__new__(ImagoFusion)
             instance.__dict__.update(self.__dict__)
@@ -300,6 +378,10 @@ class FixturePlugin:
 
     def post(self, _url, **_kwargs):
         self.generation_requests += 1
+        if self.scenario == "v180":
+            payload = _kwargs["json"]
+            assert _url == "https://fixture.invalid/v1/images/generations"
+            assert payload["size"] == "1024x1536" and payload["complexity"] == "high"
         return self._image_response()
 
     @asynccontextmanager
@@ -341,6 +423,8 @@ class FixturePlugin:
             "probeRequests": self.upstream.requests,
             "validProbeRequests": self.upstream.valid_requests,
             "generationRequests": self.generation_requests,
+            **({"textProbes": self.studio.text_probes, "visionProbes": self.studio.vision_probes}
+               if self.scenario == "v180" else {}),
         }
 
     def get_all_providers(self):
@@ -404,7 +488,7 @@ class FixturePlayground:
 
 def create_app(plugin, sdk, dashboard):
     api = PageAPI(plugin, probe_session_factory=plugin.upstream.session, probe_resolver=plugin.upstream.resolve)
-    if plugin.scenario not in {"v155", "v160", "v161", "v171"}:
+    if plugin.scenario not in REAL_PLAYGROUND:
         for operation in ("preview_prompt", "generate"):
             setattr(api._playground, operation, getattr(FixturePlayground(plugin), operation))
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)

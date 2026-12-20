@@ -18,7 +18,10 @@ from ..core.config import API_TYPES, load_config
 from ..core.credential_binding import CredentialBindings, group_fingerprint, origin_of
 from ..core.errors import DuplicateImage, SummaryError, safe_creation_error_message
 from ..core.models import DEFAULT_FALLBACK_CAPTION_PROMPT
-from ..core.prompt_snapshot import redact_known_secrets
+from ..core.prompt_snapshot import configured_secrets, redact_known_secrets
+from ..core import params as core_params
+from ..services.finished_library import FinishedLibrary, public_item
+from . import reference_assets
 from ..core.provider_defaults import PROVIDER_TYPE_DEFAULTS, provider_type_defaults
 from ..core.security import redact
 from ..services.persona_store import ALLOWED_MIME, PersonaReferenceError, reference_patch
@@ -43,11 +46,6 @@ _BINDING_FAILURE_HINTS = {
         "这次提交仍带着该节点在旧主机上用过的旧凭据；换主机必须填写新主机的 Key，或先勾选清空密钥。"
     ),
 }
-
-try:  # 共享形状源（后端独占实现）；旧库上导入失败时降级为只读空目录。
-    from ..core import params as core_params
-except ImportError:  # pragma: no cover - 仅在未同步 v1.4.3 core 时触发
-    core_params = None
 
 
 def _ok(message: str = "ok", **data):
@@ -591,12 +589,12 @@ def _catalog() -> dict[str, Any]:
     「新建节点或仍为空/未手改时」的回填来源，不是运行时兜底地址（运行时仍用配置里
     实际存的值）。节点级参数字段表已随 ``custom_params`` 一起退役。
     """
-    thinking_values = [str(item) for item in getattr(core_params, "THINKING_VALUES", ())]
+    thinking_values = list(core_params.THINKING_VALUES)
     catalog: dict[str, Any] = {
         "version": 2,
         "api_types": [],
         "thinking_values": thinking_values,
-        "thinking_labels": dict(getattr(core_params, "THINKING_LABELS", {}) or {}),
+        "thinking_labels": dict(core_params.THINKING_LABELS),
         "groups": _groups_meta(),
     }
     for item in PROVIDER_TYPE_DEFAULTS:
@@ -608,9 +606,7 @@ def _catalog() -> dict[str, Any]:
             "requires_api_keys": item.requires_api_keys,
             "requires_provider_id": item.requires_provider_id,
             "supports_model_probe": item.api_type in node_probe.SUPPORTED_TYPES,
-            "thinking": (
-                core_params.thinking_carrier(item.api_type) if core_params is not None else ""
-            ) or "none",
+            "thinking": core_params.thinking_carrier(item.api_type) or "none",
         })
     return catalog
 
@@ -812,6 +808,14 @@ class PageAPI:
             "personas/create": ("POST", self.create_local_persona),
             "personas/delete": ("POST", self.delete_local_persona),
             "tasks": ("GET", self.tasks),
+            "finished": ("GET", self.finished),
+            "finished/thumbnail": ("GET", self.finished_thumbnail),
+            "finished/add": ("POST", self.finished_add),
+            "finished/update": ("POST", self.finished_update),
+            "finished/auto-tag": ("POST", self.finished_tag),
+            "finished/delete": ("POST", self.finished_delete),
+            "models/test": ("POST", self.test_model),
+            "prompts": ("GET", self.prompts),
             "tasks/detail": ("GET", self.task_detail),
             "task-image": ("GET", self.task_image),
             "providers/rename": ("POST", self.rename_provider),
@@ -860,6 +864,92 @@ class PageAPI:
         return await handler()
 
     # ---------------------------------------------------------- 系统设置 / 创作测试台
+    async def prompts(self):
+        from ..core.prompt_rules import catalog
+        return _ok(prompts=catalog())
+
+    async def test_model(self):
+        try:
+            body = await _json_object(max_bytes=4096)
+            from .model_probe import probe
+            return _ok(**await probe(self.plugin.context, body))
+        except _PageInputError as exc:
+            return _input_error(exc)
+        except ValueError:
+            return _err('模型测试参数无效，请检查用途和模型选择')
+
+    async def finished(self):
+        try:
+            rows = await asyncio.to_thread(FinishedLibrary(self.plugin.store).list)
+            return _ok(items=[public_item(row) for row in rows])
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            return _err('无法读取成图素材库', 500, code='finished_read_failed')
+
+    async def finished_thumbnail(self):
+        if request.query.keys() != {'id'} or len(request.query.getlist('id')) != 1:
+            return _err('请提供一个成图素材编号')
+        try:
+            library = FinishedLibrary(self.plugin.store)
+            _, data = await asyncio.to_thread(library.snapshot, request.query.get('id'))
+            response = _ok(data_url=await asyncio.to_thread(reference_assets.thumbnail_url, data))
+            response.headers['Cache-Control'] = 'no-store'
+            return response
+        except (KeyError, FileNotFoundError):
+            return _err('成图不存在或已变化', 404)
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+            return _err('无法读取成图缩略图', 400)
+
+    async def finished_add(self):
+        return await self._edit_finished('add')
+
+    async def finished_update(self):
+        return await self._edit_finished('update')
+
+    async def finished_delete(self):
+        return await self._edit_finished('delete')
+
+    async def finished_tag(self):
+        return await self._edit_finished('tag')
+
+    async def _edit_finished(self, operation):
+        try:
+            body = await _json_object(max_bytes=8192)
+            library = FinishedLibrary(self.plugin.store)
+            if operation == 'add':
+                if body.keys() != {'task_id', 'filename'} or not isinstance(body['task_id'], str):
+                    return _err('只接受任务编号和已交付图片名')
+                filename = _bare_image_name(body['filename'])
+                registry = await self.plugin._character_registry()
+                item = await asyncio.to_thread(library.add, body['task_id'], filename, registry,
+                                               configured_secrets(load_config(self.plugin.raw_config)))
+            else:
+                ident = library.validate_id(body.pop('id', None))
+                if operation == 'update':
+                    metadata = {k: v for k, v in body.items() if k != 'enabled'}
+                    if metadata:
+                        reference_assets._check_secrets(reference_patch(metadata), configured_secrets(load_config(self.plugin.raw_config)))
+                    item = await asyncio.to_thread(library.update, ident, body)
+                elif body:
+                    return _err('只接受成图素材编号')
+                elif operation == 'delete':
+                    await asyncio.to_thread(library.delete, ident)
+                    return _ok('已从素材库移除')
+                else:
+                    item = await reference_assets.auto_tag_finished(self.plugin, library, ident)
+            return _ok(item=public_item(item))
+        except _PageInputError as exc:
+            return _input_error(exc)
+        except AssetError as exc:
+            return _err(exc.message, exc.status, code=exc.code)
+        except (KeyError, FileNotFoundError):
+            return _err('成图不存在或已变化', 404, code='finished_missing')
+        except OverflowError:
+            return _err('图片或素材库超过大小限制', 413)
+        except (ValueError, TypeError):
+            return _err('请检查成图、角色、标签及备注，不能包含凭据或链接')
+        except Exception:  # noqa: BLE001 - host errors must not expose credentials in a Studio response.
+            return _err('无法更新成图素材库', 500, code='finished_write_failed')
+
     async def settings(self):
         try:
             snapshot = settings_snapshot(self.plugin.raw_config, self._chat_providers())
@@ -978,18 +1068,14 @@ class PageAPI:
 
     # ------------------------------------------------------------------ 人设
     async def _host_persona_ids(self) -> set[str]:
-        list_ids = getattr(self.plugin, "list_persona_ids", None)
-        return set(await list_ids()) if callable(list_ids) else set()
+        return set(await self.plugin.list_persona_ids())
 
     async def _host_persona(self, persona_id: str) -> tuple[bool, bool, str]:
-        # 空 prompt 的宿主人设仍然保留身份；旧宿主的列表有时不包含其 lookup 项。
+        # 与命令使用同一份 personas_v3 名单，空 prompt 仍保留宿主身份。
         host_ids = await self._host_persona_ids()
-        exact = persona_id in host_ids
-        if not exact and any(value.casefold() == persona_id.casefold() for value in host_ids):
-            return False, True, ""
-        prompt = await self.plugin.get_persona_prompt(persona_id)
-        host_exists = exact or bool(prompt)
-        return host_exists, host_exists, prompt
+        if persona_id in host_ids:
+            return True, True, await self.plugin.get_persona_prompt(persona_id)
+        return False, persona_id.casefold() in {value.casefold() for value in host_ids}, ""
 
     async def _character(self, value: Any) -> tuple[str, str, str, str]:
         persona_id = _visible_persona_id(value)
@@ -1013,11 +1099,10 @@ class PageAPI:
                         continue
                 except _PageInputError:
                     continue
-                # 兼容旧宿主：列表漏项但 lookup 可查时，同名仍以宿主为准。
                 if value in host_ids:
                     sources[value] = "persona"
                 elif value.casefold() not in reserved:
-                    sources[value] = "persona" if await self.plugin.get_persona_prompt(value) else "local"
+                    sources[value] = "local"
             return _ok(personas=[{"id": value} for value in sources], sources=sources)
         except Exception:
             return _err("无法读取 Persona 列表", 500)
@@ -1249,7 +1334,13 @@ class PageAPI:
             active = getattr(getattr(self.plugin, "scheduler", None), "tasks", {})
             if task_id in active:
                 return _ok(task=live_task(active[task_id][0], detail=True))
-            detail = await asyncio.to_thread(self.plugin.store.task_detail, task_id)
+            kwargs = {}
+            if hasattr(self.plugin, '_character_registry'):
+                try:
+                    kwargs['registry'] = await self.plugin._character_registry()
+                except Exception:  # noqa: BLE001 - host roster errors cannot hide historical diagnostics.
+                    kwargs['registry'] = None
+            detail = await asyncio.to_thread(self.plugin.store.task_detail, task_id, **kwargs)
             return _ok(task=detail)
         except (ValueError, FileNotFoundError, NotADirectoryError, RecursionError):
             return _err("任务详情不存在", 404, code="task_not_found")
@@ -1786,11 +1877,7 @@ class PageAPI:
         # 没有节点提交（或只有删除）时它就是空集合 ⇒ 不登记、不动绑定。
         explicit_nodes: set[str] = set()
         known_types = _api_type_set()
-        thinking_values = (
-            {str(value) for value in getattr(core_params, "THINKING_VALUES", ())}
-            if core_params
-            else {"", "off", "low", "medium", "high", "max"}
-        )
+        thinking_values = set(core_params.THINKING_VALUES)
 
         if incoming is _MISSING and not declared_deleted:
             saved = None

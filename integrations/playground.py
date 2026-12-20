@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from ..core.config import STYLES, STYLE_OPTIONS, load_config
 from ..core.images import raster_mime
 from ..core.models import DrawTask, GenerationRequest, ImageInput, TaskState
+from ..core.params import PIXEL_SIZE, THINKING_VALUES
 from ..core.persona_lookup import companion_capacity
 from ..core.prompt_snapshot import configured_secrets, native_secrets, redact_snapshot_text
 from ..core.prompting import playground_prompt_layers
@@ -24,7 +25,7 @@ MAX_REFERENCE_BYTES = 32 * 1024 * 1024
 PLAYGROUND_MAX_BODY_BYTES = 45 * 1024 * 1024
 _MIME_EXTENSION = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
 _RATIO = re.compile(r"[1-9][0-9]?:[1-9][0-9]?\Z")
-_FIELDS = frozenset({"mode", "prompt", "node_id", "style_override", "ratio", "main_persona_id",
+_FIELDS = frozenset({"mode", "prompt", "node_id", "style_override", "ratio", "size", "thinking", "main_persona_id",
                      "companion_ids", "use_optimizer", "reference_images", "use_baidu", "scene_preset_id", "scene_revision"})
 
 
@@ -174,6 +175,12 @@ class PlaygroundService:
         ratio = _text(body.get("ratio", ""), 5)
         if ratio and not _RATIO.fullmatch(ratio):
             raise PlaygroundError("图片比例必须如 1:1 或 16:9")
+        size = _text(body.get("size", ""), 64).lower()
+        if size and (ratio or (size != "auto" and not PIXEL_SIZE.fullmatch(size))):
+            raise PlaygroundError("尺寸请填写正整数宽x高或 auto，与比例二选一")
+        thinking = _text(body.get("thinking", ""), 16).lower()
+        if thinking not in THINKING_VALUES:
+            raise PlaygroundError("未知的绘图思考强度")
         style = _text(body.get("style_override", ""), 64)
         if style == "__follow__":
             style = ""
@@ -196,9 +203,10 @@ class PlaygroundService:
         images = await asyncio.to_thread(_references, raw_images, min(cfg.max_upload_bytes, MAX_REFERENCE_BYTES))
         if mode == "i2i" and not images:
             raise PlaygroundError("图生图模式至少需要一张参考图")
-        task = DrawTask(uuid.uuid4().hex, "", GenerationRequest(prompt, aspect_ratio=ratio, references=images),
+        task = DrawTask(uuid.uuid4().hex, "", GenerationRequest(prompt, size=size, aspect_ratio=ratio, references=images),
                         kind="playground", created_at=time.monotonic())
         task.runtime.update(
+            requested_thinking=thinking,
             primary_provider_id=self.plugin.store.get_primary_provider_id(),
             playground_node_id="" if node_id == "auto" else node_id,
             playground_mode=mode, playground_style=style, playground_optimizer=use_optimizer,

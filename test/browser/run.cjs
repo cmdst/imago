@@ -6,6 +6,7 @@ const { dirname, join } = require('node:path');
 const { createInterface } = require('node:readline');
 const { personaRace } = require('./persona-race.cjs');
 const { studioV170 } = require('./studio-v170.cjs');
+const { studioV180 } = require('./studio-v180.cjs');
 
 const use = (name, fallback) => process.env[name] || (existsSync(fallback) ? fallback : undefined);
 const sdk = process.env.ASTRBOT_PAGE_SDK;
@@ -595,9 +596,15 @@ async function personasAndMedia(ui) {
   await has(el('#task-list'), '成功');
   await loadedImage(el('#task-list img'), 360);
   await waitCount('GET', 'task-image');
+  const first = await el('#task-list img').getAttribute('src');
+  await el('#task-list [data-task-step="1"]').click();
+  await has(el('#task-list [data-task-position]'), '2 / 2');
+  await waitCount('GET', 'task-image', 200, 2);
+  await loadedImage(el('#task-list img'), 360);
+  verify(first !== await el('#task-list img').getAttribute('src'), 'other-delivered-thumbnail');
   await el('#task-list [data-task-preview]').click();
   await loadedImage(el('#lightbox-image'), 480);
-  await waitCount('GET', 'task-image', 200, 2);
+  await waitCount('GET', 'task-image', 200, 3);
   await el('#lightbox-close').click();
 }
 
@@ -654,21 +661,32 @@ async function responsive(ui, touch) {
   verify(!(await sizeHelp.textContent()).includes('换算为预设像素'), 'native-size-help');
   await openTab(ui, 'settings', touch);
   await activate(el('[data-sub=reference]'));
+  await activate(el('#compression-advanced summary'));
   verify(await el('[data-cfg-range="reference_compress_config.max_edge"]').isVisible(), 'compression-sliders');
+}
+
+// Prompt templates now have an independent editor. Keep a normal optimizer setting dirty
+// while exercising the settings panel's immediate save and rollback paths.
+async function optimizerDraft(ui) {
+  const trigger = ui.el('#set-opt-prov .cselect-trigger');
+  await has(trigger, '跟随当前会话默认 LLM');
+  await trigger.click();
+  await ui.el('#set-opt-prov [data-val="fixture-aux"]').click();
+  await has(trigger, 'fixture-aux');
+  return trigger;
 }
 
 async function settingsSave(ui) {
   await openTab(ui, 'settings');
   await ui.waitCount('GET', 'settings');
   const optimizer = setting(ui, 'bool', 'optimizer_config.enable_optimizer');
-  const prompt = setting(ui, 'str', 'optimizer_config.optimizer_prompt');
   const before = await optimizer.isChecked();
-  await prompt.fill('fixture-optimizer-draft');
+  const provider = await optimizerDraft(ui);
   await flipSwitch(optimizer);
   await ui.waitCount('POST', 'settings/save');
   await notice(ui, '开关已保存');
-  await equalInput(prompt, 'fixture-optimizer-draft', 'settings-switch-keeps-unrelated-draft');
-  await configObservation(ui, ['optimizer_config'], 1, 'single-switch-commit');
+  await has(provider, 'fixture-aux');
+  await configObservation(ui, ['optimizer_config/enable_optimizer'], 1, 'single-switch-commit');
   await ui.el('[data-sub="baidu"]').click();
   const apiKey = setting(ui, 'str', 'baidu_config.api_key');
   const secret = setting(ui, 'str', 'baidu_config.secret_key');
@@ -681,8 +699,8 @@ async function settingsSave(ui) {
   verify(await ui.count('POST', 'providers/save', 0) === 0, 'settings-do-not-write-providers');
   await ui.page.reload({waitUntil: 'domcontentloaded'});
   await openTab(ui, 'settings');
-  await prompt.waitFor();
-  await equalInput(prompt, 'fixture-optimizer-draft', 'draft-after-explicit-save');
+  await has(provider, 'fixture-aux');
+  await configObservation(ui, ['optimizer_config/enable_optimizer', 'optimizer_config/optimizer_provider_id'], 2, 'draft-after-explicit-save');
   verify(await optimizer.isChecked() === !before, 'settings-switch-survives-reload');
 }
 
@@ -690,15 +708,18 @@ async function settingsRollback(ui) {
   await openTab(ui, 'settings');
   const field = setting(ui, 'bool', 'optimizer_config.enable_optimizer');
   const before = await field.isChecked();
-  const prompt = setting(ui, 'str', 'optimizer_config.optimizer_prompt');
-  await prompt.fill('fixture-rollback-draft');
+  const provider = await optimizerDraft(ui);
   await flipSwitch(field);
   await ui.waitCount('POST', 'settings/save', 500);
   await field.and(ui.el('[aria-busy="false"]')).waitFor({state: 'attached'});
   verify(await field.isChecked() === before, 'failed-settings-switch-restored');
-  await equalInput(prompt, 'fixture-rollback-draft', 'failed-settings-switch-keeps-draft');
-  const observed = await ui.observations();
-  verify(observed.diskMatchesMemory && !observed.changedConfigPaths.length, 'failed-settings-switch-restores-disk');
+  await has(provider, 'fixture-aux');
+  verify(await ui.el('#btn-save-all').isEnabled(), 'failed-settings-switch-keeps-draft');
+  await configObservation(ui, [], 2, 'failed-settings-switch-restores-disk');
+  await ui.page.reload({waitUntil: 'domcontentloaded'});
+  await openTab(ui, 'settings');
+  await has(provider, '跟随当前会话默认 LLM');
+  verify(await field.isChecked() === before, 'failed-settings-switch-survives-reload');
 }
 
 async function playgroundFlow(ui) {
@@ -1279,7 +1300,13 @@ const android = width => ({
 });
 
 const v170 = (width, rollback) => studioV170({verify, openTab, has, studioLayout, desktop, android, configObservation, prefix: API_PATH}, width, rollback);
+const v180 = width => ['v180', width === 1280 ? desktop : android(width), ui => studioV180(ui, width, {
+  verify, openTab, has, studioLayout, configObservation, loadedImage, equalInput, prefix: API_PATH,
+})];
 const cases = {
+  'v180-desktop': v180(1280),
+  'v180-touch-360': v180(360),
+  'v180-touch-393': v180(393),
   'v171-desktop': ['v171', desktop, ui => studioV171(ui, 1280)],
   ...Object.fromEntries([360,393].map(width=>[`v171-touch-${width}`, ['v171',android(width),ui=>studioV171(ui,width)]])),
   'v170-desktop': v170(1280),

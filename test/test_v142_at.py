@@ -1019,7 +1019,7 @@ class EntryFreezeTests(unittest.IsolatedAsyncioTestCase):
                 # 人格解析挂起期间事件被改写（t1 的 :2082→:534 路径）。
                 frozen.append((identity.sender_user_id, identity.umo))
                 inner_event.mutate(sender="2002", umo="aiocqhttp:GroupMessage:g2")
-                return "persona", "prompt"
+                return "persona", "prompt", "conversation"
 
             plugin._resolve_persona = resolve_persona
             async for _ in plugin.photo_command(event, "拍一张"):
@@ -1027,6 +1027,7 @@ class EntryFreezeTests(unittest.IsolatedAsyncioTestCase):
             submitted = plugin.scheduler.submitted
 
         self.assertEqual(frozen, [("1001", "aiocqhttp:GroupMessage:g1")])
+        self.assertEqual(submitted[0].runtime["persona_source"], "conversation")
         self.assertEqual(submitted[0].owner_user_id, "1001")
         self.assertEqual(submitted[0].umo, "aiocqhttp:GroupMessage:g1")
 
@@ -1041,7 +1042,7 @@ class EntryFreezeTests(unittest.IsolatedAsyncioTestCase):
             async def resolve_persona(inner_event, identity=None):
                 resolved.append(identity.sender_user_id)
                 inner_event.mutate(sender="2002", umo="aiocqhttp:GroupMessage:g2")
-                return "persona", "prompt"
+                return "persona", "prompt", "conversation"
 
             plugin._resolve_persona = resolve_persona
             async for _ in plugin.photo_command(event, "拍一张"):
@@ -1059,11 +1060,8 @@ class EntryFreezeTests(unittest.IsolatedAsyncioTestCase):
                 plugin = self._plugin(directory, mutate=lambda: event.mutate(sender="2002"))
 
                 async def resolve_persona(inner_event, identity=None):
-                    return "persona", "prompt"
+                    return "persona", "prompt", "conversation"
 
-                # v1.4.2 集成后真实解析入口是 `_resolve_persona_detail`（带来源），
-                # `_resolve_persona` 只是兼容包装；两处都替换，断言仍落在同一 await 屏障。
-                plugin._resolve_persona_detail = resolve_persona
                 plugin._resolve_persona = resolve_persona
                 async for _ in getattr(plugin, method)(event, "画一只猫"):
                     pass
@@ -1080,11 +1078,8 @@ class EntryFreezeTests(unittest.IsolatedAsyncioTestCase):
                 plugin = self._plugin(directory, mutate=lambda: event.mutate(sender="2002"))
 
                 async def resolve_persona(inner_event, identity=None):
-                    return "persona", "prompt"
+                    return "persona", "prompt", "conversation"
 
-                # v1.4.2 集成后真实解析入口是 `_resolve_persona_detail`（带来源），
-                # `_resolve_persona` 只是兼容包装；两处都替换，断言仍落在同一 await 屏障。
-                plugin._resolve_persona_detail = resolve_persona
                 plugin._resolve_persona = resolve_persona
                 if entry == "tool-image":
                     await plugin.generate_fusion_image(event, prompt="画一只猫")

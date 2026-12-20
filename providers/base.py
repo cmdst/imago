@@ -67,10 +67,11 @@ class ProviderAdapter(ABC):
         return (request.size or self.config.default_size).strip()
 
     # ------------------------------------------------------------------ 思考控制
-    def thinking_decision(self) -> ThinkingDecision:
-        """解析节点的 ``thinking`` 并按协议给出要发送的字段（不发送时 ``applied=False``）。"""
+    def thinking_decision(self, request: GenerationRequest | None = None) -> ThinkingDecision:
+        """优先使用本次计划的语义档位；保留键 thinking 绝不进入通用请求体。"""
+        extra = request.extra_params if request else {}
         decision = resolve_thinking(
-            self.config.api_type, self.config.model, self.config.thinking,
+            self.config.api_type, self.config.model, (extra or {}).get("thinking", self.config.thinking),
         )
         for line in decision.debug:
             self._debug(line)

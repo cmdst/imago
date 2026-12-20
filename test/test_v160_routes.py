@@ -16,12 +16,14 @@ from test_v154_playground import bind_nodes, module
 from web_client import page_call, page_client
 
 
-# Independent inventory: 29 v1.6.0 endpoints plus two v1.6.1 scene asset routes.
+# All new operations must stay behind the same host route and method order.
 GET = {
+    "prompts", "finished", "finished/thumbnail",
     "personas", "tasks", "tasks/detail", "task-image", "detail", "preview", "providers", "quotas",
     "settings", "playground/presets", "playground/presets/thumbnail",
 }
 POST = {
+    "finished/add", "finished/update", "finished/auto-tag", "finished/delete", "models/test",
     "personas/create", "personas/delete", "providers/rename", "upload", "delete", "rebuild", "summary",
     "providers/primary", "providers/save", "providers/test", "providers/toggle", "quotas/save", "settings/save",
     "playground/preview-prompt", "playground/generate", "playground/presets/save", "playground/presets/delete",

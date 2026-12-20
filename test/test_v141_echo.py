@@ -215,7 +215,7 @@ class _Sender:
     async def send(
         self, umo, event, chain, before_send=None, identity=None, mention_target="",
         image_only=False, image_allowlist=None, mention_needs_image=False,
-        products=None,
+        products=None, accepted_products=None,
     ):
         # v1.4.2 P0：`_finish_task` 会用冻结身份与提及目标调用主动发送；
         # 这个替身只记录，不参与 @ 决策（@ 守门在 active_send 里）。

@@ -66,7 +66,7 @@ class SchemaShapeTests(unittest.TestCase):
         # v1.5.0 新增 persona_config，保留既有组序。
         self.assertEqual(list(schema), [
             "log_with_bot_id", "providers", "optimizer_config", "reference_decision_config",
-            "image_review_config", "quota_config",
+            "finished_library_config", "prompt_config", "image_review_config", "quota_config",
             "task_config", "persona_config", "storage_config", GROUP, "reference_compress_config",
             "baidu_config", "proxy_url", "template_override",
         ])

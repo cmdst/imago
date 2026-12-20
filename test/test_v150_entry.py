@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from functools import wraps
@@ -148,7 +149,8 @@ def app(monkeypatch):
         command_group=_group, command=_decorator, llm_tool=_decorator,
         on_llm_request=_decorator, permission_type=_decorator, PermissionType=SimpleNamespace(ADMIN=1),
     ))
-    module("astrbot.api.message_components", At=At, Plain=Plain, Image=Image)
+    module("astrbot.api.message_components", At=At, Plain=Plain, Image=Image,
+           Node=type("Node", (), {}), Nodes=type("Nodes", (), {}), File=type("File", (), {}))
     monkeypatch.setitem(sys.modules, "astrbot.api.provider", provider)
     module("astrbot.api.star", Context=object, Star=object, StarTools=object)
     module("astrbot.core")
@@ -161,7 +163,15 @@ def app(monkeypatch):
            Group=SimpleNamespace, MessageMember=SimpleNamespace)
     module("astrbot.core.platform.message_session", MessageSession=MessageSession)
     module("astrbot.core.platform.message_type", MessageType=MessageType)
+    module("astrbot.core.config")
+    module("astrbot.core.config.runtime", current_message_config=ContextVar("message_config", default=None))
+    module("astrbot.core.session_overrides", get_overrides=AsyncMock(return_value={}))
+    module("astrbot.core.utils")
+    module("astrbot.core.utils.quoted_message", extract_quoted_message_images=AsyncMock(return_value=[]),
+           extract_quoted_message_text=AsyncMock(return_value=""))
     module("astrbot.core.star")
+    module("astrbot.core.star.filter")
+    module("astrbot.core.star.filter.command", GreedyStr=str)
     module("astrbot.core.star.star_handler", EventType=EventType, star_handlers_registry=SimpleNamespace(
         get_handlers_by_event_type=lambda *args, **kwargs: [],
     ))
@@ -242,14 +252,13 @@ class Host:
         self.outbound = []
         self.disabled = False
 
-    async def resolve_selected_persona(self, *, umo, platform_name, conversation_persona_id, provider_settings):
-        if self.disabled:
-            return "[%None]", None, "[%None]", False
-        selected = HOST if umo == UMO else OTHER
-        return selected, self.personas[selected], selected, False
+    async def resolve_selected_persona(self, *, umo, platform_name):
+        selected = self.get_config(umo)["agent"]["config"]["persona"]["persona_id"]
+        return selected, self.personas.get(selected), False
 
     def get_config(self, umo=None):
-        return {}
+        selected = "[%None]" if self.disabled else (HOST if umo == UMO else OTHER)
+        return {"agent": {"runtime": "astrbot", "config": {"persona": {"persona_id": selected}}}}
 
     def get_platform_inst(self, platform_id):
         return SimpleNamespace(meta=lambda: SimpleNamespace(id=platform_id, name="aiocqhttp"))
@@ -386,7 +395,7 @@ async def test_named_photo_and_current_only_shortcut(entry, make_plugin):
         assert f"当前人设「{HOST}」" in reply
         assert f"{GUEST} 在码头回头" in prompt
         assert refs == host_refs
-        plugin.context.persona_manager.resolve_selected_persona.assert_awaited_once()
+        plugin.context.persona_manager.resolve_selected_persona.assert_awaited_once_with(umo=UMO, platform_name="aiocqhttp")
 
 
 @_async_test
@@ -448,8 +457,7 @@ async def test_named_photo_freezes_route_but_captions_in_session_voice(make_plug
     assert chain[0].qq == "1001" and chain[1].text == "合成测试配文"
     assert chain[2].data == output
     plugin.context.get_current_chat_provider_id.assert_awaited_once_with(UMO)
-    plugin.context.persona_manager.resolve_selected_persona.assert_awaited_once()
-    assert plugin.context.persona_manager.resolve_selected_persona.call_args.kwargs["umo"] == UMO
+    plugin.context.persona_manager.resolve_selected_persona.assert_awaited_once_with(umo=UMO, platform_name="aiocqhttp")
     plugin.context.llm_generate.assert_awaited_once()
     system = plugin.context.llm_generate.call_args.kwargs["system_prompt"]
     assert HOST_PROMPT in system and OTHER_PROMPT not in system and f"本地角色：{GUEST}" not in system

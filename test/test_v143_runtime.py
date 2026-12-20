@@ -710,7 +710,8 @@ class CaptionRetirementTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(IDENTITY_TEXT, kwargs["system_prompt"])
 
     async def test_caption_system_text_has_no_memory_metadata(self):
-        system_prompt = await self.plugin._caption_system(self.task)
+        system_prompt, prompt = await self.plugin._caption_messages(self.task)
+        self.assertEqual(prompt.count("原文画面"), 1)
         self.assertIn(IDENTITY_TEXT, system_prompt)
         self.assertNotIn("cm_", system_prompt)
 
@@ -736,7 +737,7 @@ class _StubContext:
 class _PluginStub:
     """只装配文/A 腿相关方法的插件替身（不构造 Star，不连宿主）。"""
 
-    _caption_system = None
+    _caption_messages = None
     _caption_provider_id = None
     _session_persona_prompt = None
     _pregen_caption = None
@@ -750,7 +751,7 @@ class _PluginStub:
         self.raw_config = raw_config
         self.context = _StubContext(llm)
         # 绑定真方法（未绑定函数挂在实例上，调用时不会多传 self）。
-        self._caption_system = plugin_class._caption_system.__get__(self)
+        self._caption_messages = plugin_class._caption_messages.__get__(self)
         self._caption_provider_id = plugin_class._caption_provider_id.__get__(self)
         self._session_persona_prompt = plugin_class._session_persona_prompt.__get__(self)
         self._pregen_caption = plugin_class._pregen_caption.__get__(self)
@@ -841,7 +842,8 @@ class RetirementTests(unittest.TestCase):
         ):
             self.assertNotIn(marker, source)
         # 替代物必须在位。
-        self.assertIn("fallback_caption_system(", source)
+        self.assertIn("rules.fallback_messages(", source)
+        self.assertIn("fallback_caption_system(", _source("core/prompt_rules.py"))
         self.assertIn("character_identity(", source)
 
     def test_chat_memory_integration_is_removed(self):

@@ -106,6 +106,9 @@ class ProductIntegrityTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(wire.digest(other), frame.pictures)
             self.assertEqual(frame.at, (wire.USER_A,))
             self.assertEqual(task.runtime["image_delivery_dispatched_images"], 1)
+            [path] = rig.plugin.store.task_output_dir(task.id).iterdir()
+            with self.assertRaises(FileNotFoundError):
+                rig.plugin.store.gallery_source(task.id, path.name, 1024 * 1024)
 
     async def test_hook_side_send_of_the_product_path_uses_frozen_bytes(self):
         """旁发：钩子按同路径重读文件时，出站的必须是校验过的成品字节。"""
@@ -178,6 +181,14 @@ class StrictSubsetTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(wire.digest(first), frame.pictures)
             self.assertEqual(_without_spacers(frame.sequence), ("image",))
             self.assertEqual(task.runtime["image_delivery_dispatched_images"], 1)
+            [row] = rig.plugin.store.list_tasks()
+            self.assertEqual(row['output_names'], [row['output_name']])
+            _, delivered = rig.plugin.store.gallery_source(task.id, row["output_name"], 1024 * 1024)
+            self.assertEqual(delivered, second)
+            for path in rig.plugin.store.task_output_dir(task.id).iterdir():
+                if path.read_bytes() == first:
+                    with self.assertRaises(FileNotFoundError):
+                        rig.plugin.store.gallery_source(task.id, path.name, 1024 * 1024)
 
     async def test_strict_mode_does_not_restore_product_set_for_foreign_image(self):
         """只剩外来图：不得按整单恢复成品，也不得把外来图算成本任务成品。"""

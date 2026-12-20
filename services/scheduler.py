@@ -10,13 +10,9 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-try:
-    from aiohttp import ClientError as _AiohttpClientError
-except ImportError:  # 允许在不含 AstrBot 运行依赖的源码环境运行纯逻辑测试
-    class _AiohttpClientError(Exception):
-        pass
+from aiohttp import ClientError as _AiohttpClientError
 
-from ..core import credential_binding, diagnostics, task_progress
+from ..core import credential_binding, diagnostics, smart_params, task_progress
 from ..core.config import available_providers, matches_template
 from ..core.errors import (
     ConfigurationError, InvalidImageSize, NoOutputError, ProviderError, ProviderTimeout,
@@ -172,6 +168,7 @@ class ReferencePlan:
     external_uses: tuple[str, ...] = ()
     scene: str = ""  # final dynamic layer, never reconstructed from user history
     scene_parts: tuple[str, str] = ("", "")
+    parameter_decision: dict | None = None
 
     def assignment(self, secrets, runtime=None) -> dict:
         rows = []
@@ -181,6 +178,7 @@ class ReferencePlan:
                 row["uses"] = [redact_snapshot_text(note, secrets) for note in self.external_uses]
             rows.append(row)
         result = {
+            "parameter_decision": dict(self.parameter_decision or {}),
             "reference_buckets": rows,
             "reference_relation": redact_snapshot_text(self.relation, secrets),
         }
@@ -332,6 +330,7 @@ class TaskScheduler:
         bindings=None,
         prompt_log=None,
         safety_rewriter=None,
+        size_advisor=None,
     ):
         self.config_getter = config_getter
         self.session = session
@@ -344,6 +343,7 @@ class TaskScheduler:
         # 返回空串表示识图失败，调用方据此判 ``vision_failed``，绝不伪造成功。
         self.captioner = captioner
         self.safety_rewriter = safety_rewriter
+        self.size_advisor = size_advisor
         self.info = info or (lambda *args, **kwargs: None)
         self.warn = warn or (lambda *args, **kwargs: None)
         # 专用 INFO 接口不二次清洗已经脱敏的完整正文；保留旧调用方的 INFO hook 兼容。
@@ -407,26 +407,6 @@ class TaskScheduler:
         :meth:`_plan_attempt_request` 拿 :class:`ReferencePlan`。
         """
         return TaskScheduler._plan_attempt_request(task, provider, cfg).request
-
-    @staticmethod
-    def _playground_size(ratio: str, provider) -> str:
-        """Bridge the dashboard aspect control to adapters with a dedicated size slot."""
-        if not ratio:
-            return ""
-        api_type = getattr(provider, "api_type", "")
-        if api_type == "gemini_official":
-            return ratio  # Gemini's existing size path accepts aspect strings directly.
-        if api_type == "dashscope_multimodal":
-            pixels = {
-                "1:1": (1024, 1024), "3:4": (768, 1024), "4:3": (1024, 768),
-                "9:16": (576, 1024), "16:9": (1024, 576),
-            }.get(ratio)
-            if pixels:
-                separator = "x" if "x" in provider.default_size.lower() else "*"
-                return f"{pixels[0]}{separator}{pixels[1]}"
-        # OpenAI Images resolves size in its adapter for every entry point.
-        # xAI/Custom use request.aspect_ratio directly. Chat/Native have no aspect slot.
-        return ""
 
     @staticmethod
     def _plan_attempt_request(task: DrawTask, provider, cfg) -> ReferencePlan:
@@ -539,16 +519,16 @@ class TaskScheduler:
         task.runtime["current_reference_count"] = len(references)
         task.runtime["current_reference_reason"] = reason
         raw_reference_bytes = 0
-        size = task.request.size
+        request, parameters = smart_params.plan_parameters(task, provider, cfg, references=references)
         if task.kind == "playground":
             originals = {id(send): raw for send, raw in zip(explicit_references, original_explicit)}
             originals.update({id(send): raw for send, raw in zip(persona_references, original_persona)})
             if scene:
                 originals[id(scene)] = original_scene
             raw_reference_bytes = sum(len(originals.get(id(image), image).data) for image in references)
-            size = TaskScheduler._playground_size(task.request.aspect_ratio, provider) or size
         return ReferencePlan(
-            request=replace(task.request, references=references, prompt=prompt, size=size),
+            request=replace(request, prompt=prompt),
+            parameter_decision=parameters,
             explicit_count=len(explicit_references),
             persona_count=len(selected_persona),
             persona_pool=persona_pool,
@@ -601,9 +581,12 @@ class TaskScheduler:
                     prepare = task.runtime.get("prepare")
                     if prepare:
                         await prepare(task)
-                    self.set_stage(task, TaskStage.REQUESTING_PROVIDER)
-                    results = await self._generate(task)
-                    task.runtime["provider_output_count"] = len(results)
+                    if "finished_result" in task.runtime:
+                        results = [task.runtime.pop("finished_result")]
+                    else:
+                        self.set_stage(task, TaskStage.REQUESTING_PROVIDER)
+                        results = await self._generate(task)
+                    task.runtime["provider_output_count"] = 0 if task.runtime.get("finished_hit") else len(results)
                     if len(results) < task.request.count:
                         task.errors.append(f"missing_results:{task.request.count - len(results)}")
                     task.runtime["runner_started"] = True
@@ -939,6 +922,80 @@ class TaskScheduler:
 
     async def _call_attempt(self, task, attempt, adapter, plan, key, config, trace, *,
                             deadline, budget, budget_kind="node_budget", trigger="", feedback=""):
+        """One bounded canvas exception, independent of scene softening and model fallback."""
+        clock = min(deadline, time.monotonic() + budget) if budget_kind == "text_stage_budget" else deadline
+        try:
+            return await self._call_once(task, attempt, adapter, plan, key, config, trace,
+                                         deadline=deadline, budget=budget, budget_kind=budget_kind,
+                                         trigger=trigger, feedback=feedback)
+        except ProviderError as exc:
+            verdict = self._attempt_verdict(exc, attempt)
+            field = smart_params.size_parameter(exc, verdict)
+            if not field or task.runtime.get("size_recovery"):
+                raise
+            # Lock the whole task before awaiting advice. Neither an unchanged value nor
+            # a failure of the new attempt may enter the other retry/fallback trees.
+            task.runtime["size_recovery"] = True
+            reason = self._public_attempt_failure(exc, verdict)[1]
+            state = smart_params.repair_state(attempt, plan.parameter_decision or {}, field, reason)
+            if not state:
+                task_progress.explain_fallback(task, "没有可安全替换的实发尺寸，未重发")
+                raise
+            text_stage = budget_kind == "text_stage_budget"
+            guard = _TEXT_GUARD_SECONDS if text_stage else 0.0
+            if (text_stage and not task.runtime.get("text_slots_left")) or clock - time.monotonic() <= guard:
+                task_progress.explain_fallback(task, "尺寸恢复次数或时间不足，未重发")
+                raise
+            reply = ""
+            if (self.size_advisor and config.optimizer_enabled and not task.runtime.get("playground_dry_run")
+                    and (task.kind != "playground" or (task.runtime.get("playground_optimizer") and config.optimizer_provider_id))):
+                self.set_stage(task, TaskStage.REWRITING)
+                try:
+                    system, prompt = smart_params.repair_messages(config, state)
+                    async with asyncio.timeout(min(20.0, budget, clock - time.monotonic() - guard)):
+                        reply = await self.size_advisor(task, system, prompt)
+                except Exception as advisor_error:  # noqa: BLE001 - SDK failures use the same local candidates as disabled advice.
+                    self.debug(task, "task=%s 尺寸建议不可用，改用本地候选 type=%s", task.id[:8], type(advisor_error).__name__)
+            retry = smart_params.repair_plan(plan, attempt, state, reply)
+            if retry is None:
+                task_progress.explain_fallback(task, "尺寸恢复未得到不同的合法值，未重发")
+                raise
+            if not self.accepting or task.state == TaskState.CANCELLED:
+                raise asyncio.CancelledError
+            if time.monotonic() >= deadline:
+                raise TimeoutError() from None
+            if clock - time.monotonic() <= guard:
+                task_progress.explain_fallback(task, "尺寸恢复时间不足，未重发")
+                raise
+            if self.bindings is not None and not self.bindings.check(attempt)[0]:
+                task_progress.explain_fallback(task, "凭据绑定已变更，未重发")
+                raise
+            if text_stage:
+                info = self._fallback_info(task)
+                info["text_attempts"] += 1
+                info["extra_attempts"] = task.runtime["text_attempts"] = info["text_attempts"]
+                task.runtime["text_slots_left"] -= 1
+            self.set_stage(task, TaskStage.RETRYING_TEXT if text_stage else TaskStage.REQUESTING_PROVIDER)
+            note = retry.parameter_decision["note"]
+            task_progress.explain_fallback(task, note)
+            retry_adapter = ADAPTERS[attempt.api_type](attempt)
+            self._record_reference_plan(task, retry, node=attempt.id, model=attempt.model, kind="size_recovery")
+            retry_trace = diagnostics.AttemptTrace().begin()
+            token = diagnostics.push(retry_trace)
+            try:
+                return await self._call_once(task, attempt, retry_adapter, retry, key, config, retry_trace,
+                                             deadline=deadline, budget=min(budget, clock - time.monotonic()),
+                                             budget_kind=budget_kind, trigger="size_recovery", feedback=note)
+            except Exception as retry_error:
+                task_progress.explain_fallback(task, "尺寸恢复失败，已停止重试")
+                if isinstance(retry_error, _AiohttpClientError):
+                    raise ProviderError("连接绘图节点失败", source="transport") from None
+                raise
+            finally:
+                diagnostics.pop(token)
+
+    async def _call_once(self, task, attempt, adapter, plan, key, config, trace, *,
+                         deadline, budget, budget_kind, trigger, feedback):
         """One row per adapter invocation. A failure before POST has no wire prompt."""
         row = task_progress.begin(task, attempt, plan, config, trigger, feedback)
         try:
@@ -1029,7 +1086,11 @@ class TaskScheduler:
     @staticmethod
     def _attempt_verdict(exc, attempt):
         verdict = classify_rejection(exc, api_type=attempt.api_type, model=attempt.model)
-        return parameter_verdict(exc, verdict)
+        verdict = parameter_verdict(exc, verdict)
+        field = smart_params.size_parameter(exc, verdict)
+        if field and not verdict.parameter:
+            return replace(verdict, kind="unknown", convertible=False, evidence="param", parameter=field)
+        return verdict
 
     @staticmethod
     def _public_attempt_failure(exc, verdict) -> tuple[str, str]:
@@ -1067,6 +1128,8 @@ class TaskScheduler:
                                             deadline=deadline, budget=budget, budget_kind=budget_kind,
                                             trigger=trigger, feedback=feedback)
         except ProviderError as exc:
+            if task.runtime.get("size_recovery"):
+                raise
             verdict = self._attempt_verdict(exc, attempt)
             code, reason = self._public_attempt_failure(exc, verdict)
             task.runtime["attempt_failure"] = (code, reason)
@@ -1433,6 +1496,7 @@ class TaskScheduler:
         explicit_count: int = 0,
         persona_count: int = 0,
         persona_groups: Sequence[tuple[str, int]] = (),
+        parameter_decision: dict | None = None,
         stage_deadline: float | None = None,
     ) -> _TextStageOutcome:
         """单节点内的**一次**纯文字请求（v1.4.3 契约 §5）。
@@ -1647,6 +1711,9 @@ class TaskScheduler:
             # 的 ``current_persona_reference_count``（历史 DEBUG 会把人格图报成实发）。
             text_plan = ReferencePlan(
                 request=text_request,
+                # xAI's optional multipart pixel field is absent on the JSON text leg.
+                parameter_decision=(dict(parameter_decision, size="") if parameter_decision
+                                    and attempt.api_type == "xai_image" else parameter_decision),
                 scene=base_prompt.strip(), scene_parts=("", text_prompt[len(base_prompt.strip()):]),
                 explicit_count=0,
                 persona_count=0,
@@ -1747,6 +1814,9 @@ class TaskScheduler:
                 )
                 self.logger(attempt, exc, task)
                 text_attempts = per_node - task.runtime["text_slots_left"]
+                if task.runtime.get("size_recovery"):
+                    stop_reason = "text_failed"
+                    break
                 if text_attempts > number:
                     # A 5xx after successful sanitization must retry the *new* text.
                     base_prompt = text_prompt = task.runtime["safe_scene"]
@@ -2056,6 +2126,8 @@ class TaskScheduler:
                         task, verdict, attempt, status=getattr(exc, "status", None),
                     )
                     self.logger(attempt, exc, task)
+                    if task.runtime.get("size_recovery"):
+                        break  # No text conversion, key rotation or model fallback after a size refusal.
                     feature_on = fallback is not None and bool(
                         getattr(fallback, "enable", False)
                     )
@@ -2100,6 +2172,7 @@ class TaskScheduler:
                             explicit_count=max(0, int(getattr(plan, "explicit_count", 0) or 0)),
                             persona_count=max(0, int(getattr(plan, "persona_count", 0) or 0)),
                             persona_groups=plan.persona_groups,
+                            parameter_decision=plan.parameter_decision,
                             stage_deadline=stage_deadline,
                         )
                         if text_outcome.results is not None:
@@ -2158,6 +2231,8 @@ class TaskScheduler:
                     self.logger(attempt, wrapped, task)
                 finally:
                     diagnostics.pop(trace_token)
+            if task.runtime.get("size_recovery"):
+                break
         # 零输出说明至少一次 Provider 请求已经完成并可能产生费用。
         # 全部尝试结束后仍以 no_output 优先结算，避免误按 failed 退款。
         self.debug(
@@ -2194,7 +2269,7 @@ class TaskScheduler:
         index = self._key_indices.get(attempt.id, 0)
         key = attempt.api_keys[index % len(attempt.api_keys)] if attempt.api_keys else ""
         self._key_indices[attempt.id] = index + 1
-        record = self._record_reference_plan(task, plan, node=attempt.id, model=attempt.model, kind="review_redraw")
+        self._record_reference_plan(task, plan, node=attempt.id, model=attempt.model, kind="review_redraw")
         trace = diagnostics.AttemptTrace().begin()
         token = diagnostics.push(trace)
         try:
@@ -2203,7 +2278,7 @@ class TaskScheduler:
                                                trigger="review_redraw", feedback=feedback)
         finally:
             diagnostics.pop(token)
-        task.runtime["succeeded_reference_plan_seq"] = record["seq"]
+        task.runtime["succeeded_reference_plan_seq"] = task.runtime["reference_plan_seq"]
         task.runtime["provider_output_count"] += len(results)
         return results[:plan.request.count]
 

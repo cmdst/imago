@@ -32,7 +32,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 
@@ -157,7 +157,7 @@ class _Sender:
     async def send(
         self, umo, event, chain, before_send=None, identity=None, mention_target="",
         image_only=False, image_allowlist=None, mention_needs_image=False,
-        products=None,
+        products=None, accepted_products=None,
     ):
         if before_send is not None:
             before_send()
@@ -382,54 +382,6 @@ class PersonaAliasTests(unittest.TestCase):
 # ======================================================================
 # 3. 解析来源：按宿主 resolver 的真实规则标注，判不出就 unknown
 # ======================================================================
-class _HostResolver:
-    """宿主 ``persona_mgr.resolve_selected_persona`` 的只读副本（规则同源）。
-
-    优先级：UMO 会话配置 > 会话覆盖 > runner 配置 > 系统默认。
-    ``[%None]`` 是"禁用"标记：宿主原样返回，不会落到 runner 配置。
-    """
-
-    def __init__(self, personas, configs, *, system_default="persona-system", webchat=False, sp=None):
-        self.personas = dict(personas)
-        self.configs = dict(configs)
-        # 会话偏好（SP）是宿主判定"强制人格"的**唯一**权威来源；``sp`` 一旦给出，
-        # 就与配置文件里的 ``session_service_config`` 解耦 —— 后者可能只是旧版本
-        # 残留的值（t5 现场：SP 无 force、旧配置仍写着 persona_id、会话人格胜出）。
-        self.sp = None if sp is None else dict(sp)
-        self.system_default = system_default
-        self.webchat = webchat
-        self.calls = []
-
-    async def resolve_selected_persona(self, *, umo, conversation_persona_id, platform_name, provider_settings):
-        self.calls.append(
-            {
-                "umo": umo,
-                "conversation_persona_id": conversation_persona_id,
-                "platform_name": platform_name,
-                "provider_settings": provider_settings,
-            }
-        )
-        config = self.configs.get(str(umo)) or {}
-        if self.sp is None:
-            forced = (config.get("session_service_config") or {}).get("persona_id")
-        else:
-            forced = (self.sp.get(str(umo)) or {}).get("persona_id")
-        persona_id = forced or conversation_persona_id
-        if persona_id is None:
-            runner = config.get("agent_runner") or {}
-            # 宿主读的是 ``agent_runner["config"]``（不是把 persona 直接挂在
-            # agent_runner 下）；更老的形状仍被插件侧兼容读取。
-            runner_config = runner.get("config")
-            if not isinstance(runner_config, dict):
-                runner_config = runner
-            if runner.get("runner_type") == "local":
-                persona_id = (runner_config.get("persona") or {}).get("persona_id") or self.system_default
-            else:
-                persona_id = runner_config.get("persona_id") or self.system_default
-        persona = self.personas.get(persona_id)
-        return persona_id, persona, forced, self.webchat
-
-
 class _Conversations:
     def __init__(self, persona_by_umo=None):
         self.persona_by_umo = dict(persona_by_umo or {})
@@ -444,19 +396,20 @@ class _Conversations:
 
 
 class _Context:
-    def __init__(self, *, resolver=None, configs=None, conversation_personas=None):
-        self.persona_manager = (
-            SimpleNamespace(resolve_selected_persona=resolver.resolve_selected_persona)
-            if resolver is not None
-            else None
-        )
+    def __init__(self, *, config=None, overrides=None, conversation_personas=None):
+        # 使用隔离检出里的真实解析器，只替换配置、对话和存储边界。
+        from astrbot.core.persona_mgr import PersonaManager
+        from astrbot.core.session_overrides import apply_overrides
+
         self.conversation_manager = _Conversations(conversation_personas)
-        self._configs = dict(configs or {})
+        self._config = apply_overrides(config or {}, overrides or {})
+        self.astrbot_config_mgr = SimpleNamespace(default_conf={}, get_conf=self.get_config)
+        self.persona_manager = PersonaManager(db_helper=None, acm=self.astrbot_config_mgr)
+        self.persona_manager.personas_v3 = list(PERSONAS.values())
+        self.persona_manager.resolve_selected_persona = AsyncMock(wraps=self.persona_manager.resolve_selected_persona)
 
     def get_config(self, umo=None):
-        if umo is None:
-            return self._configs.get("*", {})
-        return self._configs.get(str(umo)) or self._configs.get("*", {})
+        return self._config if umo == UMO else {}
 
 
 class _MessageEvent:
@@ -525,21 +478,32 @@ class _QuotaStore:
 
 
 PERSONAS = {
-    "persona-umo": SimpleNamespace(prompt="UMO 强制的人设"),
-    "persona-conv": SimpleNamespace(prompt="会话覆盖的人设"),
-    "persona-runner": SimpleNamespace(prompt="runner 配置的人设"),
-    "persona-webchat": SimpleNamespace(prompt="webchat 默认人设"),
-    "persona-stale": SimpleNamespace(prompt="旧配置残留的人设"),
-    "persona-mystery": SimpleNamespace(prompt="来源不明的人设"),
-    "default": SimpleNamespace(prompt="系统默认人设"),
+    name: {"name": name, "prompt": prompt}
+    for name, prompt in {
+        "persona-umo": "UMO 强制的人设",
+        "persona-conv": "会话覆盖的人设",
+        "persona-runner": "runner 配置的人设",
+        "persona-stale": "旧配置残留的人设",
+        "persona-mystery": "来源不明的人设",
+        "default": "系统默认人设",
+    }.items()
 }
 UMO = "aiocqhttp:FriendMessage:1"
+OVERRIDE_PATH = "agent.config.persona.persona_id"
+RUNNER_CONFIG = {"agent": {"runtime": "astrbot", "config": {"persona": {"persona_id": "persona-runner"}}}}
 
 
 class ResolvePersonaSourceTests(unittest.IsolatedAsyncioTestCase):
-    def _plugin(self, **context):
+    def _plugin(self, *, config=None, overrides=None, conversation_personas=None):
         plugin = object.__new__(_plugin_class())
-        plugin.context = _Context(**context)
+        plugin.context = _Context(
+            config=RUNNER_CONFIG if config is None else config,
+            overrides=overrides,
+            conversation_personas=conversation_personas,
+        )
+        # 让宿主和插件共用真实 get_overrides，只替换其会话偏好存储。
+        preferences = SimpleNamespace(session_get=AsyncMock(return_value={"overrides": overrides or {}}))
+        self.enterContext(patch("astrbot.core.session_overrides.sp", preferences))
         # ``_submit`` 需要的最小落地面：一个可用节点、一个真 store、一个提交桩。
         plugin.raw_config = {
             "providers": [
@@ -565,17 +529,14 @@ class ResolvePersonaSourceTests(unittest.IsolatedAsyncioTestCase):
         return plugin
 
     async def test_umo_level_selection_wins_and_is_labelled_umo_forced(self):
-        resolver = _HostResolver(
-            PERSONAS,
-            {UMO: {"session_service_config": {"persona_id": "persona-umo"}}},
-        )
-        plugin = self._plugin(resolver=resolver)
-        persona_id, prompt, source = await plugin._resolve_persona_detail(_MessageEvent(UMO))
+        plugin = self._plugin(overrides={OVERRIDE_PATH: "persona-umo"})
+        persona_id, prompt, source = await plugin._resolve_persona(_MessageEvent(UMO))
         self.assertEqual(persona_id, "persona-umo")
         self.assertEqual(prompt, "UMO 强制的人设")
         self.assertEqual(source, attempt_diagnostics.PERSONA_SOURCE_UMO)
-        self.assertEqual(len(resolver.calls), 1)
-        self.assertEqual(resolver.calls[0]["umo"], UMO)
+        plugin.context.persona_manager.resolve_selected_persona.assert_awaited_once_with(
+            umo=UMO, platform_name="aiocqhttp"
+        )
 
     async def test_true_force_wins_even_when_the_conversation_names_the_same_persona(self):
         """宿主真的强制了：即使会话覆盖同名，来源也只能是 ``umo_forced``。
@@ -584,69 +545,45 @@ class ResolvePersonaSourceTests(unittest.IsolatedAsyncioTestCase):
         来源相同，判定必须看是哪一层给出的信号。
         """
 
-        for conversation_id, expected_persona in (("persona-umo", "persona-umo"), ("persona-conv", "persona-umo")):
-            resolver = _HostResolver(
-                PERSONAS,
-                {UMO: {"session_service_config": {"persona_id": "persona-umo"}}},
-            )
+        for conversation_id in ("persona-umo", "persona-conv"):
             plugin = self._plugin(
-                resolver=resolver, conversation_personas={UMO: conversation_id}
+                overrides={OVERRIDE_PATH: "persona-umo"}, conversation_personas={UMO: conversation_id}
             )
-            persona_id, _prompt, source = await plugin._resolve_persona_detail(_MessageEvent(UMO))
-            self.assertEqual(persona_id, expected_persona, conversation_id)
-            self.assertEqual(
-                source, attempt_diagnostics.PERSONA_SOURCE_UMO, conversation_id
-            )
+            persona_id, _prompt, source = await plugin._resolve_persona(_MessageEvent(UMO))
+            self.assertEqual(persona_id, "persona-umo", conversation_id)
+            self.assertEqual(source, attempt_diagnostics.PERSONA_SOURCE_UMO, conversation_id)
 
     async def test_disabled_persona_never_falls_back_to_runner_config(self):
         """``[%None]``（禁用）必须安全失败，不能悄悄落到 runner 配置的人设。"""
 
-        resolver = _HostResolver(
-            PERSONAS,
-            {
-                UMO: {
-                    "session_service_config": {"persona_id": "[%None]"},
-                    "agent_runner": {"runner_type": "local", "persona": {"persona_id": "persona-runner"}},
-                }
-            },
-        )
-        plugin = self._plugin(resolver=resolver)
-        with self.assertRaises(ValueError) as raised:
-            await plugin._resolve_persona_detail(_MessageEvent(UMO))
-        self.assertIn("Persona", str(raised.exception))
-        self.assertNotIn("persona-runner", str(raised.exception))
+        for overrides, conversation in (({OVERRIDE_PATH: "[%None]"}, "persona-conv"), ({}, "[%None]")):
+            plugin = self._plugin(overrides=overrides, conversation_personas={UMO: conversation})
+            with self.assertRaises(ValueError) as raised:
+                await plugin._resolve_persona(_MessageEvent(UMO))
+            self.assertIn("Persona", str(raised.exception))
+            self.assertNotIn("persona-runner", str(raised.exception))
 
     async def test_conversation_override_is_labelled_conversation(self):
-        resolver = _HostResolver(PERSONAS, {UMO: {}})
-        plugin = self._plugin(resolver=resolver, conversation_personas={UMO: "persona-conv"})
-        persona_id, _prompt, source = await plugin._resolve_persona_detail(_MessageEvent(UMO))
+        plugin = self._plugin(conversation_personas={UMO: "persona-conv"})
+        persona_id, _prompt, source = await plugin._resolve_persona(_MessageEvent(UMO))
         self.assertEqual(persona_id, "persona-conv")
         self.assertEqual(source, attempt_diagnostics.PERSONA_SOURCE_CONVERSATION)
 
     async def test_runner_config_shapes_local_and_other(self):
-        """宿主读的是 ``agent_runner["config"]``；更老的平铺形状仍要能读出来。"""
-
-        for runner in (
-            {"runner_type": "local", "config": {"persona": {"persona_id": "persona-runner"}}},
-            {"runner_type": "provider", "config": {"persona_id": "persona-runner"}},
-            # 老形状（persona 直接挂在 agent_runner 下）——兼容读，不误判成默认
-            {"runner_type": "local", "persona": {"persona_id": "persona-runner"}},
-            {"runner_type": "provider", "persona_id": "persona-runner"},
+        for config in (
+            RUNNER_CONFIG,
+            {"agent": {"runtime": "deerflow", "config": {"persona_id": "persona-runner"}}},
         ):
-            configs = {UMO: {"agent_runner": runner}}
-            resolver = _HostResolver(PERSONAS, configs)
-            plugin = self._plugin(resolver=resolver, configs=configs)
-            persona_id, _prompt, source = await plugin._resolve_persona_detail(_MessageEvent(UMO))
-            self.assertEqual(persona_id, "persona-runner", runner)
-            self.assertEqual(source, attempt_diagnostics.PERSONA_SOURCE_RUNNER, runner)
+            plugin = self._plugin(config=config)
+            persona_id, _prompt, source = await plugin._resolve_persona(_MessageEvent(UMO))
+            self.assertEqual(persona_id, "persona-runner", config)
+            self.assertEqual(source, attempt_diagnostics.PERSONA_SOURCE_RUNNER, config)
 
     async def test_system_default_runner_is_labelled_implicit_not_runner(self):
         """没有任何来源信号时宿主落到系统默认人设：这是 implicit，不是 runner。"""
 
-        configs = {UMO: {"agent_runner": {"runner_type": "local", "config": {}}}}
-        resolver = _HostResolver(PERSONAS, configs, system_default="default")
-        plugin = self._plugin(resolver=resolver, configs=configs)
-        persona_id, _prompt, source = await plugin._resolve_persona_detail(_MessageEvent(UMO))
+        plugin = self._plugin(config={"agent": {"runtime": "astrbot", "config": {}}})
+        persona_id, _prompt, source = await plugin._resolve_persona(_MessageEvent(UMO))
         self.assertEqual(persona_id, "default")
         self.assertEqual(source, attempt_diagnostics.PERSONA_SOURCE_IMPLICIT)
 
@@ -658,20 +595,9 @@ class ResolvePersonaSourceTests(unittest.IsolatedAsyncioTestCase):
         绝不能因为旧配置有个值就贴 ``umo_forced``。
         """
 
-        configs = {
-            UMO: {
-                # 旧版本残留值 —— **不是** 权威强制来源
-                "session_service_config": {"persona_id": "persona-stale"},
-                "agent_runner": {
-                    "runner_type": "local",
-                    "config": {"persona": {"persona_id": "persona-runner"}},
-                },
-            }
-        }
-        resolver = _HostResolver(PERSONAS, configs, sp={UMO: {}})
         plugin = self._plugin(
-            resolver=resolver,
-            configs=configs,
+            config={**RUNNER_CONFIG, "session_service_config": {"persona_id": "persona-stale"}},
+            overrides={},
             conversation_personas={UMO: "persona-conv"},
         )
         persona_id, prompt, source = await plugin._resolve_persona(_MessageEvent(UMO))
@@ -693,77 +619,64 @@ class ResolvePersonaSourceTests(unittest.IsolatedAsyncioTestCase):
     async def test_unattributable_winner_is_labelled_unknown(self):
         """来源信号和实际胜出者对不上时只能标 unknown——不凭 id 相同反推来源。"""
 
-        class _OddResolver(_HostResolver):
-            async def resolve_selected_persona(self, **kwargs):
-                await super().resolve_selected_persona(**kwargs)
-                return "persona-mystery", PERSONAS["persona-mystery"], None, False
-
-        configs = {UMO: {}}
-        plugin = self._plugin(resolver=_OddResolver(PERSONAS, configs), configs=configs)
-        persona_id, _prompt, source = await plugin._resolve_persona_detail(_MessageEvent(UMO))
-        self.assertEqual(persona_id, "persona-mystery")
-        self.assertEqual(source, attempt_diagnostics.PERSONA_SOURCE_UNKNOWN)
+        for config, overrides in (({}, {}), (RUNNER_CONFIG, {}), (RUNNER_CONFIG, {OVERRIDE_PATH: "persona-umo"})):
+            plugin = self._plugin(config=config, overrides=overrides)
+            plugin.context.persona_manager.resolve_selected_persona.return_value = (
+                "persona-mystery", PERSONAS["persona-mystery"], False,
+            )
+            persona_id, _prompt, source = await plugin._resolve_persona(_MessageEvent(UMO))
+            self.assertEqual(persona_id, "persona-mystery")
+            self.assertEqual(source, attempt_diagnostics.PERSONA_SOURCE_UNKNOWN)
+            self.assertIn(source, attempt_diagnostics.PERSONA_SOURCES)
 
     async def test_webchat_default_is_labelled_implicit(self):
-        resolver = _HostResolver(
-            {"persona-webchat": PERSONAS["persona-webchat"]},
-            {UMO: {"agent_runner": {"runner_type": "local", "persona": {"persona_id": "persona-webchat"}}}},
-            webchat=True,
-        )
-        plugin = self._plugin(resolver=resolver)
-        _persona_id, _prompt, source = await plugin._resolve_persona_detail(_MessageEvent(UMO))
-        self.assertEqual(source, attempt_diagnostics.PERSONA_SOURCE_IMPLICIT)
+        from imago_fusion.core.persona_resolve import resolve_persona
+
+        plugin = self._plugin(config={})
+        resolution = await resolve_persona(plugin.context.persona_manager, umo=UMO, platform_name="webchat")
+        self.assertEqual(resolution.persona_id, "_chatui_default_")
+        self.assertIsNone(resolution.persona)
+        self.assertEqual(resolution.source, attempt_diagnostics.PERSONA_SOURCE_IMPLICIT)
+        # 特殊默认不含可拍照的 prompt，不得借用系统默认图池。
+        event = _MessageEvent(UMO)
+        event.get_platform_name = lambda: "webchat"
+        with self.assertRaisesRegex(ValueError, "Persona"):
+            await plugin._resolve_persona(event)
 
     async def test_missing_resolver_is_a_hard_error(self):
-        plugin = self._plugin(resolver=None)
-        with self.assertRaises(ValueError) as raised:
-            await plugin._resolve_persona_detail(_MessageEvent(UMO))
-        self.assertIn("不支持", str(raised.exception))
+        plugin = self._plugin()
+        plugin.context.persona_manager = None
+        with self.assertRaisesRegex(ValueError, "不支持"):
+            await plugin._resolve_persona(_MessageEvent(UMO))
+        self.assertEqual(await plugin.get_persona_prompt("default"), "")
 
-    async def test_detail_alias_matches_the_real_entry_point(self):
-        """``_resolve_persona`` 是权威三元组入口；``_resolve_persona_detail`` 只是别名。
-
-        t11 R1-08：出镜命令必须整条拿走三元组，不能经二元组退化 unknown。
-        """
-
-        resolver = _HostResolver(
-            PERSONAS,
-            {UMO: {"session_service_config": {"persona_id": "persona-umo"}}},
-        )
-        plugin = self._plugin(resolver=resolver)
-        resolved = await plugin._resolve_persona(_MessageEvent(UMO))
-        self.assertEqual(resolved, ("persona-umo", "UMO 强制的人设", attempt_diagnostics.PERSONA_SOURCE_UMO))
+    async def test_submit_preserves_the_full_resolution_without_second_lookup(self):
+        """出镜命令必须把三元组整体交给提交入口，不能退化成二元组或重读。"""
+        plugin = self._plugin(overrides={OVERRIDE_PATH: "persona-umo"})
+        event = _MessageEvent(UMO)
+        event.plain_result = lambda text: text
+        replies = [reply async for reply in plugin.photo_command(event, "画一只猫")]
+        self.assertIn("persona-umo", replies[0])
+        (task,) = plugin.scheduler.submitted
         self.assertEqual(
-            await plugin._resolve_persona_detail(_MessageEvent(UMO)),
-            resolved,
-            "两个名字必须给出完全相同的三元组（同一次解析、同一份来源）",
+            (task.persona_id, task.persona_prompt, task.runtime["persona_source"]),
+            ("persona-umo", "UMO 强制的人设", attempt_diagnostics.PERSONA_SOURCE_UMO),
+        )
+        plugin.context.persona_manager.resolve_selected_persona.assert_awaited_once_with(
+            umo=UMO, platform_name="aiocqhttp"
         )
 
-    def test_source_helper_domain_is_closed_and_unknown_is_never_guessed(self):
-        source = _plugin_class()._persona_source
-        self.assertEqual(
-            source(forced_persona_id="p", persona_id="p"),
-            attempt_diagnostics.PERSONA_SOURCE_UMO,
-        )
-        self.assertEqual(
-            source(conversation_persona_id="p", persona_id="p"),
-            attempt_diagnostics.PERSONA_SOURCE_CONVERSATION,
-        )
-        self.assertEqual(
-            source(runner_persona_id="p", persona_id="p"),
-            attempt_diagnostics.PERSONA_SOURCE_RUNNER,
-        )
-        self.assertEqual(source(webchat_default=True), attempt_diagnostics.PERSONA_SOURCE_IMPLICIT)
-        self.assertEqual(source(persona_id="default"), attempt_diagnostics.PERSONA_SOURCE_IMPLICIT)
-        # 没有任何来源信号、或信号与胜出者对不上 ⇒ unknown（不猜、不靠 id 相等反推）
-        self.assertEqual(source(persona_id="p"), attempt_diagnostics.PERSONA_SOURCE_UNKNOWN)
-        self.assertEqual(
-            source(forced_persona_id="p", persona_id="q"),
-            attempt_diagnostics.PERSONA_SOURCE_UNKNOWN,
-        )
-        self.assertIn(
-            attempt_diagnostics.PERSONA_SOURCE_UNKNOWN, attempt_diagnostics.PERSONA_SOURCES
-        )
+    async def test_source_domain_is_closed_for_real_host_selections(self):
+        for config, overrides, conversation, expected in (
+            (RUNNER_CONFIG, {OVERRIDE_PATH: "persona-umo"}, "persona-conv", attempt_diagnostics.PERSONA_SOURCE_UMO),
+            (RUNNER_CONFIG, {}, "persona-conv", attempt_diagnostics.PERSONA_SOURCE_CONVERSATION),
+            (RUNNER_CONFIG, {}, "deleted", attempt_diagnostics.PERSONA_SOURCE_RUNNER),
+            ({}, {}, None, attempt_diagnostics.PERSONA_SOURCE_IMPLICIT),
+        ):
+            plugin = self._plugin(config=config, overrides=overrides, conversation_personas={UMO: conversation})
+            _, _, source = await plugin._resolve_persona(_MessageEvent(UMO))
+            self.assertIn(source, attempt_diagnostics.PERSONA_SOURCES)
+            self.assertEqual(source, expected)
 
 
 # ======================================================================
@@ -1313,6 +1226,9 @@ class UploadPersonaIdTests(unittest.IsolatedAsyncioTestCase):
         class _Plugin:
             def __init__(self, store):
                 self.store = store
+
+            async def list_persona_ids(self):
+                return ["persona-a"]
 
             async def get_persona_prompt(self, persona_id):
                 return "人设" if persona_id == "persona-a" else ""

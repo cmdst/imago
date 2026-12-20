@@ -380,6 +380,21 @@ class ReferenceDecisionConfig:
     mode: str = "tags"
     max_dynamic: int = 2  # Clothing only; a matched scene gets its own slot.
     skip_with_external: bool = True
+    prompt: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class FinishedLibraryConfig:
+    enable: bool = False
+    cooldown_seconds: int = 3600
+
+
+MAX_PROMPT_RULE_CHARS = 16000
+PROMPT_KEYS = (
+    "optimizer_scene", "optimizer_persona", "optimizer_collage", "decision", "reuse",
+    "review_safety", "review_defects", "review_semantics", "tag_reference", "tag_scene",
+    "tag_finished", "vision", "summary", "caption", "failure_caption", "review_repair", "safety_rewrite", "size_repair",
+)
 
 
 IMAGE_REVIEW_THRESHOLDS = {"lenient": 3, "standard": 2, "strict": 1}
@@ -451,6 +466,9 @@ class RuntimeConfig:
     debug_mode: bool = False
     inject_identity_summary: bool = True
     image_review: ImageReviewConfig = field(default_factory=ImageReviewConfig)
+    finished_library: FinishedLibraryConfig = field(default_factory=FinishedLibraryConfig)
+    smart_parameters: bool = False
+    prompt_rules: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass(slots=True)

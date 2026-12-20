@@ -7,7 +7,8 @@ import json
 from collections.abc import Mapping
 
 from ..core.config import load_config
-from ..core.prompt_snapshot import configured_secrets, native_secrets, redact_snapshot_text
+from ..core.prompt_rules import tag_messages
+from ..core.prompt_snapshot import SENSITIVE_MARKER, configured_secrets, native_secrets, redact_snapshot_text
 from ..core.security import unique_object
 from ..services.persona_store import PersonaReferenceError, PersonaStore, reference_patch
 
@@ -20,8 +21,6 @@ _TAG_RULES = (
     '仅输出一个 JSON 对象，格式为 {"tags":["短标签"],"note":"一句画面描述"}。'
     "标签 1 至 12 个，每个至多 24 字，备注 1 至 160 字；不含链接、编码数据、解释或 Markdown。"
 )
-_TAG_SYSTEM = "只为图片检索生成简短的中文标签和备注，描述可见的服装、姿势、表情、构图、场景或色彩。" + _TAG_RULES
-_SCENE_SYSTEM = "只为场景检索生成简短的中文标签和备注，仅提取环境、空间、灯光、构图和氛围，不写人物、服装或动作。" + _TAG_RULES
 
 
 class AssetError(Exception):
@@ -50,7 +49,7 @@ def _validate_name(filename: str) -> None:
 
 def _check_secrets(fields: dict, secrets: set[str]) -> None:
     for text in (*fields.get("tags", []), fields.get("note", "")):
-        if text and redact_snapshot_text(text, secrets) != text:
+        if text and (SENSITIVE_MARKER.search(text) or redact_snapshot_text(text, secrets) != text):
             raise ValueError("参考图文字不能包含凭据")
 
 
@@ -129,11 +128,12 @@ def _vision_config(plugin):
     return cfg
 
 
-async def _suggest(context, cfg, url: str, secrets: set[str], *, scene: bool = False) -> dict:
+async def _suggest(context, cfg, url: str, secrets: set[str], *, scene: bool = False, finished: bool = False) -> dict:
+    key = "tag_finished" if finished else "tag_scene" if scene else "tag_reference"
+    system, prompt = tag_messages(cfg, key, _TAG_RULES)
     reply = await context.llm_generate(
         chat_provider_id=cfg.vision_provider_id, image_urls=[url],
-        system_prompt=_SCENE_SYSTEM if scene else _TAG_SYSTEM,
-        prompt="请为这张场景图打标。" if scene else "请为这张参考图打标。",
+        system_prompt=system, prompt=prompt,
         request_max_retries=1,  # AstrBot 4.30.x chat: total attempts, minimum 1.
     )
     return _suggestion(reply, secrets)
@@ -156,24 +156,56 @@ def scene_thumbnail(store: PersonaStore, preset_id: str, *, untagged: bool = Fal
         raise AssetError("场景图不存在或不可用", 404, "preset_image_unavailable") from None
 
 
-async def auto_tag_scene(plugin, preset_id: str) -> dict:
+def _finished_thumbnail(library, ident: str) -> tuple:
+    try:
+        item, data = library.snapshot(ident)
+        if item["tags"] or item["note"]:
+            raise AssetError("仅未填写标签和备注的成图可自动标注", 409, "finished_not_eligible")
+        if len(data) > _MAX_BYTES:
+            raise OverflowError
+        return item, thumbnail_url(data), item["rev"]
+    except (KeyError, FileNotFoundError):
+        raise AssetError("成图不存在或已变化", 404, "finished_missing") from None
+    except OverflowError:
+        raise AssetError("成图超过大小上限", 413, "image_too_large") from None
+    except (OSError, ValueError):
+        raise AssetError("无法安全读取成图", 400, "finished_image_unavailable") from None
+
+
+async def _tag_one(plugin, load, *, finished: bool) -> tuple:
     # Only a metadata-free thumbnail crosses the provider boundary, never the saved prompt or ID.
+    label = "成图" if finished else "场景图"
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _IMAGE_SECONDS
     try:
         async with asyncio.timeout_at(deadline):
-            item, url, version = await asyncio.to_thread(scene_thumbnail, plugin.store, preset_id, untagged=True)
+            item, url, version = await asyncio.to_thread(load)
             cfg = _vision_config(plugin)
             secrets = await _vision_secrets(plugin.context, cfg, deadline)
-            changes = await _suggest(plugin.context, cfg, url, secrets, scene=True)
+            changes = await _suggest(plugin.context, cfg, url, secrets, scene=not finished, finished=finished)
         if loop.time() >= deadline:
             raise TimeoutError
+        return item, version, changes
     except AssetError:
         raise
     except TimeoutError:
-        raise AssetError("场景图识别超时", 504, "vision_timeout") from None
+        raise AssetError(f"{label}识别超时", 504, "vision_timeout") from None
     except Exception:
-        raise AssetError("无法生成有效的场景图标注", 502, "vision_failed") from None
+        raise AssetError(f"无法生成有效的{label}标注", 502, "vision_failed") from None
+
+
+async def auto_tag_finished(plugin, library, ident: str) -> dict:
+    _, rev, changes = await _tag_one(plugin, lambda: _finished_thumbnail(library, ident), finished=True)
+    result = await asyncio.to_thread(library.update, ident, changes, rev)
+    if result is None:
+        raise AssetError("成图已变更，请刷新后重试", 409, "finished_changed")
+    return result
+
+
+async def auto_tag_scene(plugin, preset_id: str) -> dict:
+    item, version, changes = await _tag_one(
+        plugin, lambda: scene_thumbnail(plugin.store, preset_id, untagged=True), finished=False,
+    )
     # As for reference assets, don't cancel a commit half way through publication.
     result = await asyncio.to_thread(plugin.store.tag_scene_preset, item, version, changes)
     if result is None:
